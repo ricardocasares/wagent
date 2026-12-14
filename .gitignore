@@ -1,0 +1,6 @@
+node_modules
+dist
+elm-stuff
+src/Main.elm.d.ts
+.claude/settings.local.json
+.claude/worktrees

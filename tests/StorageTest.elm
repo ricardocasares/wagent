@@ -1,0 +1,126 @@
+module StorageTest exposing (suite)
+
+{-| What the client keeps in IndexedDB reads back as it was written.
+-}
+
+import Bytes.Encode
+import Drbg
+import Expect
+import Hex
+import Json.Decode
+import Test
+import WhatsApp.Chat as Chat
+import WhatsApp.Creds as Creds
+import WhatsApp.Device as Device
+
+
+suite : Test.Test
+suite =
+    Test.describe "Storage"
+        [ Test.test "an unpaired device round-trips" <|
+            \() ->
+                Device.Unpaired creds
+                    |> roundTrip
+                    |> Result.map summary
+                    |> Expect.equal (Ok (summary (Device.Unpaired creds)))
+        , Test.test "a paired device round-trips with its account" <|
+            \() ->
+                Device.Paired creds account
+                    |> roundTrip
+                    |> Result.map summary
+                    |> Expect.equal (Ok (summary (Device.Paired creds account)))
+        , Test.test "a chat entry round-trips" <|
+            \() ->
+                Json.Decode.decodeValue Chat.decoder (Chat.encode entry)
+                    |> Expect.equal (Ok entry)
+        , Test.test "chats are listed most recent first, named after the other side" <|
+            \() ->
+                Chat.empty
+                    |> Chat.insert entry
+                    |> Chat.insert { entry | chat = "2@s.whatsapp.net", id = "B", timestamp = 200, name = Just "Bea" }
+                    |> Chat.insert { entry | id = "C", timestamp = 150, fromMe = True, name = Nothing }
+                    |> Chat.summaries
+                    |> List.map (\s -> ( s.jid, s.name, s.last.id ))
+                    |> Expect.equal [ ( "2@s.whatsapp.net", Just "Bea", "B" ), ( "1@s.whatsapp.net", Just "Ana", "C" ) ]
+        , Test.test "a chat's messages are oldest first" <|
+            \() ->
+                Chat.empty
+                    |> Chat.insert { entry | id = "late", timestamp = 300 }
+                    |> Chat.insert entry
+                    |> Chat.messages "1@s.whatsapp.net"
+                    |> List.map .id
+                    |> Expect.equal [ "A", "late" ]
+        ]
+
+
+roundTrip : Device.Device -> Result Json.Decode.Error Device.Device
+roundTrip device =
+    Json.Decode.decodeValue Device.decoder (Device.encode device)
+
+
+{-| Everything a device holds, as comparable strings (no `Bytes` equality).
+-}
+summary : Device.Device -> List String
+summary device =
+    let
+        c =
+            Device.creds device
+
+        keys =
+            [ Hex.fromBytes c.noise.public
+            , Hex.fromBytes c.noise.private
+            , Hex.fromBytes c.identity.public
+            , Hex.fromBytes c.identity.private
+            , String.fromInt c.signedPreKey.id
+            , Hex.fromBytes c.signedPreKey.keys.private
+            , Hex.fromBytes c.signedPreKey.signature
+            , String.fromInt c.registrationId
+            , Hex.fromBytes c.advSecret
+            , String.fromInt c.nextPreKeyId
+            ]
+    in
+    case device of
+        Device.Unpaired _ ->
+            "unpaired" :: keys
+
+        Device.Paired _ a ->
+            "paired"
+                :: a.jid
+                :: Maybe.withDefault "-" a.lid
+                :: Maybe.withDefault "-" a.name
+                :: Maybe.withDefault "-" a.platform
+                :: Hex.fromBytes a.details
+                :: Hex.fromBytes a.signatureKey
+                :: Hex.fromBytes a.signature
+                :: Hex.fromBytes a.deviceSignature
+                :: String.fromInt a.keyIndex
+                :: keys
+
+
+creds : Creds.Creds
+creds =
+    case Creds.generate (Drbg.fromSeed (Bytes.Encode.encode (Bytes.Encode.sequence (List.repeat 32 (Bytes.Encode.unsignedInt8 42))))) of
+        Just ( c, _ ) ->
+            c
+
+        Nothing ->
+            Debug.todo "keys"
+
+
+account : Device.Account
+account =
+    { jid = "15551234567:7@s.whatsapp.net"
+    , lid = Just "98765:7@lid"
+    , name = Nothing
+    , platform = Just "android"
+    , details = Hex.toBytes "0807"
+    , signatureKey = Hex.toBytes "01020304"
+    , signature = Hex.toBytes "aa"
+    , deviceSignature = Hex.toBytes "bb"
+    , keyIndex = 1
+    }
+
+
+entry : Chat.Entry
+entry =
+    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola" }

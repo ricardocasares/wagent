@@ -1,0 +1,26 @@
+{
+  "name": "ollapp",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bun run interop && bun run --parallel interop:watch serve",
+    "serve": "bun --bun vite",
+    "build": "bun run interop && bun run typecheck && bun --bun vite build",
+    "preview": "bun --bun vite preview",
+    "interop": "bun --bun elm-ts-interop --output src/Main.elm.d.ts",
+    "interop:watch": "bun --bun elm-ts-interop --watch --output src/Main.elm.d.ts",
+    "typecheck": "bun --bun tsc --noEmit",
+    "test": "bun --bun elm-test"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "elm": "^0.19.3-0",
+    "elm-test": "0.19.3-0",
+    "elm-ts-interop": "^0.0.8",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.3",
+    "vite-plugin-elm": "^4.0.0"
+  }
+}
