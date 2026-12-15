@@ -1,6 +1,6 @@
 module WhatsApp.Messages exposing
     ( Store, Me, load, preKey, addPreKeys, clear
-    , Received, receive
+    , Received, receive, text
     , Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
     )
 
@@ -9,7 +9,7 @@ encrypting what we send, as pure steps. The client chains them with its
 queries.
 
 @docs Store, Me, load, preKey, addPreKeys, clear
-@docs Received, receive
+@docs Received, receive, text
 @docs Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
 
 -}
@@ -162,11 +162,13 @@ address jid =
 
 
 {-| What a `<message>` stanza amounts to: the entry to show (if it says
-something), whether any part decrypted, the receipt to send, and the
-changed keys.
+something) and its media, a history-sync chunk our own phone announced,
+whether any part decrypted, the receipt to send, and the changed keys.
 -}
 type alias Received =
     { entry : Maybe Chat.Entry
+    , media : Maybe Message.MediaMessage
+    , history : Maybe Message.History
     , decrypted : Bool
     , receipt : Maybe BinaryNode.Node
     , store : Store
@@ -186,7 +188,7 @@ receive me node drbg store =
             BinaryNode.attr name node
 
         nothing =
-            { entry = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
+            { entry = Nothing, media = Nothing, history = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
     in
     case ( attr "id", attr "from", Maybe.andThen (route me node) (attr "from") ) of
         ( Just id, Just _, Just r ) ->
@@ -222,6 +224,19 @@ receive me node drbg store =
                                     , text = t
                                     }
                                 )
+                    , media =
+                        case message.body of
+                            Message.Media m ->
+                                Just m
+
+                            _ ->
+                                Nothing
+                    , history =
+                        if r.fromMe then
+                            message.history
+
+                        else
+                            Nothing
                     , decrypted = True
                     , receipt = Just (receipt id r node)
                     , store = parts.store
@@ -419,8 +434,8 @@ text body =
         Message.Text t ->
             Just t
 
-        Message.Media { kind, caption } ->
-            Just ("[" ++ kind ++ "]" ++ (caption |> Maybe.map ((++) " ") |> Maybe.withDefault ""))
+        Message.Media m ->
+            Just ("[" ++ Message.kindToString m.kind ++ "]" ++ (orElse m.name m.caption |> Maybe.map ((++) " ") |> Maybe.withDefault ""))
 
         Message.Reaction emoji ->
             Just ("Reacted " ++ emoji)
@@ -466,10 +481,11 @@ receipt id r node =
 -- SENDING
 
 
-{-| A text on its way to a chat.
+{-| A message on its way to a chat: the encoded `Message`, and for media its
+`mediatype` (`image`, `document`, …), which the stanza names.
 -}
 type alias Outgoing =
-    { chat : String, id : String, text : String }
+    { chat : String, id : String, message : Bytes.Bytes, mediatype : Maybe String }
 
 
 {-| Asks which devices the chat's user and we ourselves have.
@@ -654,7 +670,7 @@ encrypt : Me -> Outgoing -> List String -> Drbg.Drbg -> Store -> { stanza : Bina
 encrypt me outgoing targets drbg store =
     let
         message =
-            Message.text outgoing.text
+            outgoing.message
 
         own jid =
             sameUser jid me.account.jid || Maybe.withDefault False (Maybe.map (sameUser jid) me.account.lid)
@@ -689,7 +705,7 @@ encrypt me outgoing targets drbg store =
                                 accStore =
                                     acc.store
                             in
-                            ( nodes ++ [ ( kind, { tag = "to", attrs = [ ( "jid", jid ) ], content = BinaryNode.Nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext } ] } ) ]
+                            ( nodes ++ [ ( kind, { tag = "to", attrs = [ ( "jid", jid ) ], content = BinaryNode.Nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ] ++ (outgoing.mediatype |> Maybe.map (\m -> [ ( "mediatype", m ) ]) |> Maybe.withDefault []), content = BinaryNode.Data ciphertext } ] } ) ]
                             , { store = { accStore | sessions = Dict.insert addr updated accStore.sessions }
                               , drbg = nextDrbg
                               , saves = acc.saves ++ [ saveSession addr updated ]
@@ -723,7 +739,7 @@ encrypt me outgoing targets drbg store =
     in
     { stanza =
         { tag = "message"
-        , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ), ( "type", "text" ) ]
+        , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ), ( "type", Maybe.withDefault "text" (Maybe.map (\_ -> "media") outgoing.mediatype) ) ]
         , content = BinaryNode.Nodes ({ tag = "participants", attrs = [], content = BinaryNode.Nodes (List.map Tuple.second participants) } :: identity)
         }
     , store = final.store
@@ -734,6 +750,16 @@ encrypt me outgoing targets drbg store =
 
 
 -- BYTES
+
+
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse first second =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            second
 
 
 firstByte : Bytes.Bytes -> Int

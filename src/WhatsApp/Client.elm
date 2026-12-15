@@ -2,6 +2,7 @@ module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
     , whatsApp, load, link, opened, received, closed, timer, elapsed, status
     , chats, sendText
+    , Transfer, Request, fetched, resume, sendMedia, download, attachment
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -12,6 +13,7 @@ what to persist.
 @docs Client, Status, Out, Server, Timer
 @docs whatsApp, load, link, opened, received, closed, timer, elapsed, status
 @docs chats, sendText
+@docs Transfer, Request, fetched, resume, sendMedia, download, attachment
 
 -}
 
@@ -30,7 +32,10 @@ import WhatsApp.Chat as Chat
 import WhatsApp.Connection as Connection
 import WhatsApp.Creds as Creds
 import WhatsApp.Device as Device
+import WhatsApp.HistorySync as HistorySync
 import WhatsApp.Jid as Jid
+import WhatsApp.Media as Media
+import WhatsApp.MediaCrypto as MediaCrypto
 import WhatsApp.Message as Message
 import WhatsApp.Messages as Messages
 import WhatsApp.Noise as Noise
@@ -58,6 +63,8 @@ type alias Model =
     , device : Device.Device
     , store : Messages.Store
     , chats : Chat.Chats
+    , media : Media.Store
+    , history : HistorySync.Queue
     , clock : Int
     , drbg : Drbg.Drbg
     , session : Session
@@ -100,6 +107,7 @@ type Query
     | Ping
     | Devices Messages.Outgoing
     | Bundles Messages.Outgoing (List String)
+    | MediaConn
 
 
 type Problem
@@ -118,14 +126,17 @@ type Status
     | Failed String
 
 
-{-| What the caller does: socket commands, and key-value writes (a `Nothing`
-value deletes the key).
+{-| What the caller does: socket commands, key-value writes (a `Nothing`
+value deletes the key), HTTP requests (answer with `fetched`), and `Later`:
+call `resume` once the page had a chance to render.
 -}
 type Out
     = Open String
     | Send Bytes.Bytes
     | Close
     | Save (List ( String, Maybe String ))
+    | Fetch Request
+    | Later
 
 
 
@@ -177,7 +188,7 @@ load server seed entries =
                 Ok device ->
                     let
                         client =
-                            Client { server = server, device = device, store = store, chats = stored, clock = 0, drbg = drbg0, session = Offline }
+                            Client { server = server, device = device, store = store, chats = stored, media = Media.load entries, history = HistorySync.empty, clock = 0, drbg = drbg0, session = Offline }
                     in
                     case device of
                         Device.Paired _ _ ->
@@ -196,7 +207,7 @@ load server seed entries =
                         device =
                             Device.Unpaired creds
                     in
-                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
+                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, media = Media.empty, history = HistorySync.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
 
                 Nothing ->
                     Err "cannot generate keys"
@@ -215,7 +226,7 @@ link ((Client model) as client) =
                         device =
                             Device.Unpaired creds
                     in
-                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, drbg = drbg })
+                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, media = Media.empty, history = HistorySync.empty, drbg = drbg })
                         |> Tuple.mapSecond (\outs -> saveDevice device :: forget model :: outs)
 
                 Nothing ->
@@ -241,6 +252,7 @@ forget model =
                 ++ List.map (\a -> ( "session:" ++ a, () )) (Dict.keys model.store.sessions)
                 ++ List.map (\k -> ( "sender-key:" ++ k, () )) (Dict.keys model.store.senderKeys)
                 ++ List.concatMap (\summary -> List.map (\e -> ( Chat.key e, () )) (Chat.messages summary.jid model.chats)) (Chat.summaries model.chats)
+                ++ List.map (\k -> ( k, () )) (Dict.keys model.media.attachments)
             )
         )
 
@@ -573,6 +585,9 @@ answered pending ok node client =
                     relay me outgoing targets (Client { model | store = store, drbg = drbg })
                         |> Tuple.mapSecond ((::) (Save saves))
                 )
+
+        MediaConn ->
+            connAnswered ok node client
 
 
 
@@ -965,6 +980,7 @@ receiveMessage node ((Client model) as client) =
                         { acked | attrs = acked.attrs ++ [ ( "error", "500" ) ] }
                     )
                 |> andThen (\c -> Maybe.map (\receipt -> send receipt c) r.receipt |> Maybe.withDefault ( c, [] ))
+                |> andThen (receivedMedia node r)
                 |> Tuple.mapSecond ((::) (Save (r.saves ++ entrySave)))
 
         Device.Unpaired _ ->
@@ -991,7 +1007,7 @@ sendText outgoing ((Client model) as client) =
                 me =
                     { creds = creds, account = account }
             in
-            query (Devices { chat = outgoing.chat, id = id, text = outgoing.text })
+            query (Devices { chat = outgoing.chat, id = id, message = Message.text outgoing.text, mediatype = Nothing })
                 (Messages.devicesQuery me outgoing.chat)
                 (Client { model | drbg = drbg, chats = Chat.insert entry model.chats })
                 |> Tuple.mapSecond ((::) (Save [ ( Chat.key entry, Just (Json.Encode.encode 0 (Chat.encode entry)) ) ]))
@@ -1182,3 +1198,519 @@ concat parts =
 bigEndian : Int -> Int -> Bytes.Bytes
 bigEndian width n =
     bytes (List.map (\i -> modBy 256 (n // (256 ^ i))) (List.reverse (List.range 0 (width - 1))))
+
+
+
+-- MEDIA
+
+
+{-| An HTTP request to the media CDN: answer it with `fetched`.
+-}
+type alias Request =
+    { transfer : Transfer, method : String, url : String, body : Bytes.Bytes }
+
+
+{-| What a request is for: downloading the file of an attachment (by its
+storage key), uploading the file of the message with this id, or the blob of
+the history chunk announced by this message.
+-}
+type Transfer
+    = Download String
+    | Upload String
+    | Blob String
+
+
+{-| A request from `Fetch` was answered with a 2xx body, or failed.
+-}
+fetched : Transfer -> Result String Bytes.Bytes -> Client -> ( Client, List Out )
+fetched transfer response ((Client model) as client) =
+    case transfer of
+        Download k ->
+            case Dict.get k model.media.attachments of
+                Just a ->
+                    let
+                        content =
+                            case ( response, a.media.reference ) of
+                                ( Ok data, Just reference ) ->
+                                    case MediaCrypto.decrypt (Media.cryptoKind a.media.kind) reference data of
+                                        Ok plaintext ->
+                                            Media.Ready plaintext
+
+                                        Err error ->
+                                            Media.Failed (MediaCrypto.errorToString error)
+
+                                ( Ok _, Nothing ) ->
+                                    Media.Failed "no media key"
+
+                                ( Err reason, _ ) ->
+                                    Media.Failed reason
+                    in
+                    ( Client { model | media = Media.setContent k content model.media }, [] )
+
+                Nothing ->
+                    ( client, [] )
+
+        Upload id ->
+            case Dict.get id model.media.uploads of
+                Just upload ->
+                    case ( upload.stage, response ) of
+                        ( Media.Posting (hostname :: _), Ok body ) ->
+                            case Media.uploaded hostname body of
+                                Ok location ->
+                                    sendUploaded upload location client
+
+                                Err reason ->
+                                    retryUpload upload reason client
+
+                        ( _, Err reason ) ->
+                            retryUpload upload reason client
+
+                        _ ->
+                            ( client, [] )
+
+                Nothing ->
+                    ( client, [] )
+
+        Blob id ->
+            case model.history.current of
+                HistorySync.Fetching job ->
+                    if job.id == id then
+                        let
+                            decrypted =
+                                case ( response, job.history.blob ) of
+                                    ( Ok data, Just reference ) ->
+                                        MediaCrypto.decrypt MediaCrypto.History reference data
+                                            |> Result.mapError MediaCrypto.errorToString
+
+                                    ( Ok _, Nothing ) ->
+                                        Err "no blob"
+
+                                    ( Err reason, _ ) ->
+                                        Err reason
+                        in
+                        importChunk (Result.andThen (HistorySync.items (ownJid model)) decrypted) client
+
+                    else
+                        ( client, [] )
+
+                _ ->
+                    ( client, [] )
+
+
+{-| Downloads an entry's file, unless it is here or on its way.
+-}
+download : Chat.Entry -> Client -> ( Client, List Out )
+download entry =
+    startDownload (Media.key entry)
+
+
+startDownload : String -> Client -> ( Client, List Out )
+startDownload k ((Client model) as client) =
+    case Dict.get k model.media.attachments of
+        Just a ->
+            case ( a.content, a.media.reference |> Maybe.andThen MediaCrypto.downloadUrl ) of
+                ( Media.Downloading, _ ) ->
+                    ( client, [] )
+
+                ( Media.Ready _, _ ) ->
+                    ( client, [] )
+
+                ( _, Just url ) ->
+                    ( Client { model | media = Media.setContent k Media.Downloading model.media }
+                    , [ Fetch { transfer = Download k, method = "GET", url = url, body = emptyBytes } ]
+                    )
+
+                ( _, Nothing ) ->
+                    ( Client { model | media = Media.setContent k (Media.Failed "the message says nowhere to download from") model.media }, [] )
+
+        Nothing ->
+            ( client, [] )
+
+
+attachment : Chat.Entry -> Client -> Maybe Media.Attachment
+attachment entry (Client model) =
+    Media.attachment entry model.media
+
+
+{-| A received message's media is kept with its entry; small images and
+stickers are downloaded right away. A history-sync notification from our own
+phone is acknowledged with a `hist_sync` receipt and queued.
+-}
+receivedMedia : BinaryNode.Node -> Messages.Received -> Client -> ( Client, List Out )
+receivedMedia node r ((Client model) as client) =
+    let
+        ( withMedia, outs ) =
+            case ( r.entry, r.media ) of
+                ( Just entry, Just m ) ->
+                    let
+                        small =
+                            List.member m.kind [ Message.Image, Message.Sticker ]
+                                && (Maybe.andThen .length m.reference |> Maybe.map (\n -> n <= 1000000) |> Maybe.withDefault False)
+
+                        attached =
+                            Client { model | media = Media.attach entry { media = m, content = Media.Remote } model.media }
+                    in
+                    (if small then
+                        startDownload (Media.key entry) attached
+
+                     else
+                        ( attached, [] )
+                    )
+                        |> Tuple.mapSecond ((::) (Save [ Media.save entry m ]))
+
+                _ ->
+                    ( client, [] )
+    in
+    case ( r.history, BinaryNode.attr "id" node ) of
+        ( Just history, Just id ) ->
+            withMedia
+                |> send
+                    { tag = "receipt"
+                    , attrs = [ ( "id", id ), ( "to", ownUser model ), ( "type", "hist_sync" ) ]
+                    , content = BinaryNode.Empty
+                    }
+                |> andThen (queueHistory { id = id, history = history })
+                |> Tuple.mapSecond ((++) outs)
+
+        _ ->
+            ( withMedia, outs )
+
+
+{-| Sends a file: it shows in the chat right away, encrypted under a fresh
+media key; it is uploaded once we know where to (`media_conn`), and then the
+message referencing it goes out like a text.
+-}
+sendMedia : { chat : String, name : String, mimetype : String, content : Bytes.Bytes } -> Client -> ( Client, List Out )
+sendMedia file ((Client model) as client) =
+    case ( model.device, model.session ) of
+        ( Device.Paired _ account, Live _ ) ->
+            let
+                ( mediaKey, drbg1 ) =
+                    Drbg.bytes 32 model.drbg
+
+                ( random, drbg2 ) =
+                    Drbg.bytes 16 drbg1
+
+                kind =
+                    Media.kindOf file.mimetype
+            in
+            case MediaCrypto.encrypt (Media.cryptoKind kind) mediaKey file.content of
+                Just encrypted ->
+                    let
+                        m =
+                            { kind = kind
+                            , caption = Nothing
+                            , mimetype = Just file.mimetype
+                            , name =
+                                if kind == Message.Document then
+                                    Just file.name
+
+                                else
+                                    Nothing
+                            , thumbnail = Nothing
+                            , reference = Just { key = mediaKey, path = Nothing, url = Nothing, sha256 = Just encrypted.sha256, encSha256 = Just encrypted.encSha256, length = Just encrypted.length }
+                            , timestamp = Just model.clock
+                            }
+
+                        entry =
+                            { chat = file.chat, id = Message.id random, sender = account.jid, name = Nothing, fromMe = True, timestamp = model.clock, text = Messages.text (Message.Media m) |> Maybe.withDefault "" }
+
+                        media =
+                            Media.attach entry { media = m, content = Media.Ready file.content } model.media
+                    in
+                    startUploads
+                        (Client
+                            { model
+                                | drbg = drbg2
+                                , chats = Chat.insert entry model.chats
+                                , media = { media | uploads = Dict.insert entry.id { chat = file.chat, id = entry.id, media = m, encrypted = encrypted, stage = Media.Waiting } media.uploads }
+                            }
+                        )
+                        |> Tuple.mapSecond ((::) (Save [ ( Chat.key entry, Just (Json.Encode.encode 0 (Chat.encode entry)) ), Media.save entry m ]))
+
+                Nothing ->
+                    ( client, [] )
+
+        _ ->
+            ( client, [] )
+
+
+{-| Posts the waiting uploads, or first asks for a media connection when ours
+is missing or stale.
+-}
+startUploads : Client -> ( Client, List Out )
+startUploads ((Client model) as client) =
+    let
+        waiting =
+            Dict.values model.media.uploads |> List.filter (\u -> u.stage == Media.Waiting)
+
+        asked =
+            case model.session of
+                Live connected ->
+                    List.any isMediaConn (Dict.values connected.pending)
+
+                _ ->
+                    False
+
+        conn =
+            model.media.conn
+                |> Maybe.andThen
+                    (\c ->
+                        if Media.fresh model.clock c then
+                            Just c
+
+                        else
+                            Nothing
+                    )
+    in
+    case ( waiting, conn ) of
+        ( [], _ ) ->
+            ( client, [] )
+
+        ( _, Just c ) ->
+            List.foldl (\u acc -> andThen (postUpload u c.hosts) acc) ( client, [] ) waiting
+
+        ( _, Nothing ) ->
+            if asked then
+                ( client, [] )
+
+            else
+                query MediaConn Media.connQuery client
+
+
+isMediaConn : Query -> Bool
+isMediaConn q =
+    case q of
+        MediaConn ->
+            True
+
+        _ ->
+            False
+
+
+postUpload : Media.Upload -> List String -> Client -> ( Client, List Out )
+postUpload upload hosts (Client model) =
+    let
+        media =
+            model.media
+
+        url =
+            case ( hosts, model.media.conn ) of
+                ( hostname :: _, Just conn ) ->
+                    MediaCrypto.uploadUrl { hostname = hostname, kind = Media.cryptoKind upload.media.kind, encSha256 = upload.encrypted.encSha256, auth = conn.auth }
+
+                _ ->
+                    Nothing
+    in
+    case url of
+        Just u ->
+            ( Client { model | media = { media | uploads = Dict.insert upload.id { upload | stage = Media.Posting hosts } media.uploads } }
+            , [ Fetch { transfer = Upload upload.id, method = "POST", url = u, body = upload.encrypted.data } ]
+            )
+
+        Nothing ->
+            failUpload upload "no host to upload to" (Client model)
+
+
+{-| An upload failed on one host: try the next.
+-}
+retryUpload : Media.Upload -> String -> Client -> ( Client, List Out )
+retryUpload upload reason client =
+    case upload.stage of
+        Media.Posting (_ :: next :: rest) ->
+            postUpload upload (next :: rest) client
+
+        _ ->
+            failUpload upload ("the upload failed: " ++ reason) client
+
+
+failUpload : Media.Upload -> String -> Client -> ( Client, List Out )
+failUpload upload reason (Client model) =
+    let
+        media =
+            Media.setContent (Media.key upload) (Media.Failed reason) model.media
+    in
+    ( Client { model | media = { media | uploads = Dict.remove upload.id media.uploads } }, [] )
+
+
+connAnswered : Bool -> BinaryNode.Node -> Client -> ( Client, List Out )
+connAnswered ok node ((Client model) as client) =
+    let
+        parsed =
+            if ok then
+                Media.conn model.clock node
+
+            else
+                Err "the server refused media_conn"
+    in
+    case parsed of
+        Ok conn ->
+            let
+                media =
+                    model.media
+            in
+            startUploads (Client { model | media = { media | conn = Just conn } })
+
+        Err reason ->
+            Dict.values model.media.uploads
+                |> List.filter (\u -> u.stage == Media.Waiting)
+                |> List.foldl (\u acc -> andThen (failUpload u reason) acc) ( client, [] )
+
+
+{-| The file is on the CDN: the message now says where, and goes out.
+-}
+sendUploaded : Media.Upload -> { url : String, path : String } -> Client -> ( Client, List Out )
+sendUploaded upload location (Client model) =
+    let
+        m =
+            upload.media
+
+        located =
+            { m | reference = m.reference |> Maybe.map (\r -> { r | url = Just location.url, path = Just location.path }) }
+
+        media =
+            model.media
+
+        updated =
+            Client { model | media = { media | uploads = Dict.remove upload.id media.uploads, attachments = Dict.update (Media.key upload) (Maybe.map (\a -> { a | media = located })) media.attachments } }
+
+        saves =
+            Chat.messages upload.chat model.chats
+                |> List.filter (\e -> e.id == upload.id)
+                |> List.map (\e -> Media.save e located)
+    in
+    withMe updated
+        (\me _ ->
+            query (Devices { chat = upload.chat, id = upload.id, message = Message.media located, mediatype = Just (Message.kindToString m.kind) })
+                (Messages.devicesQuery me upload.chat)
+                updated
+                |> Tuple.mapSecond ((::) (Save saves))
+        )
+
+
+
+-- HISTORY SYNC
+
+
+queueHistory : HistorySync.Job -> Client -> ( Client, List Out )
+queueHistory job ((Client model) as client) =
+    let
+        history =
+            model.history
+    in
+    if HistorySync.wanted job.history then
+        nextChunk (Client { model | history = { history | jobs = history.jobs ++ [ job ] } })
+
+    else
+        ( client, [] )
+
+
+{-| Starts on the next chunk when none is being handled: inline, it is read
+right away; otherwise its blob is downloaded.
+-}
+nextChunk : Client -> ( Client, List Out )
+nextChunk ((Client model) as client) =
+    case ( model.history.current, model.history.jobs ) of
+        ( HistorySync.Idle, job :: rest ) ->
+            let
+                started current =
+                    Client { model | history = { jobs = rest, current = current } }
+            in
+            case ( job.history.inline, job.history.blob |> Maybe.andThen MediaCrypto.downloadUrl ) of
+                ( Just inline, _ ) ->
+                    importChunk (HistorySync.items (ownJid model) inline) (started HistorySync.Idle)
+
+                ( Nothing, Just url ) ->
+                    ( started (HistorySync.Fetching job), [ Fetch { transfer = Blob job.id, method = "GET", url = url, body = emptyBytes } ] )
+
+                ( Nothing, Nothing ) ->
+                    nextChunk (started HistorySync.Idle)
+
+        _ ->
+            ( client, [] )
+
+
+{-| A chunk that didn't download or decode is skipped, as robotina does.
+-}
+importChunk : Result String (List HistorySync.Item) -> Client -> ( Client, List Out )
+importChunk chunk (Client model) =
+    let
+        history =
+            model.history
+    in
+    case chunk of
+        Ok items ->
+            resume (Client { model | history = { history | current = HistorySync.Importing items } })
+
+        Err _ ->
+            nextChunk (Client { model | history = { history | current = HistorySync.Idle } })
+
+
+{-| Imports the next batch of history, then asks to be resumed for the rest
+(or moves on to the next chunk).
+-}
+resume : Client -> ( Client, List Out )
+resume ((Client model) as client) =
+    case model.history.current of
+        HistorySync.Importing items ->
+            let
+                ( now, rest ) =
+                    HistorySync.batch items
+
+                history =
+                    model.history
+
+                imported =
+                    { model
+                        | chats = List.foldl (\i -> Chat.insert i.entry) model.chats now
+                        , media =
+                            List.foldl
+                                (\i store ->
+                                    case i.media of
+                                        Just m ->
+                                            Media.attach i.entry { media = m, content = Media.Remote } store
+
+                                        Nothing ->
+                                            store
+                                )
+                                model.media
+                                now
+                    }
+
+                saves =
+                    List.concatMap
+                        (\i ->
+                            ( Chat.key i.entry, Just (Json.Encode.encode 0 (Chat.encode i.entry)) )
+                                :: (i.media |> Maybe.map (\m -> [ Media.save i.entry m ]) |> Maybe.withDefault [])
+                        )
+                        now
+            in
+            if List.isEmpty rest then
+                nextChunk (Client { imported | history = { history | current = HistorySync.Idle } })
+                    |> Tuple.mapSecond ((::) (Save saves))
+
+            else
+                ( Client { imported | history = { history | current = HistorySync.Importing rest } }, [ Save saves, Later ] )
+
+        _ ->
+            ( client, [] )
+
+
+ownJid : Model -> String
+ownJid model =
+    case model.device of
+        Device.Paired _ account ->
+            account.jid
+
+        Device.Unpaired _ ->
+            ""
+
+
+ownUser : Model -> String
+ownUser model =
+    Jid.parse (ownJid model) |> Maybe.map Jid.user |> Maybe.withDefault (ownJid model)
+
+
+emptyBytes : Bytes.Bytes
+emptyBytes =
+    concat []

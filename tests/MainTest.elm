@@ -114,6 +114,18 @@ simulateEffects effect =
         Main.Load url ->
             SimulatedEffect.Navigation.load url
 
+        Main.Fetch _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.SelectFile ->
+            SimulatedEffect.Cmd.none
+
+        Main.ReadFile _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Defer _ ->
+            SimulatedEffect.Cmd.none
+
 
 {-| Light scheme and a fixed 64-byte seed, so keys are reproducible.
 -}
