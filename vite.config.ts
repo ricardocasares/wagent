@@ -17,7 +17,7 @@ export default defineConfig({
     // Quick tunnels (`cloudflared tunnel --url http://localhost:5173`).
     allowedHosts: [".trycloudflare.com"],
     // Only what the page uses: a tunnel makes these public.
-    proxy: { "/api/tags": ollama, "/api/chat": ollama, "/v1/systemone": ollama },
+    proxy: { "/api/tags": ollama, "/api/chat": ollama, "/v1/systemone": ollama, "/v1/audio/transcriptions": ollama, "/v1/audio/speech": ollama },
   },
-  preview: { proxy: { "/api/tags": ollama, "/api/chat": ollama, "/v1/systemone": ollama } },
+  preview: { proxy: { "/api/tags": ollama, "/api/chat": ollama, "/v1/systemone": ollama, "/v1/audio/transcriptions": ollama, "/v1/audio/speech": ollama } },
 });

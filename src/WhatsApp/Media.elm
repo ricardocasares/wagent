@@ -269,6 +269,7 @@ encodeMedia m =
             ++ optional "name" Encode.string m.name
             ++ optional "thumbnail" bytes m.thumbnail
             ++ optional "timestamp" Encode.int m.timestamp
+            ++ optional "voice" (\voice -> Encode.object [ ( "seconds", Encode.int voice.seconds ), ( "waveform", bytes voice.waveform ) ]) m.voice
             ++ optional "reference"
                 (\r ->
                     Encode.object
@@ -323,7 +324,7 @@ mediaDecoder =
                 (optional "encSha256" bytes)
                 (optional "length" Decode.int)
     in
-    Decode.map7 Message.MediaMessage
+    Decode.map8 Message.MediaMessage
         (Decode.field "kind" kind)
         (optional "caption" Decode.string)
         (optional "mimetype" Decode.string)
@@ -331,3 +332,4 @@ mediaDecoder =
         (optional "thumbnail" bytes)
         (optional "reference" reference)
         (optional "timestamp" Decode.int)
+        (optional "voice" (Decode.map2 Message.Voice (Decode.field "seconds" Decode.int) (Decode.field "waveform" bytes)))

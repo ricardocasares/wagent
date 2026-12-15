@@ -8,6 +8,7 @@ to the fake's media CDN (bodies travel base64-encoded through
 -}
 
 import Base64
+import Browser.Dom
 import Browser.Events
 import Bytes
 import Bytes.Encode
@@ -21,6 +22,10 @@ import InteropPorts
 import Json.Decode
 import Json.Encode
 import Main
+import Ogg
+import Ollama.Client
+import Ollama.Models
+import Ollama.Speech
 import ProgramTest
 import Protobuf.Encode
 import SimulatedEffect.Cmd
@@ -30,6 +35,7 @@ import SimulatedEffect.Ports
 import SimulatedEffect.Process
 import SimulatedEffect.Task
 import Test
+import Test.Html.Event as Event
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 import Test.Http
@@ -38,8 +44,10 @@ import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
 import WhatsApp.Device as Device
+import WhatsApp.Media as Media
 import WhatsApp.MediaCrypto as MediaCrypto
 import WhatsApp.Message as Message
+import WhatsApp.Tools as Tools
 
 
 suite : Test.Test
@@ -54,7 +62,7 @@ suite =
             \() ->
                 linked
                     |> Expect.all
-                        [ expectView [ Selector.text ("Online as " ++ FakeWhatsApp.phoneJid) ]
+                        [ expectView [ Selector.text "Online as +15551234567" ]
                         , \run -> FakeWhatsApp.preKeys run.world.server |> Expect.equal 812
                         , \run -> sentTags run |> List.member "pair-device-sign" |> Expect.equal True
                         , \run -> sentTags run |> List.filter (\t -> t == "ack" || t == "offline_batch") |> Expect.equal [ "ack", "offline_batch" ]
@@ -65,7 +73,7 @@ suite =
                 linked
                     |> reload
                     |> Expect.all
-                        [ expectView [ Selector.text ("Online as " ++ FakeWhatsApp.phoneJid) ]
+                        [ expectView [ Selector.text "Online as +15551234567" ]
                         , \run -> ProgramTest.expectViewHasNot [ Selector.text "WhatsApp → Settings → Linked devices → Link a device" ] run.test
                         , \run -> FakeWhatsApp.preKeys run.world.server |> Expect.equal 812
                         ]
@@ -260,7 +268,7 @@ suite =
                     |> openChat "Ana"
                     |> Expect.all
                         [ expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.src ("data:image/png;base64," ++ Base64.fromBytes picture)) ]
-                        , expectView [ Selector.text "[image] a cat" ]
+                        , expectView [ Selector.text "a cat" ]
                         ]
         , Test.test "a document shows its thumbnail, and downloads on demand" <|
             \() ->
@@ -343,7 +351,7 @@ suite =
                     |> Expect.all
                         [ \run -> expectView [ Selector.text (codeShown run) ] run
                         , expectView [ Selector.text "Link with phone number instead" ]
-                        , \run -> ProgramTest.expectViewHasNot [ Selector.tag "svg" ] run.test
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.id "qr" ] run.test
                         , \run -> companionReg run |> Expect.equal [ ( "companion_hello", "15551234567@s.whatsapp.net" ) ]
                         ]
         , Test.test "the phone confirming the code links the device, logs in and uploads pre-keys" <|
@@ -352,7 +360,7 @@ suite =
                     |> requestCode "+1 (555) 123-4567"
                     |> typeCode
                     |> Expect.all
-                        [ expectView [ Selector.text ("Online as " ++ FakeWhatsApp.phoneJid) ]
+                        [ expectView [ Selector.text "Online as +15551234567" ]
                         , \run -> FakeWhatsApp.preKeys run.world.server |> Expect.equal 812
                         , \run -> companionReg run |> Expect.equal [ ( "companion_hello", "15551234567@s.whatsapp.net" ), ( "companion_finish", "15551234567@s.whatsapp.net" ) ]
                         , \run -> sentTags run |> List.member "pair-device-sign" |> Expect.equal True
@@ -380,7 +388,7 @@ suite =
                     |> startChat FakeWhatsApp.anaJid
                     |> Expect.all
                         [ \run -> presences run |> Expect.equal [ [ ( "type", "subscribe" ), ( "to", FakeWhatsApp.anaJid ) ] ]
-                        , expectView [ Selector.text "last seen 2025-12-14 08:13 UTC" ]
+                        , expectView [ Selector.text "last seen today at 08:13" ]
                         ]
         , Test.test "a contact coming online and going away shows in the chat header" <|
             \() ->
@@ -389,7 +397,7 @@ suite =
                     |> contactOnline True
                     |> Expect.all
                         [ expectView [ Selector.text "online" ]
-                        , \run -> contactOnline False run |> expectView [ Selector.text "last seen 2025-12-14 08:15 UTC" ]
+                        , \run -> contactOnline False run |> expectView [ Selector.text "last seen today at 08:15" ]
                         ]
         , Test.test "a contact typing shows, and clears when they pause" <|
             \() ->
@@ -451,11 +459,887 @@ suite =
                 start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot }
                     |> clickButton "Link WhatsApp"
                     |> expectView [ Selector.text "The secure handshake failed." ]
+        , chatting
+        , tools
         , receipts
         , retries
         , keys
         , content
         , appState
+        ]
+
+
+tools : Test.Test
+tools =
+    Test.describe "Asking a model about WhatsApp"
+        [ Test.test "a tool call is run, goes back to the model, and its answer shows" <|
+            \() ->
+                linked
+                    |> contactSends "see you at 8:40"
+                    |> asking "What's the last message on my WhatsApp?"
+                    |> calls "1" "list_chats" """{"limit":1}"""
+                    |> Expect.all
+                        [ lookups
+                            >> Expect.equal
+                                [ Ok """{"chats":[{"chat":"Ana","number":"+4915550001","unread":1,"last":{"time":"2025-12-14 08:14","chat":"Ana","from":"Ana","text":"see you at 8:40"}}],"now":"2025-12-14 09:00","omitted":0}""" ]
+                        , roles >> Expect.equal [ "system", "user", "assistant", "tool" ]
+                        , expectView [ Selector.text "Looked at your chats" ]
+                        , answers "2" "Ana wrote: see you at 8:40" >> expectView [ Selector.text "Ana wrote: see you at 8:40" ]
+                        , sentReceipts >> List.member ( "read", FakeWhatsApp.anaJid ) >> Expect.equal False
+                        ]
+        , Test.test "messages are found by chat, text and time" <|
+            \() ->
+                let
+                    run =
+                        linked
+                            |> contactSends "one fish"
+                            |> contactSends "two fish"
+                            |> contactSends "red"
+                            |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "blue fish")
+
+                    found arguments =
+                        run |> asking "?" |> calls "1" "read_messages" arguments |> texts
+                in
+                List.map found
+                    [ "{}"
+                    , """{"chat":"ana","text":"FISH"}"""
+                    , """{"chat":"+49 1555 0001","limit":1}"""
+                    , """{"text":"fish","since":"2025-12-14 08:15"}"""
+                    , """{"chat":"","until":"2025-12-14T08:14:00"}"""
+                    , """{"since":"2025-12-15"}"""
+                    ]
+                    |> Expect.equal
+                        [ Ok [ "one fish", "two fish", "red", "blue fish" ]
+                        , Ok [ "one fish", "two fish" ]
+                        , Ok [ "red" ]
+                        , Ok [ "two fish", "blue fish" ]
+                        , Ok [ "one fish" ]
+                        , Ok []
+                        ]
+        , Test.test "a wrong call gets an error to act on" <|
+            \() ->
+                let
+                    failed name arguments =
+                        linked |> contactSends "hola!" |> asking "?" |> calls "1" name arguments |> errors
+                in
+                [ failed "read_messages" """{"chat":"Zoë"}""", failed "delete_chat" "{}", failed "send_message" """{"chat":"Ana"}""" ]
+                    |> Expect.equal [ [ "There is no chat called Zoë. Use list_chats to see their names." ], [ "There is no tool called delete_chat" ], [ "A message needs text or files." ] ]
+        , Test.test "an argument of the wrong type is an error too" <|
+            \() -> linked |> asking "?" |> calls "1" "list_chats" """{"limit":"ten"}""" |> errors |> List.length |> Expect.equal 1
+        , Test.test "without a linked account the model hears so" <|
+            \() ->
+                fresh
+                    |> asking "Any news?"
+                    |> calls "1" "list_chats" "{}"
+                    |> errors
+                    |> Expect.equal [ "No WhatsApp account is linked. The user can link theirs on the Chats page." ]
+        , Test.test "a message the model writes waits for our approval" <|
+            \() ->
+                proposed
+                    |> Expect.all
+                        [ expectView [ Selector.text "Send this to Ana?" ]
+                        , expectView [ Selector.text "+4915550001" ]
+                        , expectView [ Selector.id "proposal", Selector.containing [ Selector.text "on my way" ] ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal []
+                        , roles >> Expect.equal [ "system", "user" ]
+                        ]
+        , Test.test "once approved it reaches the contact, and the model hears so" <|
+            \() ->
+                proposed
+                    |> clickButton "Send message"
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Nothing, "on my way" ) ]
+                        , lookups >> Expect.equal [ Ok """{"result":"Sent to Ana."}""" ]
+                        , expectView [ Selector.text "Sent to Ana." ]
+                        , follow "Chats" "/" >> openChat "Ana" >> expectInMessage "on my way" []
+                        ]
+        , Test.test "declined, it goes nowhere, and the model hears so" <|
+            \() ->
+                proposed
+                    |> clickButton "Don't send"
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal []
+                        , errors >> Expect.equal [ "Not sent: declined." ]
+                        ]
+        , Test.test "approved without a connection, it isn't sent, and the model hears so" <|
+            \() ->
+                proposed
+                    |> toElm "SocketClosed" [ ( "code", Json.Encode.int 1006 ), ( "reason", Json.Encode.string "" ) ]
+                    |> clickButton "Send message"
+                    |> errors
+                    |> Expect.equal [ "Not sent: WhatsApp isn't connected." ]
+        , Test.test "each of several messages needs its own approval" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> asking "?"
+                    |> replies "1" """{"role":"assistant","content":"","tool_calls":[{"function":{"name":"send_message","arguments":{"chat":"Ana","text":"one"}}},{"function":{"name":"send_message","arguments":{"chat":"+1 (555) 000-9999","text":"two"}}}]}"""
+                    |> clickButton "Send message"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Send this to +15550009999?" ]
+                        , roles >> Expect.equal [ "system", "user" ]
+                        , clickButton "Don't send" >> roles >> Expect.equal [ "system", "user", "assistant", "tool", "tool" ]
+                        , clickButton "Don't send" >> (\run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server) >> Expect.equal [ ( Nothing, "one" ) ]
+                        ]
+        , Test.test "a name that fits several people isn't guessed at; a whole word wins over part of one" <|
+            \() ->
+                let
+                    run =
+                        synced
+                            |> fromServer (FakeWhatsApp.phoneChanges "15550000001@s.whatsapp.net" (AppState.SaveContact { name = "Zoë Marsh", firstName = Nothing }))
+                            |> fromServer (FakeWhatsApp.phoneChanges "15550000002@s.whatsapp.net" (AppState.SaveContact { name = "Zoë Lind", firstName = Nothing }))
+                            |> fromServer (FakeWhatsApp.phoneChanges "15550000003@s.whatsapp.net" (AppState.SaveContact { name = "Hana Novak", firstName = Nothing }))
+
+                    to name =
+                        run |> asking "?" |> calls "1" "send_message" ("""{"text":"hi","chat":\"""" ++ name ++ "\"}")
+                in
+                Expect.all
+                    [ \() -> to "zoë" |> errors |> Expect.equal [ "Several chats match zoë. Use the number of one of them: Zoë Marsh (+15550000001), Zoë Lind (+15550000002)" ]
+                    , \() -> to "marsh" |> expectView [ Selector.text "Send this to Zoë Marsh?" ]
+                    , \() -> to "ana" |> expectView [ Selector.text "Send this to Ana?" ]
+                    ]
+                    ()
+        , Test.test "once messages were looked up, the conversation can't move to a cloud model" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> asking "?"
+                    |> calls "1" "list_chats" "{}"
+                    |> answers "2" "hola!"
+                    |> expectView [ Selector.tag "option", Selector.disabled True, Selector.text "gpt-oss:120b-cloud (cloud: needs a new chat)" ]
+        , Test.test "attached files are listed to the model by number, and pictures shown to one that sees" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> askingWith [ photo, song ] [ sharp ] "What's this?"
+                    |> Expect.all
+                        [ asked >> List.filter (Tuple.first >> (==) "user") >> Expect.equal [ ( "user", "What's this?\n\n[Attached files: 1. cat.png (image/png), 2. song.mp3 (audio/mpeg)]" ) ]
+                        , pictures >> Expect.equal [ Base64.fromBytes picture ]
+                        , expectView [ Selector.text "What's this?" ]
+                        , expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "cat.png") ]
+                        , expectView [ Selector.text "song.mp3" ]
+                        ]
+        , Test.test "files go out once approved, the text as the caption of the first that can have one" <|
+            \() ->
+                let
+                    proposal =
+                        linked
+                            |> contactSends "hola!"
+                            |> askingWith [ song, photo, report ] [ sharp ] "Send Ana all this, say look!"
+                            |> calls "1" "send_message" """{"chat":"Ana","text":"look!","files":[1,2,3]}"""
+                in
+                proposal
+                    |> Expect.all
+                        [ expectView [ Selector.text "Send this to Ana?" ]
+                        , expectView [ Selector.id "proposal", Selector.containing [ Selector.text "look!" ] ]
+                        , anaGot >> Expect.equal []
+                        , clickButton "Send message"
+                            >> Expect.all
+                                [ anaGot
+                                    >> List.sortBy (\( kind, _, _ ) -> kind)
+                                    >> Expect.equal
+                                        [ ( "audio", Nothing, Ok (Base64.fromBytes picture) )
+                                        , ( "document", Nothing, Ok (Base64.fromBytes picture) )
+                                        , ( "image", Just "look!", Ok (Base64.fromBytes picture) )
+                                        ]
+                                , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> List.filter (Tuple.second >> (==) "look!") |> List.length |> Expect.atMost 1
+                                , lookups >> Expect.equal [ Ok """{"result":"On its way to Ana."}""" ]
+                                ]
+                        , clickButton "Don't send" >> anaGot >> Expect.equal []
+                        ]
+        , Test.test "text with only audio files goes in a message of its own" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> askingWith [ song ] [ sharp ] "Send Ana this song"
+                    |> calls "1" "send_message" """{"chat":"Ana","text":"our song","files":[1]}"""
+                    |> clickButton "Send message"
+                    |> Expect.all
+                        [ anaGot >> Expect.equal [ ( "audio", Nothing, Ok (Base64.fromBytes picture) ) ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> List.member ( Nothing, "our song" ) |> Expect.equal True
+                        ]
+        , Test.test "files keep their number in later prompts, until a new chat" <|
+            \() ->
+                let
+                    later =
+                        linked
+                            |> contactSends "hola!"
+                            |> askingWith [ song ] [ sharp ] "one"
+                            |> answers "1" "ok"
+                            |> attaches [ photo ]
+                            |> prompts "two"
+
+                    sends number =
+                        calls "2" "send_message" ("""{"chat":"Ana","files":[""" ++ number ++ "]}")
+                in
+                later
+                    |> Expect.all
+                        [ asked >> List.filter (Tuple.first >> (==) "user") >> List.map Tuple.second >> Expect.equal [ "one\n\n[Attached files: 1. song.mp3 (audio/mpeg)]", "two\n\n[Attached files: 2. cat.png (image/png)]" ]
+                        , sends "2" >> clickButton "Send message" >> anaGot >> Expect.equal [ ( "image", Nothing, Ok (Base64.fromBytes picture) ) ]
+                        , sends "3" >> errors >> Expect.equal [ "There is no attached file number 3: the user attached 2." ]
+                        , sends "0" >> errors >> Expect.equal [ "There is no attached file number 0: the user attached 2." ]
+                        , answers "2" "ok" >> clickButton "New chat" >> prompts "three" >> calls "3" "send_message" """{"chat":"Ana","files":[1]}""" >> errors >> Expect.equal [ "There is no attached file number 1: the user attached 0." ]
+                        ]
+        , Test.test "any file can be attached for a model that can send it, only pictures for another" <|
+            \() ->
+                [ [ sharp ], [ { sharp | remote = True } ] ]
+                    |> List.map
+                        (\models ->
+                            linked
+                                |> askingAmong models "hi"
+                                |> clickButton
+                                    (if List.any .remote models then
+                                        "Attach images"
+
+                                     else
+                                        "Attach files"
+                                    )
+                                |> (\run -> ProgramTest.getOutgoingPortValues "select" run.test |> Result.withDefault [] |> List.map (Json.Encode.encode 0))
+                        )
+                    |> Expect.equal [ [ "[]" ], [ """["image/*"]""" ] ]
+        , Test.test "a voice message is spoken, can be heard first, and goes out as one once approved" <|
+            \() ->
+                let
+                    recording =
+                        linked |> contactSends "hola!" |> dictates [ sharp, voice ]
+
+                    heard =
+                        recording |> speaks |> records [ "AQID", "BAUG" ]
+                in
+                Expect.all
+                    [ \() -> recording |> expectView [ Selector.text "Recording the voice message…" ]
+                    , \() -> recording |> toSpeak |> Expect.equal [ """{"model":"phonon","input":"On my way","response_format":"pcm"}""" ]
+                    , \() -> heard |> expectView [ Selector.tag "audio" ]
+                    , \() -> heard |> expectView [ Selector.text "“On my way”" ]
+                    , \() -> heard |> anaGot |> Expect.equal []
+                    , \() ->
+                        heard
+                            |> clickButton "Send message"
+                            |> Expect.all
+                                [ anaGot >> Expect.equal [ ( "audio", Nothing, Ok (Base64.fromBytes (Ogg.opus (List.map Hex.toBytes [ "010203", "040506" ]))) ) ]
+                                , \run ->
+                                    FakeWhatsApp.media FakeWhatsApp.anaJid run.world.server
+                                        |> List.map (\m -> ( m.mimetype, Maybe.map (\said -> ( said.seconds, Hex.fromBytes said.waveform )) m.voice ))
+                                        |> Expect.equal [ ( Just "audio/ogg; codecs=opus", Just ( 1, "003264" ) ) ]
+                                , \run -> sentMessageTypes run |> List.concatMap Tuple.second |> List.all ((==) "ptt") |> Expect.equal True
+                                , lookups >> Expect.equal [ Ok """{"result":"On its way to Ana."}""" ]
+                                ]
+                    ]
+                    ()
+        , Test.test "a voice message that can't be recorded is an error, and nothing goes out" <|
+            \() ->
+                let
+                    recording =
+                        linked |> contactSends "hola!" |> dictates [ sharp, voice ]
+                in
+                Expect.all
+                    [ \() -> linked |> contactSends "hola!" |> dictates [ sharp, { voice | remote = True } ] |> errors |> Expect.equal [ "Not sent: there is no speech model on the user's Ollama. They could install one, such as phonon:multilingual." ]
+                    , \() -> recording |> spoke (Err (Ollama.Client.BadStatus { status = 400, message = "no speakable text" })) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: HTTP 400: no speakable text" ]
+                    , \() -> recording |> speaks |> (\run -> toElm "VoiceEncodeErr" [ ( "id", Json.Encode.int (speaking run) ), ( "error", Json.Encode.string "no Opus" ) ] run) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: the browser can't encode it: no Opus" ]
+                    , \() -> recording |> speaks |> records [] |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: the speech model made no sound." ]
+                    , \() -> linked |> contactSends "hola!" |> askingWith [ song ] [ sharp, voice ] "?" |> calls "1" "send_message" """{"chat":"Ana","text":"hi","voice":true,"files":[1]}""" |> errors |> Expect.equal [ "A voice message can't bring files. Send them in a message of their own, without voice." ]
+                    ]
+                    ()
+        , Test.test "a recording that was stopped never stands in for the next one" <|
+            \() ->
+                let
+                    first =
+                        linked |> contactSends "hola!" |> dictates [ sharp, voice ]
+
+                    next =
+                        first |> clickButton "Stop" |> prompts "again" |> calls "2" "send_message" """{"chat":"Ana","text":"Something else","voice":true}"""
+                in
+                next
+                    |> toElm "VoiceEncodeOk" [ ( "id", Json.Encode.int (speaking first) ), ( "packets", Json.Encode.list Json.Encode.string [ "AQID" ] ), ( "waveform", Json.Encode.string "" ) ]
+                    |> Expect.all
+                        [ expectView [ Selector.text "Recording the voice message…" ]
+                        , speaks >> records [ "AQID" ] >> expectView [ Selector.text "“Something else”" ]
+                        ]
+        , Test.test "messages are found by the kind of file they bring" <|
+            \() ->
+                let
+                    run =
+                        linked
+                            |> contactSends "no file"
+                            |> contactSendsMedia (attached Message.Image)
+                            |> contactSendsMedia (attached Message.Audio)
+
+                    found kind =
+                        run |> asking "?" |> calls "1" "read_messages" ("""{"file":\"""" ++ kind ++ "\"}") |> ids |> List.length
+                in
+                List.map found [ "photo", "audio", "any", "video" ]
+                    |> Expect.equal [ 1, 1, 2, 0 ]
+        , Test.test "a photo is downloaded and goes to a model that sees" <|
+            \() ->
+                opening [ sharp ] Message.Image
+                    |> Expect.all
+                        [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"images":"Attached: the picture"}""" ]
+                        , pictures >> Expect.equal [ Base64.fromBytes picture ]
+                        , expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "What the model saw") ]
+                        ]
+        , Test.test "a model that can't see hears so, and gets no picture" <|
+            \() ->
+                opening [ { sharp | capabilities = [ Ollama.Models.Completion, Ollama.Models.Tools ] } ] Message.Image
+                    |> Expect.all
+                        [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"note":"You can't see pictures. The user could pick a model with vision."}""" ]
+                        , pictures >> Expect.equal []
+                        ]
+        , Test.test "an audio is decoded, and transcribed by the local model that listens, never a cloud one" <|
+            \() ->
+                opening [ sharp, { ears | name = "cloud", remote = True }, ears ] Message.Audio
+                    |> Expect.all
+                        [ expectView [ Selector.text "Opening the file…" ]
+                        , toDecode >> Expect.equal [ ( False, Base64.fromBytes picture ) ]
+                        , decodes { seconds = 4.2, frames = [], audio = Just "UklGRg==" }
+                            >> Expect.all
+                                [ expectView [ Selector.text "Listening…" ]
+                                , toTranscribe >> List.map (List.drop 1) >> Expect.equal [ [ "gemma4", "UklGRg==" ] ]
+                                , transcribes (Ok "see you at 8:40")
+                                    >> Expect.all
+                                        [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"seconds":4,"transcript":"see you at 8:40"}""" ]
+                                        , expectView [ Selector.text "“see you at 8:40”" ]
+                                        ]
+                                , transcribes (Err Ollama.Client.Timeout)
+                                    >> notes
+                                    >> Expect.equal [ "Its sound couldn't be transcribed: The request timed out." ]
+                                ]
+                        ]
+        , Test.test "without a local model that listens, the model hears what is missing" <|
+            \() ->
+                opening [ sharp, { ears | remote = True } ] Message.Audio
+                    |> decodes { seconds = 4, frames = [], audio = Just "UklGRg==" }
+                    |> Expect.all
+                        [ toTranscribe >> Expect.equal []
+                        , notes >> Expect.equal [ "Its sound couldn't be transcribed: none of the user's local models can listen. They could install one that takes audio, such as gemma4." ]
+                        ]
+        , Test.test "a video becomes stills and a transcript" <|
+            \() ->
+                opening [ sharp, ears ] Message.Video
+                    |> decodes { seconds = 2, frames = [ "AAAA", "BBBB" ], audio = Just "UklGRg==" }
+                    |> transcribes (Ok "look!")
+                    |> Expect.all
+                        [ toDecode >> Expect.equal [ ( True, Base64.fromBytes picture ) ]
+                        , lookups >> List.drop 1 >> Expect.equal [ Ok """{"images":"Attached: 2 stills of the video, in order and evenly spread","seconds":2,"transcript":"look!"}""" ]
+                        , pictures >> Expect.equal [ "AAAA", "BBBB" ]
+                        ]
+        , Test.test "a silent video isn't transcribed" <|
+            \() ->
+                opening [ sharp, ears ] Message.Video
+                    |> decodes { seconds = 1, frames = [ "AAAA" ], audio = Nothing }
+                    |> Expect.all
+                        [ toTranscribe >> Expect.equal []
+                        , notes >> Expect.equal [ "There is nothing to hear in it." ]
+                        ]
+        , Test.test "a file the browser can't play, one that is gone, a document and a made-up id are errors" <|
+            \() ->
+                Expect.all
+                    [ \() ->
+                        opening [ sharp, ears ] Message.Audio
+                            |> (\run -> run |> toElm "MediaDecodeErr" [ ( "key", Json.Encode.string (decoding run) ), ( "error", Json.Encode.string "EncodingError" ) ])
+                            |> errors
+                            |> Expect.equal [ "The browser can't play this file: EncodingError" ]
+                    , \() ->
+                        linked
+                            |> contactSendsMedia (attached Message.Audio)
+                            |> withServer FakeWhatsApp.forgetMedia
+                            |> opens [ sharp, ears ]
+                            |> errors
+                            |> Expect.equal [ "The file couldn't be downloaded: HTTP 404. WhatsApp doesn't keep old files forever." ]
+                    , \() -> opening [ sharp ] Message.Document |> errors |> Expect.equal [ "Documents can't be opened here. The user can download it from the chat." ]
+                    , \() -> linked |> asking "?" |> calls "1" "open_file" """{"id":"nope"}""" |> errors |> Expect.equal [ "There is no file with the id nope. read_messages gives the ids." ]
+                    ]
+                    ()
+        , Test.test "stopped while it listens, what comes later is ignored and the next prompt goes out" <|
+            \() ->
+                opening [ sharp, ears ] Message.Audio
+                    |> decodes { seconds = 4, frames = [], audio = Just "UklGRg==" }
+                    |> clickButton "Stop"
+                    |> transcribes (Ok "too late")
+                    |> (\run -> { run | test = run.test |> ProgramTest.fillIn "prompt" "Message" "never mind" |> ProgramTest.simulateDomEvent (Query.find [ Selector.id "prompt" ]) (keydown { key = "Enter", shift = False, composing = False }) })
+                    |> pump
+                    |> Expect.all
+                        [ errors >> Expect.equal [ "Stopped by the user." ]
+                        , roles >> Expect.equal [ "system", "user", "assistant", "tool", "assistant", "tool", "user" ]
+                        ]
+        ]
+
+
+photo : Tools.Attached
+photo =
+    { name = "cat.png", mimetype = "image/png", content = picture }
+
+
+song : Tools.Attached
+song =
+    { name = "song.mp3", mimetype = "audio/mpeg", content = picture }
+
+
+report : Tools.Attached
+report =
+    { name = "report.pdf", mimetype = "application/pdf", content = picture }
+
+
+voice : Ollama.Models.Model
+voice =
+    { name = "phonon", size = 1, capabilities = [ Ollama.Models.Speech ], remote = False }
+
+
+attaches : List Tools.Attached -> Run -> Run
+attaches files run =
+    { run | test = ProgramTest.update (Main.LoadedAttachments files) run.test }
+
+
+askingWith : List Tools.Attached -> List Ollama.Models.Model -> String -> Run -> Run
+askingWith files models prompt =
+    attaches files >> askingAmong models prompt
+
+
+{-| What Ana got in files: kind, caption, and the content once decrypted.
+-}
+anaGot : Run -> List ( String, Maybe String, Result String String )
+anaGot run =
+    FakeWhatsApp.media FakeWhatsApp.anaJid run.world.server
+        |> List.map
+            (\m ->
+                ( Message.kindToString m.kind
+                , m.caption
+                , m.reference
+                    |> Maybe.andThen (\r -> FakeWhatsApp.download r run.world.server |> Maybe.map (MediaCrypto.decrypt (Media.cryptoKind m.kind) r))
+                    |> Result.fromMaybe "not on the CDN"
+                    |> Result.andThen (Result.mapError MediaCrypto.errorToString)
+                    |> Result.map Base64.fromBytes
+                )
+            )
+
+
+{-| The model wants to say "On my way" to Ana.
+-}
+dictates : List Ollama.Models.Model -> Run -> Run
+dictates models =
+    askingAmong models "Tell Ana I'm on my way, in a voice message"
+        >> calls "1" "send_message" """{"chat":"Ana","text":"On my way","voice":true}"""
+
+
+speaks : Run -> Run
+speaks =
+    spoke (Ok picture)
+
+
+spoke : Result Ollama.Client.Error Bytes.Bytes -> Run -> Run
+spoke result run =
+    { run | test = ProgramTest.update (Main.Spoke (speaking run) result) run.test } |> pump
+
+
+{-| The browser's answer to the latest speech it was given.
+-}
+records : List String -> Run -> Run
+records packets run =
+    run
+        |> toElm "VoiceEncodeOk"
+            [ ( "id", Json.Encode.int (speaking run) )
+            , ( "packets", Json.Encode.list Json.Encode.string packets )
+            , ( "waveform", Json.Encode.string "ADJk" )
+            ]
+
+
+speaking : Run -> Int
+speaking run =
+    ProgramTest.getOutgoingPortValues "speak" run.test
+        |> Result.withDefault []
+        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.index 0 Json.Decode.int) >> Result.toMaybe)
+        |> List.head
+        |> Maybe.withDefault -1
+
+
+toSpeak : Run -> List String
+toSpeak run =
+    ProgramTest.getOutgoingPortValues "speak" run.test
+        |> Result.withDefault []
+        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.index 1 Json.Decode.value) >> Result.toMaybe)
+        |> List.map (Json.Encode.encode 0)
+
+
+{-| A local model that sees but can't listen.
+-}
+sharp : Ollama.Models.Model
+sharp =
+    { name = "qwen4", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Vision, Ollama.Models.Tools ], remote = False }
+
+
+ears : Ollama.Models.Model
+ears =
+    { name = "gemma4", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Audio ], remote = False }
+
+
+attached : Message.Kind -> { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String }
+attached kind =
+    { kind = kind, content = picture, mimetype = "application/octet-stream", caption = Nothing, name = Nothing }
+
+
+{-| Ana sent a file, and the model found it and opens it.
+-}
+opening : List Ollama.Models.Model -> Message.Kind -> Run
+opening models kind =
+    linked |> contactSendsMedia (attached kind) |> opens models
+
+
+opens : List Ollama.Models.Model -> Run -> Run
+opens models run =
+    let
+        reading =
+            run |> askingAmong models "What did Ana send?" |> calls "1" "read_messages" "{}"
+    in
+    reading |> calls "2" "open_file" ("""{"id":\"""" ++ String.concat (ids reading) ++ "\"}")
+
+
+{-| The browser's answer to the latest file it was given.
+-}
+decodes : { seconds : Float, frames : List String, audio : Maybe String } -> Run -> Run
+decodes media run =
+    run
+        |> toElm "MediaDecodeOk"
+            [ ( "key", Json.Encode.string (decoding run) )
+            , ( "seconds", Json.Encode.float media.seconds )
+            , ( "frames", Json.Encode.list Json.Encode.string media.frames )
+            , ( "audio", media.audio |> Maybe.map Json.Encode.string |> Maybe.withDefault Json.Encode.null )
+            ]
+
+
+transcribes : Result Ollama.Client.Error String -> Run -> Run
+transcribes result run =
+    { run | test = ProgramTest.update (Main.Transcribed (decoding run) result) run.test } |> pump
+
+
+decoding : Run -> String
+decoding =
+    sentMedia (Json.Decode.field "key" Json.Decode.string) >> List.head >> Maybe.withDefault ""
+
+
+toDecode : Run -> List ( Bool, String )
+toDecode =
+    sentMedia (Json.Decode.map2 Tuple.pair (Json.Decode.field "video" Json.Decode.bool) (Json.Decode.field "data" Json.Decode.string))
+
+
+sentMedia : Json.Decode.Decoder a -> Run -> List a
+sentMedia decoder run =
+    ProgramTest.getOutgoingPortValues "interopFromElm" run.test
+        |> Result.withDefault []
+        |> List.filterMap
+            (Json.Decode.decodeValue
+                (Json.Decode.field "tag" Json.Decode.string
+                    |> Json.Decode.andThen
+                        (\tag ->
+                            if tag == "DecodeMedia" then
+                                Json.Decode.field "data" decoder
+
+                            else
+                                Json.Decode.fail tag
+                        )
+                )
+                >> Result.toMaybe
+            )
+
+
+{-| The attachment's key, the model and the sound of each transcription asked for.
+-}
+toTranscribe : Run -> List (List String)
+toTranscribe run =
+    ProgramTest.getOutgoingPortValues "transcribe" run.test
+        |> Result.withDefault []
+        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.list Json.Decode.string) >> Result.toMaybe)
+
+
+ids : Run -> List String
+ids =
+    asked
+        >> List.filter (Tuple.first >> (==) "tool")
+        >> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "messages" (Json.Decode.list (Json.Decode.maybe (Json.Decode.field "id" Json.Decode.string)))) >> Result.toMaybe)
+        >> List.concat
+        >> List.filterMap identity
+
+
+notes : Run -> List String
+notes =
+    asked >> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "note" Json.Decode.string) >> Result.toMaybe)
+
+
+{-| The images that go with what tools returned, in the latest request.
+-}
+pictures : Run -> List String
+pictures run =
+    ProgramTest.getOutgoingPortValues "interopFromElm" run.test
+        |> Result.withDefault []
+        |> List.filterMap
+            (Json.Decode.decodeValue
+                (Json.Decode.at [ "data", "message", "body", "messages" ]
+                    (Json.Decode.list (Json.Decode.oneOf [ Json.Decode.field "images" (Json.Decode.list Json.Decode.string), Json.Decode.succeed [] ]))
+                )
+                >> Result.toMaybe
+            )
+        |> List.head
+        |> Maybe.withDefault []
+        |> List.concat
+
+
+{-| Ana wrote, and the model has a message for her.
+-}
+proposed : Run
+proposed =
+    linked
+        |> contactSends "hola!"
+        |> asking "Tell Ana I'm on my way"
+        |> calls "1" "send_message" """{"chat":"Ana","text":"on my way"}"""
+
+
+{-| On the Ollama page, with a local and a cloud model, the prompt sent.
+-}
+asking : String -> Run -> Run
+asking =
+    askingAmong
+        [ { name = "qwen4", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Tools ], remote = False }
+        , { name = "gpt-oss:120b-cloud", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Tools ], remote = True }
+        ]
+
+
+askingAmong : List Ollama.Models.Model -> String -> Run -> Run
+askingAmong models prompt run =
+    { run
+        | test =
+            run.test
+                |> ProgramTest.clickLink "Ollama" "/ollama"
+                |> ProgramTest.update (Main.GotOllamaModels (Ok models))
+    }
+        |> prompts prompt
+
+
+prompts : String -> Run -> Run
+prompts prompt run =
+    { run
+        | test =
+            run.test
+                |> ProgramTest.fillIn "prompt" "Message" prompt
+                |> ProgramTest.simulateDomEvent (Query.find [ Selector.id "prompt" ]) (keydown { key = "Enter", shift = False, composing = False })
+    }
+        |> pump
+
+
+{-| The model's reply in stream `id` is a tool call.
+-}
+calls : String -> String -> String -> Run -> Run
+calls id name arguments =
+    replies id ("""{"role":"assistant","content":"","tool_calls":[{"function":{"name":\"""" ++ name ++ """","arguments":""" ++ arguments ++ "}}]}")
+
+
+answers : String -> String -> Run -> Run
+answers id text =
+    replies id ("""{"role":"assistant","content":\"""" ++ text ++ "\"}")
+
+
+replies : String -> String -> Run -> Run
+replies id reply =
+    let
+        event name fields =
+            toElm "OllamaEvent" [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string id ) :: fields) ) ]
+
+        line json =
+            event "Line" [ ( "line", Json.Encode.string json ) ]
+    in
+    event "Started" [ ( "controller", Json.Encode.string "AbortController" ) ]
+        >> line ("""{"message":""" ++ reply ++ ""","done":false}""")
+        >> line """{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}"""
+        >> event "Ended" []
+        >> pump
+
+
+{-| What the latest request tells the model that its tools returned.
+-}
+lookups : Run -> List (Result Json.Decode.Error String)
+lookups =
+    asked
+        >> List.filter (Tuple.first >> (==) "tool")
+        >> List.map (Tuple.second >> Json.Decode.decodeString (Json.Decode.dict Json.Decode.value) >> Result.map (Json.Encode.dict identity identity >> Json.Encode.encode 0))
+
+
+texts : Run -> Result String (List String)
+texts =
+    asked
+        >> List.filter (Tuple.first >> (==) "tool")
+        >> List.map Tuple.second
+        >> String.concat
+        >> Json.Decode.decodeString (Json.Decode.field "messages" (Json.Decode.list (Json.Decode.field "text" Json.Decode.string)))
+        >> Result.mapError Json.Decode.errorToString
+
+
+errors : Run -> List String
+errors =
+    asked >> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "error" Json.Decode.string) >> Result.toMaybe)
+
+
+roles : Run -> List String
+roles =
+    asked >> List.map Tuple.first
+
+
+{-| The role and content of the messages in the latest request to Ollama.
+-}
+asked : Run -> List ( String, String )
+asked run =
+    ProgramTest.getOutgoingPortValues "interopFromElm" run.test
+        |> Result.withDefault []
+        |> List.filterMap
+            (Json.Decode.decodeValue
+                (Json.Decode.at [ "data", "message", "body", "messages" ]
+                    (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "role" Json.Decode.string) (Json.Decode.field "content" Json.Decode.string)))
+                )
+                >> Result.toMaybe
+            )
+        |> List.head
+        |> Maybe.withDefault []
+
+
+chatting : Test.Test
+chatting =
+    Test.describe "The page"
+        [ Test.test "the send button sends too" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> typeDraft "hi Ana"
+                    |> (\run -> pump { run | test = ProgramTest.simulateDomEvent (Query.find [ Selector.tag "form", Selector.containing [ Selector.id "draft" ] ]) Event.submit run.test })
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Nothing, "hi Ana" ) ]
+                        , expectDraft ""
+                        ]
+        , Test.test "Shift+Enter and an input method's Enter don't send" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> Expect.all
+                        (List.map
+                            (\pressed run ->
+                                run.test
+                                    |> ProgramTest.expectView
+                                        (Query.find [ Selector.id "draft" ]
+                                            >> Event.simulate (keydown pressed |> (\( name, value ) -> Event.custom name value))
+                                            >> Event.toResult
+                                            >> Expect.err
+                                        )
+                            )
+                            [ { key = "Enter", shift = True, composing = False }, { key = "Enter", shift = False, composing = True } ]
+                        )
+        , Test.test "each chat keeps its own draft, and the list shows it" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> openChat "Ana"
+                    |> typeDraft "for Ana"
+                    |> startChat "15550009999@s.whatsapp.net"
+                    |> Expect.all
+                        [ expectDraft ""
+                        , expectChats [ Selector.text "for Ana" ]
+                        , openChat "Ana" >> expectDraft "for Ana"
+                        ]
+        , Test.test "editing a message leaves the draft alone" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "see you at 5"
+                    |> typeDraft "half a thought"
+                    |> inMessage "see you at 5" (ProgramTest.clickButton "Edit")
+                    |> Expect.all
+                        [ expectDraft "see you at 5"
+                        , (\run -> pump { run | test = press "Escape" run.test }) >> expectDraft "half a thought"
+                        ]
+        , Test.test "while the connection is down the chats stay, and what we send waits in the composer" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> openChat "Ana"
+                    |> toElm "SocketClosed" [ ( "code", Json.Encode.int 1006 ), ( "reason", Json.Encode.string "" ) ]
+                    |> say "are you there?"
+                    |> Expect.all
+                        [ expectChats [ Selector.text "hola!" ]
+                        , expectView [ Selector.text "Reconnecting…" ]
+                        , expectDraft "are you there?"
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal []
+                        ]
+        , Test.test "a contact isn't online or typing while we aren't connected" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> openChat "Ana"
+                    |> fromServer (FakeWhatsApp.contactTyping True)
+                    |> Expect.all
+                        [ expectView [ Selector.text "typing…" ]
+                        , toElm "SocketClosed" [ ( "code", Json.Encode.int 1006 ), ( "reason", Json.Encode.string "" ) ]
+                            >> (\run -> ProgramTest.expectViewHasNot [ Selector.text "typing…" ] run.test)
+                        ]
+        , Test.test "what arrives in the open chat while on another page is unread until we are back" <|
+            \() ->
+                let
+                    away =
+                        linked
+                            |> contactSends "one"
+                            |> openChat "Ana"
+                            |> follow "Ollama" "/ollama"
+                            |> contactSends "two"
+                in
+                away
+                    |> Expect.all
+                        [ expectView [ labelled "Unread messages" ]
+                        , follow "Chats" "/" >> (\run -> ProgramTest.expectViewHasNot [ labelled "Unread messages" ] run.test)
+                        ]
+        , Test.test "the Unread filter shows only chats with something new" <|
+            \() ->
+                linked
+                    |> startChat "15550009999@s.whatsapp.net"
+                    |> say "hi there"
+                    |> contactSends "hola!"
+                    |> clickButton "Unread (1)"
+                    |> Expect.all
+                        [ expectChats [ Selector.text "Ana" ]
+                        , \run -> ProgramTest.expectView (Query.find [ Selector.id "chats" ] >> Query.hasNot [ Selector.text "hi there" ]) run.test
+                        ]
+        , Test.test "searching finds saved contacts without a chat yet" <|
+            \() ->
+                synced
+                    |> fromServer (FakeWhatsApp.phoneChanges "15550009999@s.whatsapp.net" (AppState.SaveContact { name = "Zoë Marsh", firstName = Nothing }))
+                    |> searchFor "zoë"
+                    |> Expect.all
+                        [ \run -> ProgramTest.expectView (Query.find [ Selector.id "chats" ] >> Query.hasNot [ Selector.text "hola!" ]) run.test
+                        , openChat "Zoë Marsh" >> say "hi Zoë" >> expectInMessage "hi Zoë" []
+                        ]
+        , Test.test "a search with no matches says so" <|
+            \() -> synced |> searchFor "nobody" |> expectView [ Selector.text "Nothing matches “nobody”" ]
+        , Test.test "a long chat opens at its latest messages, with the earlier ones a click away" <|
+            \() ->
+                linked
+                    |> phoneSendsHistory history
+                    |> openChatWith "120363000000000000@g.us"
+                    |> Expect.all
+                        [ expectView [ Selector.text "message 520" ]
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.text "message 419" ] run.test
+                        , clickButton "Show earlier messages (420)" >> expectView [ Selector.text "message 419" ]
+                        ]
+        , Test.test "a web address in a message is a link, without the sentence's full stop" <|
+            \() ->
+                linked
+                    |> contactSends "look: https://elm-lang.org/docs. nice"
+                    |> openChat "Ana"
+                    |> expectView [ Selector.tag "a", Selector.attribute (Html.Attributes.href "https://elm-lang.org/docs"), Selector.exactText "https://elm-lang.org/docs" ]
+        , Test.test "a group's details list its members, us among them" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hola grupo")
+                    |> openChat "Weekend plans"
+                    |> clickButton "Chat details"
+                    |> (\run ->
+                            ProgramTest.expectView
+                                (Query.find [ labelled "Chat details", Selector.tag "aside" ]
+                                    >> Query.has [ Selector.text "Members", Selector.text "Bob", Selector.text "You" ]
+                                )
+                                run.test
+                       )
         ]
 
 
@@ -810,7 +1694,7 @@ content =
                                 |> Maybe.map (\m -> ( m.body, m.context.quote ))
                                 |> Expect.equal (Just ( Message.Text "sure", Just { id = firstReceivedId run, participant = Just FakeWhatsApp.anaJid, message = Just (Message.Text "lunch?") } ))
                         , expectInMessage "sure" [ Selector.containing [ Selector.text "lunch?" ] ]
-                        , \run -> ProgramTest.expectViewHasNot [ Selector.text "Replying to: lunch?" ] run.test
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.text "Replying to Ana" ] run.test
                         ]
         , Test.test "the quoted message shows above the composer until the reply is cancelled" <|
             \() ->
@@ -819,8 +1703,8 @@ content =
                     |> openChat "Ana"
                     |> inMessage "lunch?" (ProgramTest.clickButton "Reply")
                     |> Expect.all
-                        [ expectView [ Selector.text "Replying to: lunch?" ]
-                        , clickButton "Cancel" >> .test >> ProgramTest.expectViewHasNot [ Selector.text "Replying to: lunch?" ]
+                        [ expectView [ Selector.text "Replying to Ana" ]
+                        , clickButton "Cancel" >> .test >> ProgramTest.expectViewHasNot [ Selector.text "Replying to Ana" ]
                         ]
         , Test.test "reacting reaches the contact and our phone" <|
             \() ->
@@ -852,7 +1736,7 @@ content =
                     |> startChat FakeWhatsApp.anaJid
                     |> say "see you at 5"
                     |> inMessage "see you at 5" (ProgramTest.clickButton "Edit")
-                    |> (\run -> pump { run | test = run.test |> ProgramTest.fillIn "draft" "Message" "see you at 6" |> ProgramTest.clickButton "Save" })
+                    |> (\run -> pump { run | test = run.test |> ProgramTest.fillIn "draft" "Message" "see you at 6" |> press "Enter" })
                     |> Expect.all
                         [ \run ->
                             FakeWhatsApp.messages FakeWhatsApp.anaJid run.world.server
@@ -981,7 +1865,7 @@ appState =
                     |> Expect.all
                         [ \run -> FakeWhatsApp.published run.world.server |> Expect.equal [ ( "regular_low", AppState.Pin { jid = FakeWhatsApp.anaJid, pinned = True } ) ]
                         , expectView [ labelled "Pinned" ]
-                        , expectView [ Selector.text "Unpin" ]
+                        , expectView [ labelled "Unpin" ]
                         ]
         , Test.test "a pin made in the app is still there after a reload, which syncs from the stored version" <|
             \() ->
@@ -1133,14 +2017,35 @@ simulateEffects effect =
         Main.ListOllamaModels ->
             SimulatedEffect.Cmd.none
 
-        Main.SelectImages ->
+        Main.SelectAttachments types ->
+            SimulatedEffect.Ports.send "select" (Json.Encode.list Json.Encode.string types)
+
+        Main.ReadAttachments _ ->
             SimulatedEffect.Cmd.none
 
-        Main.ReadImages _ ->
+        Main.ScrollToEnd _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.MeasureTranscript ->
+            SimulatedEffect.Cmd.none
+
+        Main.MarkPlace _ ->
+            SimulatedEffect.Task.perform (\_ -> Main.Marked (Err (Browser.Dom.NotFound "nothing is laid out here"))) (SimulatedEffect.Task.succeed ())
+
+        Main.RestorePlace _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Focus _ ->
             SimulatedEffect.Cmd.none
 
         Main.Decide _ ->
             SimulatedEffect.Cmd.none
+
+        Main.Speak { id, request } ->
+            SimulatedEffect.Ports.send "speak" (Json.Encode.list identity [ Json.Encode.int id, Ollama.Speech.encode request ])
+
+        Main.Transcribe { key, request } ->
+            SimulatedEffect.Ports.send "transcribe" (Json.Encode.list Json.Encode.string [ key, request.model, Base64.fromBytes request.audio ])
 
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
@@ -1174,6 +2079,8 @@ flags =
     Json.Encode.object
         [ ( "scheme", Json.Encode.string "Light" )
         , ( "seed", Json.Encode.string "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==" )
+        , ( "now", Json.Encode.int 1765702800000 ) -- 2025-12-14 09:00 UTC
+        , ( "zone", Json.Encode.object [ ( "offset", Json.Encode.int 0 ), ( "eras", Json.Encode.list identity [] ) ] )
         ]
 
 
@@ -1537,8 +2444,8 @@ startChat jid run =
         { run
             | test =
                 run.test
-                    |> ProgramTest.fillIn "number" "Phone number" (String.split "@" jid |> List.head |> Maybe.withDefault "")
-                    |> ProgramTest.clickButton "Chat"
+                    |> ProgramTest.fillIn "search" "Search or start a chat" (String.split "@" jid |> List.head |> Maybe.withDefault "")
+                    |> ProgramTest.clickButton "Message +"
         }
 
 
@@ -1549,8 +2456,46 @@ say text run =
             | test =
                 run.test
                     |> ProgramTest.fillIn "draft" "Message" text
-                    |> ProgramTest.clickButton "Send"
+                    |> press "Enter"
         }
+
+
+{-| A key in the composer, on its own.
+-}
+press : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+press key =
+    ProgramTest.simulateDomEvent (Query.find [ Selector.id "draft" ]) (keydown { key = key, shift = False, composing = False })
+
+
+keydown : { key : String, shift : Bool, composing : Bool } -> ( String, Json.Encode.Value )
+keydown { key, shift, composing } =
+    ( "keydown"
+    , Json.Encode.object [ ( "key", Json.Encode.string key ), ( "shiftKey", Json.Encode.bool shift ), ( "isComposing", Json.Encode.bool composing ) ]
+    )
+
+
+follow : String -> String -> Run -> Run
+follow label url run =
+    pump { run | test = ProgramTest.clickLink label url run.test }
+
+
+{-| What waits in the composer.
+-}
+expectDraft : String -> Run -> Expect.Expectation
+expectDraft text run =
+    ProgramTest.expectView (Query.find [ Selector.id "draft" ] >> Query.has [ Selector.attribute (Html.Attributes.value text) ]) run.test
+
+
+{-| What the chat list shows.
+-}
+expectChats : List Selector.Selector -> Run -> Expect.Expectation
+expectChats selectors run =
+    ProgramTest.expectView (Query.find [ Selector.id "chats" ] >> Query.has selectors) run.test
+
+
+searchFor : String -> Run -> Run
+searchFor text run =
+    pump { run | test = ProgramTest.fillIn "search" "Search or start a chat" text run.test }
 
 
 requestCode : String -> Run -> Run
@@ -2018,7 +2963,7 @@ lastStanza run =
 messageSaying : String -> Query.Single msg -> Query.Single msg
 messageSaying text =
     Query.find [ Selector.attribute (Html.Attributes.attribute "aria-label" "Messages") ]
-        >> Query.find [ Selector.tag "li", Selector.containing [ Selector.text text ] ]
+        >> Query.find [ Selector.attribute (Html.Attributes.attribute "data-slot" "message-scroller-item"), Selector.containing [ Selector.text text ] ]
 
 
 inMessage : String -> (ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect) -> Run -> Run

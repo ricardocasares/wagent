@@ -187,7 +187,7 @@ full =
             , thinking = "I need the temperature."
             , calls = [ { name = "get_temperature", arguments = Encode.object [ ( "city", Encode.string "New York" ) ] } ]
             }
-        , Chat.ToolResult { name = "get_temperature", content = "22°C" }
+        , Chat.ToolResult { name = "get_temperature", content = "22°C", images = [] }
         ]
     , tools =
         [ { name = "get_temperature"

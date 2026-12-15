@@ -8,12 +8,14 @@ import Ollama.Client as Client
 
 
 {-| `size` is in bytes. `capabilities` is empty when the server doesn't report
-them (older servers).
+them (older servers). A `remote` model runs elsewhere (Ollama's cloud): the
+server passes the conversation on.
 -}
 type alias Model =
     { name : String
     , size : Int
     , capabilities : List Capability
+    , remote : Bool
     }
 
 
@@ -22,6 +24,8 @@ type Capability
     | Tools
     | Thinking
     | Vision
+    | Audio
+    | Speech
     | Embedding
     | Decision
     | Other String
@@ -36,7 +40,7 @@ decoder : Decode.Decoder (List Model)
 decoder =
     Decode.field "models"
         (Decode.list
-            (Decode.map3 Model
+            (Decode.map4 Model
                 (Decode.field "name" Decode.string)
                 (Decode.field "size" Decode.int)
                 (Decode.oneOf
@@ -45,6 +49,7 @@ decoder =
                     , Decode.succeed []
                     ]
                 )
+                (Decode.maybe (Decode.field "remote_host" Decode.string) |> Decode.map (\host -> Maybe.withDefault "" host /= ""))
             )
         )
 
@@ -63,6 +68,12 @@ capability name =
 
         "vision" ->
             Vision
+
+        "audio" ->
+            Audio
+
+        "speech" ->
+            Speech
 
         "embedding" ->
             Embedding

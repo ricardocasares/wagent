@@ -1,7 +1,9 @@
 module MainTest exposing (suite)
 
+import Browser.Dom
 import Dict
 import Expect
+import Html.Attributes
 import Http
 import InteropPorts
 import Json.Decode
@@ -18,6 +20,7 @@ import SimulatedEffect.Ports
 import SimulatedEffect.Process
 import SimulatedEffect.Task
 import Test
+import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 import WhatsApp.Client as Client
 
@@ -103,29 +106,43 @@ ollama =
                 |> ProgramTest.clickButton "Retry"
                 |> ProgramTest.simulateHttpOk "GET" "/api/tags" tags
                 |> ProgramTest.expectViewHas [ Selector.text "Ask qwen4:35b-a3b-nvfp4 anything." ]
-    , Test.test "sending a prompt streams the conversation, with thinking on" <|
+    , Test.test "sending a prompt streams the conversation, with thinking on and the WhatsApp tools" <|
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
-                |> ProgramTest.clickButton "Send"
+                |> pressEnter
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm"
                     (message "StreamOllama"
                         (Json.Decode.field "message"
-                            (Json.Decode.map3 (\t url body -> String.join " " [ t, url, Json.Encode.encode 0 body ])
+                            (Json.Decode.map5 (\t url think asked tools -> { tag = t, url = url, think = think, asked = asked, tools = tools })
                                 (Json.Decode.field "tag" Json.Decode.string)
                                 (Json.Decode.field "url" Json.Decode.string)
-                                (Json.Decode.field "body" Json.Decode.value)
+                                (Json.Decode.at [ "body", "think" ] Json.Decode.bool)
+                                (Json.Decode.at [ "body", "messages" ] (Json.Decode.list (Json.Decode.field "role" Json.Decode.string)))
+                                (Json.Decode.at [ "body", "tools" ] (Json.Decode.list (Json.Decode.at [ "function", "name" ] Json.Decode.string)))
                             )
                         )
                     )
                     (List.filterMap identity
-                        >> Expect.equal [ """Start /api/chat {"stream":true,"model":"qwen4:35b-a3b-nvfp4","messages":[{"role":"user","content":"Hi"}],"think":true}""" ]
+                        >> Expect.equal [ { tag = "Start", url = "/api/chat", think = True, asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message" ] } ]
+                    )
+    , Test.test "a cloud model gets neither the WhatsApp tools nor the system prompt" <|
+        \() ->
+            start flags
+                |> ProgramTest.clickLink "Ollama" "/ollama"
+                |> ProgramTest.simulateHttpOk "GET" "/api/tags" """{"models":[{"name":"gpt-oss:120b-cloud","remote_host":"https://ollama.com:443","size":384,"capabilities":["completion","tools"]}]}"""
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
+                    (message "StreamOllama" (Json.Decode.at [ "message", "body" ] (Json.Decode.map (Json.Encode.encode 0) Json.Decode.value)))
+                    (List.filterMap identity
+                        >> Expect.equal [ """{"stream":true,"model":"gpt-oss:120b-cloud","messages":[{"role":"user","content":"Hi"}]}""" ]
                     )
     , Test.test "the reply shows as it arrives, then joins the conversation" <|
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
-                |> ProgramTest.clickButton "Send"
+                |> pressEnter
                 |> streamEvent "Started" [ ( "controller", controller ) ]
                 |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"","thinking":"A greeting."},"done":false}"""
                 |> ProgramTest.ensureViewHas [ Selector.text "Thinking…" ]
@@ -135,12 +152,12 @@ ollama =
                 |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","eval_count":3}"""
                 |> streamEvent "Ended" []
                 |> ProgramTest.ensureViewHas [ Selector.text "Hello there." ]
-                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.text "Send" ]
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Send") ]
     , Test.test "stop aborts the stream and keeps what arrived" <|
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
-                |> ProgramTest.clickButton "Send"
+                |> pressEnter
                 |> streamEvent "Started" [ ( "controller", controller ) ]
                 |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"Hel"},"done":false}"""
                 |> ProgramTest.clickButton "Stop"
@@ -153,7 +170,7 @@ ollama =
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
-                |> ProgramTest.clickButton "Send"
+                |> pressEnter
                 |> streamEvent "Started" [ ( "controller", controller ) ]
                 |> streamEvent "Failed" [ ( "status", Json.Encode.int 404 ), ( "error", Json.Encode.string """{"error":"model 'qwen4' not found"}""" ) ]
                 |> ProgramTest.expectViewHas [ Selector.text "HTTP 404: model 'qwen4' not found" ]
@@ -217,6 +234,16 @@ decisions =
                         >> Expect.equal (Ok [ "action", "sentiment", "spam", "attack" ])
                     )
     ]
+
+
+{-| In the composer, not while an input method is composing.
+-}
+pressEnter : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+pressEnter =
+    ProgramTest.simulateDomEvent (Query.find [ Selector.id "prompt" ])
+        ( "keydown"
+        , Json.Encode.object [ ( "key", Json.Encode.string "Enter" ), ( "shiftKey", Json.Encode.bool False ), ( "isComposing", Json.Encode.bool False ) ]
+        )
 
 
 {-| Clef's answers about the first email, in the documented response shape.
@@ -310,10 +337,25 @@ simulateEffects effect =
                 , expect = SimulatedEffect.Http.expectStringResponse Main.GotOllamaModels (Ollama.Client.fromResponse Ollama.Models.decoder)
                 }
 
-        Main.SelectImages ->
+        Main.SelectAttachments _ ->
             SimulatedEffect.Cmd.none
 
-        Main.ReadImages _ ->
+        Main.ReadAttachments _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.ScrollToEnd _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.MeasureTranscript ->
+            SimulatedEffect.Cmd.none
+
+        Main.MarkPlace _ ->
+            SimulatedEffect.Task.perform (\_ -> Main.Marked (Err (Browser.Dom.NotFound "nothing is laid out here"))) (SimulatedEffect.Task.succeed ())
+
+        Main.RestorePlace _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Focus _ ->
             SimulatedEffect.Cmd.none
 
         Main.Decide { pass, index, request } ->
@@ -327,6 +369,12 @@ simulateEffects effect =
                         )
                 }
 
+        Main.Speak _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Transcribe _ ->
+            SimulatedEffect.Cmd.none
+
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
 
@@ -338,6 +386,8 @@ flags =
     Json.Encode.object
         [ ( "scheme", Json.Encode.string "Light" )
         , ( "seed", Json.Encode.string "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==" )
+        , ( "now", Json.Encode.int 1765702800000 ) -- 2025-12-14 09:00 UTC
+        , ( "zone", Json.Encode.object [ ( "offset", Json.Encode.int 0 ), ( "eras", Json.Encode.list identity [] ) ] )
         ]
 
 

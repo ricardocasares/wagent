@@ -102,6 +102,7 @@ suite =
                     , thumbnail = Nothing
                     , reference = Just { key = Hex.toBytes "0102", path = Just "/v/x?y=1", url = Just "https://mmg.whatsapp.net/v/x?y=1", sha256 = Just (Hex.toBytes "03"), encSha256 = Just (Hex.toBytes "04"), length = Just 5000000000 }
                     , timestamp = Just 1765700000
+                    , voice = Nothing
                     }
                     |> .bytes
                     |> Message.decode
@@ -298,9 +299,35 @@ content =
                     |> Expect.equal (Just { id = "3EB0Q", participant = Just "1@s.whatsapp.net", message = Just (Message.Text "quoted") })
         , Test.test "a media message goes in a media stanza naming its mediatype" <|
             \() ->
-                Message.media { kind = Message.Sticker, caption = Nothing, mimetype = Just "image/webp", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing }
+                Message.media { kind = Message.Sticker, caption = Nothing, mimetype = Just "image/webp", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Nothing }
                     |> (\e -> ( e.attrs, e.enc ))
                     |> Expect.equal ( [ ( "type", "media" ) ], [ ( "mediatype", "sticker" ) ] )
+        , Test.test "a voice message says how long and how loud it is, and that it is one" <|
+            \() ->
+                let
+                    encoded =
+                        Message.media { kind = Message.Audio, caption = Nothing, mimetype = Just "audio/ogg; codecs=opus", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Just { seconds = 9, waveform = Hex.toBytes "00326400" } }
+                in
+                ( encoded.enc, Hex.fromBytes encoded.bytes )
+                    |> Expect.equal
+                        ( [ ( "mediatype", "ptt" ) ]
+                        , Encode.message [ ( 8, Encode.message [ ( 2, Encode.string "audio/ogg; codecs=opus" ), ( 5, Encode.uint32 9 ), ( 6, Encode.bool True ), ( 19, Encode.bytes (Hex.toBytes "00326400") ) ] ) ]
+                            |> Encode.encode
+                            |> Hex.fromBytes
+                        )
+        , Test.test "an audio file isn't a voice message, whatever its length" <|
+            \() ->
+                [ [ ( 5, Encode.uint32 9 ) ], [ ( 5, Encode.uint32 9 ), ( 6, Encode.bool True ) ] ]
+                    |> List.map
+                        (\fields ->
+                            case Encode.message [ ( 8, Encode.message fields ) ] |> Encode.encode |> Message.decode |> Maybe.map .body of
+                                Just (Message.Media m) ->
+                                    Maybe.map .seconds m.voice
+
+                                _ ->
+                                    Nothing
+                        )
+                    |> Expect.equal [ Nothing, Just 9 ]
         ]
 
 

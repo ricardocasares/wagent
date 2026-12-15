@@ -1,7 +1,7 @@
 module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
-    , whatsApp, load, link, opened, received, closed, timer, elapsed, status
-    , chats, sendText, subject, read, sendReply, react, edit, revoke
+    , whatsApp, load, link, opened, received, closed, timer, elapsed, status, linkedTo
+    , chats, sendText, subject, groupInfo, read, sendReply, react, edit, revoke
     , Transfer, Request, fetched, resume, sendMedia, download, attachment
     , appState, modify
     , linkWithCode, presence, subscribe, compose, pause, setVisible, setName
@@ -13,8 +13,8 @@ are socket events and the timer it asks for; outputs are what to do with the soc
 what to persist.
 
 @docs Client, Status, Out, Server, Timer
-@docs whatsApp, load, link, opened, received, closed, timer, elapsed, status
-@docs chats, sendText, subject, read, sendReply, react, edit, revoke
+@docs whatsApp, load, link, opened, received, closed, timer, elapsed, status, linkedTo
+@docs chats, sendText, subject, groupInfo, read, sendReply, react, edit, revoke
 @docs Transfer, Request, fetched, resume, sendMedia, download, attachment
 @docs appState, modify
 @docs linkWithCode, presence, subscribe, compose, pause, setVisible, setName
@@ -155,7 +155,7 @@ type Status
     | Busy String
     | ShowQr String
     | ShowCode String
-    | Online { jid : String, name : Maybe String }
+    | Online
     | Failed String
 
 
@@ -1604,8 +1604,15 @@ groupChanged node ((Client model) as client) =
 {-| A group's subject, when we know it.
 -}
 subject : String -> Client -> Maybe String
-subject jid (Client model) =
-    Dict.get jid model.groups |> Maybe.map .subject
+subject jid =
+    groupInfo jid >> Maybe.map .subject
+
+
+{-| What we know of a group: its subject and members.
+-}
+groupInfo : String -> Client -> Maybe Group.Group
+groupInfo jid (Client model) =
+    Dict.get jid model.groups
 
 
 withMe : Client -> (Messages.Me -> Model -> ( Client, List Out )) -> ( Client, List Out )
@@ -2443,11 +2450,16 @@ confirmCode node ((Client model) as client) =
 -- PRESENCE
 
 
-{-| What we last heard about a contact's presence.
+{-| What we last heard about a contact's presence. Nothing while we aren't
+connected, as it is news no more.
 -}
 presence : String -> Client -> Maybe Presence.Presence
-presence jid (Client model) =
-    Dict.get jid model.presences
+presence jid ((Client model) as client) =
+    if status client == Online then
+        Dict.get jid model.presences
+
+    else
+        Nothing
 
 
 heard : BinaryNode.Node -> Client -> ( Client, List Out )
@@ -2613,17 +2625,8 @@ status (Client model) =
                 ( LoggingIn, _ ) ->
                     Busy "Logging in…"
 
-                ( Ready, Device.Paired _ account ) ->
+                ( Ready, Device.Paired _ _ ) ->
                     Online
-                        { jid = account.jid
-                        , name =
-                            case model.sync.pushName of
-                                Just pushName ->
-                                    Just pushName
-
-                                Nothing ->
-                                    account.name
-                        }
 
                 ( Ready, Device.Unpaired _ ) ->
                     Busy "Logging in…"
@@ -2652,6 +2655,22 @@ status (Client model) =
                     CodeTimedOut ->
                         "The pairing code expired."
                 )
+
+
+{-| The account this device is linked to, online or not; `Nothing` before it
+is linked and once it was logged out.
+-}
+linkedTo : Client -> Maybe { jid : String, lid : Maybe String, name : Maybe String }
+linkedTo (Client model) =
+    case ( model.session, model.device ) of
+        ( Stopped LoggedOut, _ ) ->
+            Nothing
+
+        ( _, Device.Paired _ linked ) ->
+            Just { jid = linked.jid, lid = linked.lid, name = model.sync.pushName |> orElse linked.name }
+
+        ( _, Device.Unpaired _ ) ->
+            Nothing
 
 
 {-| What the phone's "Link a device" camera reads.
@@ -2957,7 +2976,7 @@ receivedMedia node r ((Client model) as client) =
 media key; it is uploaded once we know where to (`media_conn`), and then the
 message referencing it goes out like a text.
 -}
-sendMedia : { chat : String, name : String, mimetype : String, content : Bytes.Bytes } -> Client -> ( Client, List Out )
+sendMedia : { chat : String, name : String, mimetype : String, content : Bytes.Bytes, caption : Maybe String, voice : Maybe Message.Voice } -> Client -> ( Client, List Out )
 sendMedia file ((Client model) as client) =
     case ( model.device, model.session ) of
         ( Device.Paired _ account, Live _ ) ->
@@ -2976,7 +2995,7 @@ sendMedia file ((Client model) as client) =
                     let
                         m =
                             { kind = kind
-                            , caption = Nothing
+                            , caption = file.caption
                             , mimetype = Just file.mimetype
                             , name =
                                 if kind == Message.Document then
@@ -2987,6 +3006,7 @@ sendMedia file ((Client model) as client) =
                             , thumbnail = Nothing
                             , reference = Just { key = mediaKey, path = Nothing, url = Nothing, sha256 = Just encrypted.sha256, encSha256 = Just encrypted.encSha256, length = Just encrypted.length }
                             , timestamp = Just model.clock
+                            , voice = file.voice
                             }
 
                         entry =
