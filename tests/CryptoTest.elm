@@ -1,6 +1,7 @@
 module CryptoTest exposing (suite)
 
-{-| Standard vectors: RFC 4231 (HMAC), RFC 5869 (HKDF), McGrew–Viega GCM, FIPS-197,
+{-| Standard vectors: RFC 4231 (HMAC), RFC 5869 (HKDF), RFC 7914 and the
+RFC 6070 inputs for SHA-256 (PBKDF2, cross-checked with node:crypto), McGrew–Viega GCM, FIPS-197,
 SP 800-38A (CTR, CBC), NIST CAVP HMAC\_DRBG. Generated from the crypto harness.
 -}
 
@@ -48,6 +49,30 @@ suite =
             , Test.test "RFC 5869 #3" <|
                 \() ->
                     Crypto.hkdf { salt = Hex.toBytes "", info = Hex.toBytes "", length = 42 } (Hex.toBytes "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") |> Hex.fromBytes |> Expect.equal "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+            , Test.test "PBKDF2-SHA256 RFC 7914 #1" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "73616c74", iterations = 1, length = 64 } (Hex.toBytes "706173737764") |> Hex.fromBytes |> Expect.equal "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+            , Test.test "PBKDF2-SHA256 RFC 7914 #2" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "4e61436c", iterations = 80000, length = 64 } (Hex.toBytes "50617373776f7264") |> Hex.fromBytes |> Expect.equal "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"
+            , Test.test "PBKDF2-SHA256 RFC 6070-style c=1" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "73616c74", iterations = 1, length = 32 } (Hex.toBytes "70617373776f7264") |> Hex.fromBytes |> Expect.equal "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+            , Test.test "PBKDF2-SHA256 RFC 6070-style c=2" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "73616c74", iterations = 2, length = 32 } (Hex.toBytes "70617373776f7264") |> Hex.fromBytes |> Expect.equal "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+            , Test.test "PBKDF2-SHA256 RFC 6070-style c=4096" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "73616c74", iterations = 4096, length = 32 } (Hex.toBytes "70617373776f7264") |> Hex.fromBytes |> Expect.equal "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+            , Test.test "PBKDF2-SHA256 RFC 6070-style long, 40 bytes" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "73616c7453414c5473616c7453414c5473616c7453414c5473616c7453414c5473616c74", iterations = 4096, length = 40 } (Hex.toBytes "70617373776f726450415353574f524470617373776f7264") |> Hex.fromBytes |> Expect.equal "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"
+            , Test.test "PBKDF2-SHA256 RFC 6070-style NULs, 16 bytes" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "7361006c74", iterations = 4096, length = 16 } (Hex.toBytes "7061737300776f7264") |> Hex.fromBytes |> Expect.equal "89b69d0516f829893c696226650a8687"
+            , Test.test "PBKDF2-SHA256 password longer than a block (node:crypto)" <|
+                \() ->
+                    Crypto.pbkdf2Sha256 { salt = Hex.toBytes "73616c74", iterations = 3, length = 32 } (Hex.toBytes "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") |> Hex.fromBytes |> Expect.equal "338c89a22703aed3e2d593f2febdd48122aedc8ee805d48b5aa2a6b2c2d3db60"
             , Test.test "GCM TC1 encrypt" <|
                 \() ->
                     Crypto.aesGcmEncrypt { key = Hex.toBytes "00000000000000000000000000000000", iv = Hex.toBytes "000000000000000000000000", aad = Hex.toBytes "" } (Hex.toBytes "") |> Maybe.map Hex.fromBytes |> Expect.equal (Just "58e2fccefa7e3061367f1d57a4e7455a")

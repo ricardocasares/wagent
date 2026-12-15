@@ -1,7 +1,7 @@
-module Crypto exposing (aesCbcDecrypt, aesCbcEncrypt, aesCtr, aesGcmDecrypt, aesGcmEncrypt, hkdf, hmacSha256, sha256)
+module Crypto exposing (aesCbcDecrypt, aesCbcEncrypt, aesCtr, aesGcmDecrypt, aesGcmEncrypt, hkdf, hmacSha256, pbkdf2Sha256, sha256)
 
 {-| The symmetric primitives of the WhatsApp protocol, in pure Elm: SHA-256,
-HMAC-SHA256, HKDF-SHA256 and AES (128, 192 or 256-bit keys) in GCM, CBC and
+HMAC-SHA256, HKDF-SHA256, PBKDF2-HMAC-SHA256 and AES (128, 192 or 256-bit keys) in GCM, CBC and
 CTR modes.
 
 AES is bitsliced like BearSSL's `aes_ct`: two blocks at a time, with bitwise
@@ -73,6 +73,228 @@ hkdf { salt, info, length } ikm =
                 okm (i + 1) t (Encode.bytes t :: acc)
     in
     take n (concat (List.reverse (okm 1 (concat []) [])))
+
+
+{-| PBKDF2-HMAC-SHA256 (RFC 8018) of a password. The HMAC key schedule is
+worked out once, so each iteration costs two SHA-256 compressions on words.
+-}
+pbkdf2Sha256 : { salt : Bytes.Bytes, iterations : Int, length : Int } -> Bytes.Bytes -> Bytes.Bytes
+pbkdf2Sha256 { salt, iterations, length } password =
+    let
+        short =
+            if Bytes.width password > 64 then
+                sha256 password
+
+            else
+                password
+
+        keyWords =
+            concat [ Encode.bytes short, zeros (64 - Bytes.width short) ]
+                |> decodeOr [] (words Bytes.BE 16)
+
+        inner =
+            compress sha256Initial (List.map (Bitwise.xor 0x36363636) keyWords)
+
+        outer =
+            compress sha256Initial (List.map (Bitwise.xor 0x5C5C5C5C) keyWords)
+
+        -- HMAC of a 32-byte message: one block after each pad block.
+        mac u =
+            digest (compress outer (digest (compress inner (u ++ shortPadding)) ++ shortPadding))
+
+        iterate n u t =
+            if n <= 0 then
+                t
+
+            else
+                let
+                    next =
+                        mac u
+                in
+                iterate (n - 1) next (List.map2 Bitwise.xor t next)
+
+        derived i =
+            let
+                first =
+                    hmacSha256 password (concat [ Encode.bytes salt, Encode.unsignedInt32 Bytes.BE i ])
+                        |> decodeOr [] (words Bytes.BE 8)
+            in
+            Encode.sequence (List.map (Encode.unsignedInt32 Bytes.BE) (iterate (iterations - 1) first first))
+    in
+    take length (concat (List.map derived (List.range 1 ((max 0 length + 31) // 32))))
+
+
+type alias Sha256 =
+    { a : Int, b : Int, c : Int, d : Int, e : Int, f : Int, g : Int, h : Int }
+
+
+sha256Initial : Sha256
+sha256Initial =
+    Sha256 0x6A09E667 0xBB67AE85 0x3C6EF372 0xA54FF53A 0x510E527F 0x9B05688C 0x1F83D9AB 0x5BE0CD19
+
+
+{-| The padding after 32 bytes of message that follow one 64-byte block.
+-}
+shortPadding : List Int
+shortPadding =
+    [ 0x80000000, 0, 0, 0, 0, 0, 0, 768 ]
+
+
+digest : Sha256 -> List Int
+digest s =
+    [ s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h ]
+
+
+{-| The SHA-256 compression function on a block of 16 big-endian words.
+-}
+compress : Sha256 -> List Int -> Sha256
+compress state message =
+    let
+        s =
+            shaRounds sha256Constants (schedule 48 (List.reverse message)) state
+    in
+    { a = Bitwise.shiftRightZfBy 0 (state.a + s.a)
+    , b = Bitwise.shiftRightZfBy 0 (state.b + s.b)
+    , c = Bitwise.shiftRightZfBy 0 (state.c + s.c)
+    , d = Bitwise.shiftRightZfBy 0 (state.d + s.d)
+    , e = Bitwise.shiftRightZfBy 0 (state.e + s.e)
+    , f = Bitwise.shiftRightZfBy 0 (state.f + s.f)
+    , g = Bitwise.shiftRightZfBy 0 (state.g + s.g)
+    , h = Bitwise.shiftRightZfBy 0 (state.h + s.h)
+    }
+
+
+{-| Extends the message schedule, kept newest first, by `n` words, and returns
+it oldest first.
+-}
+schedule : Int -> List Int -> List Int
+schedule n w =
+    case w of
+        _ :: w2 :: _ :: _ :: _ :: _ :: w7 :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: w15 :: w16 :: _ ->
+            if n <= 0 then
+                List.reverse w
+
+            else
+                schedule (n - 1) (Bitwise.shiftRightZfBy 0 (smallSigma1 w2 + w7 + smallSigma0 w15 + w16) :: w)
+
+        _ ->
+            List.reverse w
+
+
+shaRounds : List Int -> List Int -> Sha256 -> Sha256
+shaRounds ks ws s =
+    case ks of
+        k :: moreK ->
+            case ws of
+                w :: moreW ->
+                    let
+                        t1 =
+                            s.h + bigSigma1 s.e + Bitwise.xor s.g (Bitwise.and s.e (Bitwise.xor s.f s.g)) + k + w
+
+                        t2 =
+                            bigSigma0 s.a + Bitwise.or (Bitwise.and s.a s.b) (Bitwise.and s.c (Bitwise.or s.a s.b))
+                    in
+                    shaRounds moreK moreW { a = Bitwise.shiftRightZfBy 0 (t1 + t2), b = s.a, c = s.b, d = s.c, e = Bitwise.shiftRightZfBy 0 (s.d + t1), f = s.e, g = s.f, h = s.g }
+
+                [] ->
+                    s
+
+        [] ->
+            s
+
+
+rotr : Int -> Int -> Int
+rotr n x =
+    Bitwise.or (Bitwise.shiftRightZfBy n x) (Bitwise.shiftLeftBy (32 - n) x)
+
+
+bigSigma0 : Int -> Int
+bigSigma0 x =
+    Bitwise.xor (Bitwise.xor (rotr 2 x) (rotr 13 x)) (rotr 22 x)
+
+
+bigSigma1 : Int -> Int
+bigSigma1 x =
+    Bitwise.xor (Bitwise.xor (rotr 6 x) (rotr 11 x)) (rotr 25 x)
+
+
+smallSigma0 : Int -> Int
+smallSigma0 x =
+    Bitwise.xor (Bitwise.xor (rotr 7 x) (rotr 18 x)) (Bitwise.shiftRightZfBy 3 x)
+
+
+smallSigma1 : Int -> Int
+smallSigma1 x =
+    Bitwise.xor (Bitwise.xor (rotr 17 x) (rotr 19 x)) (Bitwise.shiftRightZfBy 10 x)
+
+
+sha256Constants : List Int
+sha256Constants =
+    [ 0x428A2F98
+    , 0x71374491
+    , 0xB5C0FBCF
+    , 0xE9B5DBA5
+    , 0x3956C25B
+    , 0x59F111F1
+    , 0x923F82A4
+    , 0xAB1C5ED5
+    , 0xD807AA98
+    , 0x12835B01
+    , 0x243185BE
+    , 0x550C7DC3
+    , 0x72BE5D74
+    , 0x80DEB1FE
+    , 0x9BDC06A7
+    , 0xC19BF174
+    , 0xE49B69C1
+    , 0xEFBE4786
+    , 0x0FC19DC6
+    , 0x240CA1CC
+    , 0x2DE92C6F
+    , 0x4A7484AA
+    , 0x5CB0A9DC
+    , 0x76F988DA
+    , 0x983E5152
+    , 0xA831C66D
+    , 0xB00327C8
+    , 0xBF597FC7
+    , 0xC6E00BF3
+    , 0xD5A79147
+    , 0x06CA6351
+    , 0x14292967
+    , 0x27B70A85
+    , 0x2E1B2138
+    , 0x4D2C6DFC
+    , 0x53380D13
+    , 0x650A7354
+    , 0x766A0ABB
+    , 0x81C2C92E
+    , 0x92722C85
+    , 0xA2BFE8A1
+    , 0xA81A664B
+    , 0xC24B8B70
+    , 0xC76C51A3
+    , 0xD192E819
+    , 0xD6990624
+    , 0xF40E3585
+    , 0x106AA070
+    , 0x19A4C116
+    , 0x1E376C08
+    , 0x2748774C
+    , 0x34B0BCB5
+    , 0x391C0CB3
+    , 0x4ED8AA4A
+    , 0x5B9CCA4F
+    , 0x682E6FF3
+    , 0x748F82EE
+    , 0x78A5636F
+    , 0x84C87814
+    , 0x8CC70208
+    , 0x90BEFFFA
+    , 0xA4506CEB
+    , 0xBEF9A3F7
+    , 0xC67178F2
+    ]
 
 
 
