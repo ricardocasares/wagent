@@ -264,7 +264,7 @@ suite =
                             |> Decision.ask "urgent"
                                 (Decision.noul (Decision.Text "Does this ticket need attention within the hour?") { false = Nothing, true = Nothing })
                     , images = []
-                    , keepAlive = Just Decision.Forever
+                    , keepAlive = Just Client.Forever
                     }
                     |> expectJson """{
     "model": "clef:cloud",
@@ -286,7 +286,7 @@ suite =
                         Decision.questions identity
                             |> Decision.ask "q" (Decision.choice (Decision.Text "Which?") ( True, "yes", Nothing ) ( False, "no", Just "Not at all" ) [])
                     , images = []
-                    , keepAlive = Just (Decision.Seconds 300)
+                    , keepAlive = Just (Client.Seconds 300)
                     }
                     |> expectJson """{"model":"nimble","state":["a","b"],"questions":{"q":{"type":"choice","instructions":"Which?","criteria":{"yes":null,"no":"Not at all"}}},"keep_alive":300}"""
         , Test.test "rejects an answer of another type" <|

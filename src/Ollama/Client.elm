@@ -1,4 +1,4 @@
-module Ollama.Client exposing (Config, Error(..), cloud, errorDecoder, expectBytes, expectJson, headers, local, post)
+module Ollama.Client exposing (Config, Error(..), KeepAlive(..), Option(..), cloud, encodeKeepAlive, errorDecoder, expectBytes, expectJson, headers, local, options, post)
 
 {-| Where an Ollama server lives and how to talk HTTP to it. Endpoint modules
 (`Ollama.Chat`, `Ollama.Embed`, …) build their bodies and decoders as pure
@@ -13,6 +13,7 @@ import Bytes
 import Bytes.Decode
 import Http
 import Json.Decode as Decode
+import Json.Encode as Encode
 
 
 {-| `url` has no trailing slash. `key` goes out as a bearer token: ollama.com
@@ -35,7 +36,8 @@ cloud key =
 
 
 {-| Why a call failed. `BadStatus` carries the server's own `error` message
-when the body has one, else the raw body.
+when the body has one, else the raw body. `Interrupted` is a stream that broke
+off after a `200`: an `{"error": …}` line, or no `"done": true` line.
 -}
 type Error
     = BadUrl String
@@ -43,6 +45,84 @@ type Error
     | NetworkError
     | BadStatus { status : Int, message : String }
     | BadBody String
+    | Interrupted String
+
+
+{-| How long the model stays loaded after a request (`keep_alive`; the server's
+default, 5 minutes unless configured, when left out). `Seconds` is positive:
+zero is `Unload`, a negative number `Forever`.
+-}
+type KeepAlive
+    = Seconds Int
+    | Forever
+    | Unload
+
+
+encodeKeepAlive : KeepAlive -> Encode.Value
+encodeKeepAlive keepAlive =
+    case keepAlive of
+        Seconds seconds ->
+            Encode.int seconds
+
+        Forever ->
+            Encode.int -1
+
+        Unload ->
+            Encode.int 0
+
+
+{-| Runtime model options (the documented ones). Only those listed are sent;
+the rest keep the model's defaults. `NumCtx` is the context length and
+`NumPredict` the maximum number of tokens to generate.
+-}
+type Option
+    = Seed Int
+    | Temperature Float
+    | TopK Int
+    | TopP Float
+    | MinP Float
+    | Stop (List String)
+    | NumCtx Int
+    | NumPredict Int
+
+
+{-| The `options` field of a request body: nothing when the list is empty.
+-}
+options : List Option -> List ( String, Encode.Value )
+options list =
+    if List.isEmpty list then
+        []
+
+    else
+        [ ( "options", Encode.object (List.map encodeOption list) ) ]
+
+
+encodeOption : Option -> ( String, Encode.Value )
+encodeOption option =
+    case option of
+        Seed seed ->
+            ( "seed", Encode.int seed )
+
+        Temperature temperature ->
+            ( "temperature", Encode.float temperature )
+
+        TopK k ->
+            ( "top_k", Encode.int k )
+
+        TopP p ->
+            ( "top_p", Encode.float p )
+
+        MinP p ->
+            ( "min_p", Encode.float p )
+
+        Stop sequences ->
+            ( "stop", Encode.list Encode.string sequences )
+
+        NumCtx tokens ->
+            ( "num_ctx", Encode.int tokens )
+
+        NumPredict tokens ->
+            ( "num_predict", Encode.int tokens )
 
 
 headers : Config -> List ( String, String )

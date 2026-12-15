@@ -1,9 +1,20 @@
 module Ollama.Decision exposing
-    ( Request, Content(..), KeepAlive(..)
-    , Questions, questions, ask
-    , Question, choice, noul, score
-    , Response, Choice, Score, Usage
-    , send, encode, decoder
+    ( Choice
+    , Content(..)
+    , Question
+    , Questions
+    , Request
+    , Response
+    , Score
+    , Usage
+    , ask
+    , choice
+    , decoder
+    , encode
+    , noul
+    , questions
+    , score
+    , send
     )
 
 {-| System One decisions (`POST /v1/systemone`): ask a decision model (Nimble,
@@ -64,7 +75,7 @@ type alias Request a =
     , state : Content
     , questions : Questions a
     , images : List Bytes.Bytes
-    , keepAlive : Maybe KeepAlive
+    , keepAlive : Maybe Client.KeepAlive
     }
 
 
@@ -76,16 +87,6 @@ type Content
     = Text String
     | Object (List ( String, Encode.Value ))
     | Array (List Encode.Value)
-
-
-{-| How long the model stays loaded after the request (the server's default,
-5 minutes unless configured, when `Nothing`). `Seconds` is positive: zero is
-`Unload`, a negative number `Forever`.
--}
-type KeepAlive
-    = Seconds Int
-    | Forever
-    | Unload
 
 
 
@@ -277,7 +278,7 @@ encode request =
             , [ ( "questions", Encode.object fields ) ]
             , case request.keepAlive of
                 Just keepAlive ->
-                    [ ( "keep_alive", encodeKeepAlive keepAlive ) ]
+                    [ ( "keep_alive", Client.encodeKeepAlive keepAlive ) ]
 
                 Nothing ->
                     []
@@ -376,16 +377,3 @@ encodeContent content =
 
         Array items ->
             Encode.list identity items
-
-
-encodeKeepAlive : KeepAlive -> Encode.Value
-encodeKeepAlive keepAlive =
-    case keepAlive of
-        Seconds seconds ->
-            Encode.int seconds
-
-        Forever ->
-            Encode.int -1
-
-        Unload ->
-            Encode.int 0

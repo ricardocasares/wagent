@@ -1,6 +1,6 @@
 module Ollama.WebTest exposing (suite)
 
-{-| Bodies and responses from https://docs.ollama.com/capabilities/web-search.
+{-| Bodies and responses from <https://docs.ollama.com/capabilities/web-search>.
 -}
 
 import Expect

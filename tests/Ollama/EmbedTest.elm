@@ -1,6 +1,6 @@
 module Ollama.EmbedTest exposing (suite)
 
-{-| Bodies and responses from https://docs.ollama.com/api/embed, plus what a
+{-| Bodies and responses from <https://docs.ollama.com/api/embed>, plus what a
 local Ollama 0.40.21 answered with a model that has no embedding support.
 -}
 
@@ -32,8 +32,8 @@ suite =
                         { model = "embeddinggemma"
                         , truncate = False
                         , dimensions = Just 128
-                        , keepAlive = Just -1
-                        , options = [ ( "num_ctx", Encode.int 2048 ) ]
+                        , keepAlive = Just Client.Forever
+                        , options = [ Client.NumCtx 2048 ]
                         }
                         (Embed.one "Generate embeddings for this text")
                         |> Encode.encode 0

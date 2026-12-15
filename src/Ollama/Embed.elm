@@ -19,16 +19,14 @@ import Ollama.Client as Client
 
 {-| `truncate` cuts inputs longer than the context window (the server's
 default); `False` makes them an error instead. `dimensions` shortens the
-vectors (for models that support it). `keepAlive` is how many seconds the
-model stays loaded afterwards: 0 unloads it at once, a negative number keeps
-it loaded. `options` are model options (`num_ctx`, …), sent as given.
+vectors (for models that support it).
 -}
 type alias Request =
     { model : String
     , truncate : Bool
     , dimensions : Maybe Int
-    , keepAlive : Maybe Int
-    , options : List ( String, Encode.Value )
+    , keepAlive : Maybe Client.KeepAlive
+    , options : List Client.Option
     }
 
 
@@ -112,13 +110,9 @@ encode settings (Input input) =
          ]
             ++ List.filterMap identity
                 [ Maybe.map (\dimensions -> ( "dimensions", Encode.int dimensions )) settings.dimensions
-                , Maybe.map (\seconds -> ( "keep_alive", Encode.int seconds )) settings.keepAlive
-                , if List.isEmpty settings.options then
-                    Nothing
-
-                  else
-                    Just ( "options", Encode.object settings.options )
+                , Maybe.map (\keepAlive -> ( "keep_alive", Client.encodeKeepAlive keepAlive )) settings.keepAlive
                 ]
+            ++ Client.options settings.options
         )
 
 

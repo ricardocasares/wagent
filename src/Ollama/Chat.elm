@@ -1,5 +1,5 @@
 module Ollama.Chat exposing
-    ( Request, request, Message(..), Answer, Call, Tool, Format(..), Think(..), Option(..)
+    ( Request, request, Message(..), Answer, Call, Tool, Format(..), Think(..)
     , send, Reply, Reason(..), Metrics
     , stream, Progress(..), started, step, end
     , Chunk(..), chunk
@@ -33,7 +33,7 @@ what arrived until then is in `Streaming`.
 
 # Request
 
-@docs Request, request, Message, Answer, Call, Tool, Format, Think, Option
+@docs Request, request, Message, Answer, Call, Tool, Format, Think
 
 
 # Send
@@ -66,17 +66,16 @@ import Ollama.Client as Client
 import Ollama.Stream as Stream
 
 
-{-| `think` absent uses the model's default. `keepAlive` is in seconds: `0`
-unloads the model right after the reply, a negative number keeps it loaded.
+{-| `think` absent uses the model's default.
 -}
 type alias Request =
     { model : String
     , messages : List Message
     , tools : List Tool
     , format : Maybe Format
-    , options : List Option
+    , options : List Client.Option
     , think : Maybe Think
-    , keepAlive : Maybe Int
+    , keepAlive : Maybe Client.KeepAlive
     }
 
 
@@ -149,21 +148,6 @@ type Think
     | Level String
 
 
-{-| Runtime options. Only the ones in the list are sent; the rest keep the
-model's defaults. `NumCtx` is the context length and `NumPredict` the
-maximum number of tokens to generate, in tokens.
--}
-type Option
-    = Seed Int
-    | Temperature Float
-    | TopK Int
-    | TopP Float
-    | MinP Float
-    | Stop (List String)
-    | NumCtx Int
-    | NumPredict Int
-
-
 {-| The request body, without `stream` (which `send` and `stream` set).
 -}
 encode : Request -> Encode.Value
@@ -191,11 +175,7 @@ fields req =
 
             Nothing ->
                 []
-        , if List.isEmpty req.options then
-            []
-
-          else
-            [ ( "options", Encode.object (List.map encodeOption req.options) ) ]
+        , Client.options req.options
         , case req.think of
             Just On ->
                 [ ( "think", Encode.bool True ) ]
@@ -209,8 +189,8 @@ fields req =
             Nothing ->
                 []
         , case req.keepAlive of
-            Just seconds ->
-                [ ( "keep_alive", Encode.int seconds ) ]
+            Just keepAlive ->
+                [ ( "keep_alive", Client.encodeKeepAlive keepAlive ) ]
 
             Nothing ->
                 []
@@ -291,34 +271,6 @@ encodeTool tool =
                 ]
           )
         ]
-
-
-encodeOption : Option -> ( String, Encode.Value )
-encodeOption option =
-    case option of
-        Seed seed ->
-            ( "seed", Encode.int seed )
-
-        Temperature temperature ->
-            ( "temperature", Encode.float temperature )
-
-        TopK k ->
-            ( "top_k", Encode.int k )
-
-        TopP p ->
-            ( "top_p", Encode.float p )
-
-        MinP p ->
-            ( "min_p", Encode.float p )
-
-        Stop sequences ->
-            ( "stop", Encode.list Encode.string sequences )
-
-        NumCtx tokens ->
-            ( "num_ctx", Encode.int tokens )
-
-        NumPredict tokens ->
-            ( "num_predict", Encode.int tokens )
 
 
 
@@ -428,13 +380,20 @@ count name =
     optional name Decode.int 0
 
 
+{-| A missing or `null` field is `default`; one of the wrong type still fails.
+-}
 optional : String -> Decode.Decoder a -> a -> Decode.Decoder a
 optional name valueDecoder default =
-    Decode.oneOf
-        [ Decode.field name (Decode.nullable valueDecoder)
-            |> Decode.map (Maybe.withDefault default)
-        , Decode.succeed default
-        ]
+    Decode.maybe (Decode.field name Decode.value)
+        |> Decode.andThen
+            (\present ->
+                case present of
+                    Just _ ->
+                        Decode.field name (Decode.nullable valueDecoder) |> Decode.map (Maybe.withDefault default)
+
+                    Nothing ->
+                        Decode.succeed default
+            )
 
 
 
@@ -498,7 +457,7 @@ end : Progress -> Progress
 end progress =
     case progress of
         Streaming partial ->
-            Failed { error = Client.BadBody "the stream ended before its \"done\": true line", partial = partial }
+            Failed { error = Client.Interrupted "the stream ended before its \"done\": true line", partial = partial }
 
         _ ->
             progress
@@ -535,13 +494,13 @@ chunk line =
             Error (Client.BadBody (Decode.errorToString error))
 
 
-{-| An error line arrives after a `200 OK`, so its `status` is 200.
+{-| An error line arrives after a `200 OK`: the stream is `Interrupted`.
 -}
 chunkDecoder : Decode.Decoder Chunk
 chunkDecoder =
     Decode.oneOf
         [ Client.errorDecoder
-            |> Decode.map (\message -> Error (Client.BadStatus { status = 200, message = message }))
+            |> Decode.map (Client.Interrupted >> Error)
         , Decode.field "done" Decode.bool
             |> Decode.andThen
                 (\done ->

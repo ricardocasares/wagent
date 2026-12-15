@@ -116,7 +116,7 @@ suite =
                 \() ->
                     Chat.chunk """{"error":"the model failed to generate a response"}"""
                         |> chunkSummary
-                        |> Expect.equal "error BadStatus 200 the model failed to generate a response"
+                        |> Expect.equal "error Interrupted the model failed to generate a response"
             , Test.test "a line that isn't a chunk" <|
                 \() ->
                     case Chat.chunk """{"done":false}""" of
@@ -149,13 +149,13 @@ suite =
                     List.foldl Chat.step Chat.started (List.take 4 thinkingStream)
                         |> Chat.end
                         |> progressSummary
-                        |> Expect.equal "failed BadBody content=Hi thinking=The user wants a greeting"
+                        |> Expect.equal "failed Interrupted content=Hi thinking=The user wants a greeting"
             , Test.test "an error line fails the stream, keeping what came before" <|
                 \() ->
                     List.foldl Chat.step Chat.started [ thinking1, """{"error":"the model failed to generate a response"}""", content1 ]
                         |> Chat.end
                         |> progressSummary
-                        |> Expect.equal "failed BadStatus content= thinking=The"
+                        |> Expect.equal "failed Interrupted content= thinking=The"
             , Test.test "lines after done change nothing" <|
                 \() ->
                     List.foldl Chat.step Chat.started (thinkingStream ++ [ content1 ])
@@ -210,9 +210,9 @@ full =
                     ]
                 )
             )
-    , options = [ Chat.Seed 42, Chat.Temperature 0, Chat.TopK 20, Chat.TopP 0.95, Chat.MinP 0.05, Chat.Stop [ "END" ], Chat.NumCtx 4096, Chat.NumPredict 200 ]
+    , options = [ Client.Seed 42, Client.Temperature 0, Client.TopK 20, Client.TopP 0.95, Client.MinP 0.05, Client.Stop [ "END" ], Client.NumCtx 4096, Client.NumPredict 200 ]
     , think = Just (Chat.Level "low")
-    , keepAlive = Just 300
+    , keepAlive = Just (Client.Seconds 300)
     }
 
 
@@ -304,8 +304,8 @@ chunkSummary chunk =
         Chat.Done reply ->
             "done " ++ answerSummary reply.message
 
-        Chat.Error (Client.BadStatus bad) ->
-            "error BadStatus " ++ String.fromInt bad.status ++ " " ++ bad.message
+        Chat.Error (Client.Interrupted message) ->
+            "error Interrupted " ++ message
 
         Chat.Error _ ->
             "error"
@@ -340,6 +340,9 @@ progressSummary progress =
 
                         Client.BadBody _ ->
                             "BadBody"
+
+                        Client.Interrupted _ ->
+                            "Interrupted"
 
                         _ ->
                             "other"

@@ -48,3 +48,8 @@ Elm 0.19.3 `Browser.application` + Vite + elm-ts-interop + Tailwind v4 + TypeScr
   - The user's choice is `Fixed Light | Fixed Dark | System` (default `System`). Loaded with `ReadLocalStorage` on init, saved on pick, under `ollapp.theme`.
   - Elm sets `.dark` on its root element; `@custom-variant dark` in `src/style.css` makes Tailwind's `dark:` follow it.
 - Tailwind scans `.elm` files via `@source` in `src/style.css`.
+
+## Ollama
+- Client library under `src/Ollama/` (imported `as` their last segment), not wired into `Main` yet. `Ollama.Client` holds what modules share: `Config` (`Client.local`, `Client.cloud key`), `Error`, `KeepAlive`, `Option`, `post`.
+- Endpoint modules expose pure `encode`/decoders (tested against doc examples and real server output) plus a `send`-style function: `Chat`, `Embed`, `Decision` (`/v1/systemone`), `Audio` (transcription), `Speech`, `Web` (search/fetch, ollama.com).
+- Streaming goes through a port: `Ollama.Stream` (Elm) and `src/ollama.ts` (TS) take the app's port (`Json.Encode.Value -> cmd` / the port's `send`). `ollama.ts` is the one TS module outside `main.ts`, so the wrapper stays port-agnostic; wire it with one `case` that calls `ollama(msg.data, …)`. `Chat.stream` starts a chat stream; `Chat.step`/`Chat.end` fold `Stream.Line`/`Stream.Ended` into a `Chat.Progress`.
