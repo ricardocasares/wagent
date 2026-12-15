@@ -17,6 +17,7 @@ import Time
 import Url
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
+import WhatsApp.Jid as Jid
 
 
 
@@ -642,12 +643,12 @@ viewChats app client me =
                     [ input [ id "number", attribute "aria-label" "Phone number", type_ "tel", placeholder "Phone number", value app.number, onInput ChangedNumber, class "min-w-0 flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 text-sm dark:border-slate-600" ] []
                     , button [ class "rounded bg-slate-200 px-2 text-sm dark:bg-slate-700" ] [ text "Chat" ]
                     ]
-                , ul [] (List.map (viewSummary app.chat) (Chat.summaries chats))
+                , ul [] (List.map (viewSummary client app.chat) (Chat.summaries chats))
                 ]
             , case app.chat of
                 Just jid ->
                     div [ class "grid grid-rows-[1fr_auto]" ]
-                        [ ul [ class "grid content-end gap-2 p-3" ] (List.map viewEntry (Chat.messages jid chats))
+                        [ ul [ class "grid content-end gap-2 p-3" ] (List.map (viewEntry (Jid.isGroup jid)) (Chat.messages jid chats))
                         , form [ onSubmit SentDraft, class "flex gap-2 border-t border-slate-200 p-2 dark:border-slate-700" ]
                             [ input [ id "draft", attribute "aria-label" "Message", placeholder "Message", value app.draft, onInput ChangedDraft, class "flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
                             , button [ class "rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500" ] [ text "Send" ]
@@ -660,8 +661,11 @@ viewChats app client me =
         ]
 
 
-viewSummary : Maybe String -> Chat.Summary -> Html Msg
-viewSummary selected summary =
+{-| A chat in the list, named after its group's subject, else the other
+side's push name.
+-}
+viewSummary : Client.Client -> Maybe String -> Chat.Summary -> Html Msg
+viewSummary client selected summary =
     li []
         [ button
             [ onClick (SelectedChat summary.jid)
@@ -674,22 +678,61 @@ viewSummary selected summary =
                 )
             , class "grid w-full gap-0.5 px-3 py-2 text-left hover:bg-slate-100 aria-[current=true]:bg-slate-200 dark:hover:bg-slate-800 dark:aria-[current=true]:bg-slate-700"
             ]
-            [ span [ class "font-medium" ] [ text (Maybe.withDefault summary.jid summary.name) ]
+            [ span [ class "font-medium" ]
+                [ text
+                    (case Client.subject summary.jid client of
+                        Just subject ->
+                            subject
+
+                        Nothing ->
+                            Maybe.withDefault summary.jid summary.name
+                    )
+                ]
             , span [ class "truncate text-sm text-slate-500" ] [ text summary.last.text ]
             ]
         ]
 
 
-viewEntry : Chat.Entry -> Html Msg
-viewEntry entry =
-    li
-        [ classList
-            [ ( "max-w-[75%] rounded-lg px-3 py-1.5", True )
-            , ( "justify-self-end bg-emerald-600 text-white", entry.fromMe )
-            , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
-            ]
-        ]
-        [ text entry.text ]
+{-| A message, under its sender's name in a group; or a line about the chat.
+-}
+viewEntry : Bool -> Chat.Entry -> Html Msg
+viewEntry inGroup entry =
+    case entry.kind of
+        Chat.Said ->
+            li
+                [ classList
+                    [ ( "max-w-[75%] rounded-lg px-3 py-1.5", True )
+                    , ( "justify-self-end bg-emerald-600 text-white", entry.fromMe )
+                    , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
+                    ]
+                ]
+                (if inGroup && not entry.fromMe then
+                    [ span [ class "block text-xs font-medium text-emerald-700 dark:text-emerald-400" ]
+                        [ text
+                            (case ( entry.name, Jid.parse entry.sender ) of
+                                ( Just name, _ ) ->
+                                    name
+
+                                ( Nothing, Just sender ) ->
+                                    if sender.server == Jid.server then
+                                        "+" ++ sender.user
+
+                                    else
+                                        sender.user
+
+                                ( Nothing, Nothing ) ->
+                                    entry.sender
+                            )
+                        ]
+                    , text entry.text
+                    ]
+
+                 else
+                    [ text entry.text ]
+                )
+
+        Chat.Info ->
+            li [ class "justify-self-center rounded-full bg-slate-100 px-3 py-0.5 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-400" ] [ text entry.text ]
 
 
 linkButton : String -> Html Msg

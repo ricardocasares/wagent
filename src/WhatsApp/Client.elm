@@ -1,7 +1,7 @@
 module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
     , whatsApp, load, link, opened, received, closed, timer, elapsed, status
-    , chats, sendText
+    , chats, sendText, subject
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -11,7 +11,7 @@ what to persist.
 
 @docs Client, Status, Out, Server, Timer
 @docs whatsApp, load, link, opened, received, closed, timer, elapsed, status
-@docs chats, sendText
+@docs chats, sendText, subject
 
 -}
 
@@ -25,11 +25,13 @@ import Dict
 import Drbg
 import Json.Decode
 import Json.Encode
+import Set
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
 import WhatsApp.Connection as Connection
 import WhatsApp.Creds as Creds
 import WhatsApp.Device as Device
+import WhatsApp.Group as Group
 import WhatsApp.Jid as Jid
 import WhatsApp.Message as Message
 import WhatsApp.Messages as Messages
@@ -58,6 +60,7 @@ type alias Model =
     , device : Device.Device
     , store : Messages.Store
     , chats : Chat.Chats
+    , groups : Dict.Dict String Group.Group
     , clock : Int
     , drbg : Drbg.Drbg
     , session : Session
@@ -80,6 +83,7 @@ type alias Connected =
     , phase : Phase
     , pending : Dict.Dict String Query
     , nextId : Int
+    , fetched : Set.Set String
     }
 
 
@@ -100,6 +104,8 @@ type Query
     | Ping
     | Devices Messages.Outgoing
     | Bundles Messages.Outgoing (List String)
+    | Metadata String
+    | Members Messages.Outgoing
 
 
 type Problem
@@ -170,6 +176,19 @@ load server seed entries =
                             Nothing
                     )
                 |> List.foldl Chat.insert Chat.empty
+
+        groups =
+            entries
+                |> Dict.toList
+                |> List.filterMap
+                    (\( key, value ) ->
+                        if String.startsWith "group:" key then
+                            Json.Decode.decodeString Group.decoder value |> Result.toMaybe |> Maybe.map (\g -> ( g.id, g ))
+
+                        else
+                            Nothing
+                    )
+                |> Dict.fromList
     in
     case Dict.get deviceKey entries of
         Just json ->
@@ -177,7 +196,7 @@ load server seed entries =
                 Ok device ->
                     let
                         client =
-                            Client { server = server, device = device, store = store, chats = stored, clock = 0, drbg = drbg0, session = Offline }
+                            Client { server = server, device = device, store = store, chats = stored, groups = groups, clock = 0, drbg = drbg0, session = Offline }
                     in
                     case device of
                         Device.Paired _ _ ->
@@ -196,7 +215,7 @@ load server seed entries =
                         device =
                             Device.Unpaired creds
                     in
-                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
+                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
 
                 Nothing ->
                     Err "cannot generate keys"
@@ -215,7 +234,7 @@ link ((Client model) as client) =
                         device =
                             Device.Unpaired creds
                     in
-                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, drbg = drbg })
+                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, drbg = drbg })
                         |> Tuple.mapSecond (\outs -> saveDevice device :: forget model :: outs)
 
                 Nothing ->
@@ -240,6 +259,9 @@ forget model =
             (List.map (\id -> ( Messages.preKey id, () )) (Dict.keys model.store.preKeys)
                 ++ List.map (\a -> ( "session:" ++ a, () )) (Dict.keys model.store.sessions)
                 ++ List.map (\k -> ( "sender-key:" ++ k, () )) (Dict.keys model.store.senderKeys)
+                ++ List.map (\g -> ( "own-sender-key:" ++ g, () )) (Dict.keys model.store.mine)
+                ++ List.map (\g -> ( "sender-key-memory:" ++ g, () )) (Dict.keys model.store.holders)
+                ++ List.map (\g -> ( Group.key g, () )) (Dict.keys model.groups)
                 ++ List.concatMap (\summary -> List.map (\e -> ( Chat.key e, () )) (Chat.messages summary.jid model.chats)) (Chat.summaries model.chats)
             )
         )
@@ -320,6 +342,7 @@ received data ((Client model) as client) =
                                 LoggingIn
                     , pending = Dict.empty
                     , nextId = 1
+                    , fetched = Set.empty
                     }
                 )
 
@@ -460,7 +483,13 @@ handleNode node client =
             send (ack node client) client
 
         "notification" ->
-            send (ack node client) client
+            case BinaryNode.attr "type" node of
+                Just "w:gp2" ->
+                    send (ack node client) client
+                        |> andThen (groupChanged node)
+
+                _ ->
+                    send (ack node client) client
 
         "call" ->
             send (ack node client) client
@@ -548,7 +577,7 @@ answered pending ok node client =
                             targets =
                                 Messages.devices me node
                         in
-                        case Messages.lacking targets model.store of
+                        case Messages.lacking (Messages.recipients outgoing targets model.store) model.store of
                             [] ->
                                 relay me outgoing targets client
 
@@ -573,6 +602,23 @@ answered pending ok node client =
                     relay me outgoing targets (Client { model | store = store, drbg = drbg })
                         |> Tuple.mapSecond ((::) (Save saves))
                 )
+
+        Metadata group ->
+            learned group ok node client
+
+        Members outgoing ->
+            learned outgoing.chat ok node client
+                |> andThen
+                    (\c ->
+                        withMe c
+                            (\me model ->
+                                if Dict.member outgoing.chat model.groups then
+                                    askDevices me outgoing c
+
+                                else
+                                    ( c, [] )
+                            )
+                    )
 
 
 
@@ -965,6 +1011,7 @@ receiveMessage node ((Client model) as client) =
                         { acked | attrs = acked.attrs ++ [ ( "error", "500" ) ] }
                     )
                 |> andThen (\c -> Maybe.map (\receipt -> send receipt c) r.receipt |> Maybe.withDefault ( c, [] ))
+                |> andThen (\c -> Maybe.map (\e -> lookUp e.chat c) r.entry |> Maybe.withDefault ( c, [] ))
                 |> Tuple.mapSecond ((::) (Save (r.saves ++ entrySave)))
 
         Device.Unpaired _ ->
@@ -972,12 +1019,13 @@ receiveMessage node ((Client model) as client) =
 
 
 {-| Sends a text: it shows in the chat right away, then the client asks for
-the devices to encrypt for (and their pre-keys, for new ones).
+the devices to encrypt for (and their pre-keys, for new ones). A group's
+members come from its metadata, fetched once per connection.
 -}
 sendText : { chat : String, text : String } -> Client -> ( Client, List Out )
 sendText outgoing ((Client model) as client) =
     case ( model.device, model.session ) of
-        ( Device.Paired creds account, Live _ ) ->
+        ( Device.Paired creds account, Live connected ) ->
             let
                 ( random, drbg ) =
                     Drbg.bytes 16 model.drbg
@@ -986,28 +1034,243 @@ sendText outgoing ((Client model) as client) =
                     Message.id random
 
                 entry =
-                    { chat = outgoing.chat, id = id, sender = account.jid, name = Nothing, fromMe = True, timestamp = model.clock, text = outgoing.text }
+                    { chat = outgoing.chat, id = id, sender = account.jid, name = Nothing, fromMe = True, timestamp = model.clock, text = outgoing.text, kind = Chat.Said }
 
                 me =
                     { creds = creds, account = account }
+
+                message =
+                    { chat = outgoing.chat, id = id, text = outgoing.text }
+
+                next =
+                    Client { model | drbg = drbg, chats = Chat.insert entry model.chats }
             in
-            query (Devices { chat = outgoing.chat, id = id, text = outgoing.text })
-                (Messages.devicesQuery me outgoing.chat)
-                (Client { model | drbg = drbg, chats = Chat.insert entry model.chats })
+            (if Jid.isGroup outgoing.chat && not (Set.member outgoing.chat connected.fetched && Dict.member outgoing.chat model.groups) then
+                query (Members message) (Group.query outgoing.chat) next
+
+             else
+                askDevices me message next
+            )
                 |> Tuple.mapSecond ((::) (Save [ ( Chat.key entry, Just (Json.Encode.encode 0 (Chat.encode entry)) ) ]))
 
         _ ->
             ( client, [] )
 
 
+{-| Asks for the devices a text goes to: the chat's and ours, or every
+member's of a group.
+-}
+askDevices : Messages.Me -> Messages.Outgoing -> Client -> ( Client, List Out )
+askDevices me outgoing ((Client model) as client) =
+    query (Devices outgoing)
+        (case Dict.get outgoing.chat model.groups of
+            Just group ->
+                Messages.membersQuery (List.map .jid group.participants)
+
+            Nothing ->
+                Messages.devicesQuery me outgoing.chat
+        )
+        client
+
+
 relay : Messages.Me -> Messages.Outgoing -> List String -> Client -> ( Client, List Out )
-relay me outgoing targets (Client model) =
+relay me outgoing targets ((Client model) as client) =
     let
-        encrypted =
-            Messages.encrypt me outgoing targets model.drbg model.store
+        sent encrypted =
+            send encrypted.stanza (Client { model | store = encrypted.store, drbg = encrypted.drbg })
+                |> Tuple.mapSecond ((::) (Save encrypted.saves))
     in
-    send encrypted.stanza (Client { model | store = encrypted.store, drbg = encrypted.drbg })
-        |> Tuple.mapSecond ((::) (Save encrypted.saves))
+    case ( Jid.isGroup outgoing.chat, Dict.get outgoing.chat model.groups ) of
+        ( False, _ ) ->
+            sent (Messages.encrypt me outgoing targets model.drbg model.store)
+
+        ( True, Just group ) ->
+            sent (Messages.encryptGroup me group.addressing outgoing targets model.drbg model.store)
+
+        ( True, Nothing ) ->
+            ( client, [] )
+
+
+
+-- GROUPS
+
+
+{-| A group's metadata arrived: keep it (and save it) for the chat list and
+for sending. When someone we knew as a member is gone, our sender key is
+replaced so they can't read on.
+-}
+learned : String -> Bool -> BinaryNode.Node -> Client -> ( Client, List Out )
+learned jid ok node ((Client model) as client) =
+    case ( ok, Group.parse node, model.session ) of
+        ( True, Ok group, Live connected ) ->
+            let
+                gone =
+                    Dict.get jid model.groups
+                        |> Maybe.map (\old -> List.any (\p -> not (List.any (\q -> q.jid == p.jid) group.participants)) old.participants)
+                        |> Maybe.withDefault False
+
+                ( store, keySaves ) =
+                    if gone then
+                        Messages.rekey jid model.store
+
+                    else
+                        ( model.store, [] )
+            in
+            ( Client { model | store = store, groups = Dict.insert jid group model.groups, session = Live { connected | fetched = Set.insert jid connected.fetched } }
+            , [ Save (keySaves ++ [ ( Group.key jid, Just (Json.Encode.encode 0 (Group.encode group)) ) ]) ]
+            )
+
+        _ ->
+            ( client, [] )
+
+
+{-| Asks for a group's metadata when we know nothing of it and haven't asked
+yet.
+-}
+lookUp : String -> Client -> ( Client, List Out )
+lookUp jid ((Client model) as client) =
+    case model.session of
+        Live connected ->
+            if Jid.isGroup jid && not (Dict.member jid model.groups) && not (List.member (Metadata jid) (Dict.values connected.pending)) then
+                query (Metadata jid) (Group.query jid) client
+
+            else
+                ( client, [] )
+
+        _ ->
+            ( client, [] )
+
+
+{-| A `<notification type=w:gp2>`: the group changed. Its metadata follows
+(or is fetched, when we have none), every change shows as a line in the
+chat, and when someone leaves, our sender key is replaced so they can't read
+on.
+-}
+groupChanged : BinaryNode.Node -> Client -> ( Client, List Out )
+groupChanged node ((Client model) as client) =
+    case ( BinaryNode.attr "from" node, model.device ) of
+        ( Just jid, Device.Paired _ account ) ->
+            let
+                author =
+                    BinaryNode.attr "participant" node |> Maybe.withDefault jid
+
+                notify =
+                    BinaryNode.attr "notify" node
+
+                changes =
+                    Group.changes node
+
+                own other =
+                    sameUser other account.jid || Maybe.withDefault False (Maybe.map (sameUser other) account.lid)
+
+                name other =
+                    if own other then
+                        "You"
+
+                    else
+                        (if sameUser other author then
+                            notify
+
+                         else
+                            Nothing
+                        )
+                            |> orElse
+                                (Chat.messages jid model.chats
+                                    |> List.filter (\e -> sameUser e.sender other)
+                                    |> List.filterMap .name
+                                    |> List.reverse
+                                    |> List.head
+                                )
+                            |> Maybe.withDefault (number other)
+
+                id =
+                    Maybe.withDefault "" (BinaryNode.attr "id" node)
+
+                entries =
+                    List.indexedMap
+                        (\i change ->
+                            { chat = jid
+                            , id =
+                                if i == 0 then
+                                    id
+
+                                else
+                                    id ++ "-" ++ String.fromInt i
+                            , sender = author
+                            , name = notify
+                            , fromMe = own author
+                            , timestamp = timestamp node
+                            , text = Group.describe name author change
+                            , kind = Chat.Info
+                            }
+                        )
+                        changes
+
+                group =
+                    case Dict.get jid model.groups of
+                        Just known ->
+                            Just (List.foldl Group.apply known changes)
+
+                        Nothing ->
+                            List.filterMap
+                                (\change ->
+                                    case change of
+                                        Group.Created created ->
+                                            Just created
+
+                                        _ ->
+                                            Nothing
+                                )
+                                changes
+                                |> List.head
+
+                leaving =
+                    List.any
+                        (\change ->
+                            case change of
+                                Group.Removed _ ->
+                                    True
+
+                                Group.Left _ ->
+                                    True
+
+                                _ ->
+                                    False
+                        )
+                        changes
+
+                ( store, keySaves ) =
+                    if leaving then
+                        Messages.rekey jid model.store
+
+                    else
+                        ( model.store, [] )
+            in
+            ( Client
+                { model
+                    | store = store
+                    , chats = List.foldl Chat.insert model.chats entries
+                    , groups = Maybe.map (\g -> Dict.insert jid g model.groups) group |> Maybe.withDefault model.groups
+                    , clock = max model.clock (timestamp node)
+                }
+            , [ Save
+                    (keySaves
+                        ++ List.map (\e -> ( Chat.key e, Just (Json.Encode.encode 0 (Chat.encode e)) )) entries
+                        ++ (group |> Maybe.map (\g -> [ ( Group.key jid, Just (Json.Encode.encode 0 (Group.encode g)) ) ]) |> Maybe.withDefault [])
+                    )
+              ]
+            )
+                |> andThen (lookUp jid)
+
+        _ ->
+            ( client, [] )
+
+
+{-| A group's subject, when we know it.
+-}
+subject : String -> Client -> Maybe String
+subject jid (Client model) =
+    Dict.get jid model.groups |> Maybe.map .subject
 
 
 withMe : Client -> (Messages.Me -> Model -> ( Client, List Out )) -> ( Client, List Out )
@@ -1162,6 +1425,42 @@ prefix condition whenTrue whenFalse =
          else
             whenFalse
         )
+
+
+sameUser : String -> String -> Bool
+sameUser a b =
+    case ( Jid.parse a, Jid.parse b ) of
+        ( Just x, Just y ) ->
+            x.user == y.user && x.server == y.server
+
+        _ ->
+            False
+
+
+{-| How to call someone we have no name for: their phone number.
+-}
+number : String -> String
+number jid =
+    case Jid.parse jid of
+        Just j ->
+            if j.server == Jid.server then
+                "+" ++ j.user
+
+            else
+                j.user
+
+        Nothing ->
+            jid
+
+
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse fallback first =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            fallback
 
 
 same : Bytes.Bytes -> Bytes.Bytes -> Bool

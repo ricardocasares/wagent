@@ -2,6 +2,7 @@ module WhatsApp.Messages exposing
     ( Store, Me, load, preKey, addPreKeys, clear
     , Received, receive
     , Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
+    , membersQuery, recipients, encryptGroup, rekey
     )
 
 {-| End-to-end messages: the Signal keys we hold, decrypting what arrives and
@@ -11,6 +12,7 @@ queries.
 @docs Store, Me, load, preKey, addPreKeys, clear
 @docs Received, receive
 @docs Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
+@docs membersQuery, recipients, encryptGroup, rekey
 
 -}
 
@@ -22,10 +24,12 @@ import Dict
 import Drbg
 import Json.Decode
 import Json.Encode
+import Set
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
 import WhatsApp.Creds as Creds
 import WhatsApp.Device as Device
+import WhatsApp.Group as Group
 import WhatsApp.Jid as Jid
 import WhatsApp.Message as Message
 import WhatsApp.Proto as Proto
@@ -35,12 +39,15 @@ import WhatsApp.Signal as Signal
 
 {-| Our one-time pre-keys by id, our Signal sessions by address
 (`user[_domain].device`), and other members' group sender keys by
-`group::address`.
+`group::address`. `mine` is our own sender key by group, `holders` the
+devices (JIDs) we have handed it to.
 -}
 type alias Store =
     { preKeys : Dict.Dict Int Creds.KeyPair
     , sessions : Dict.Dict String Signal.Session
     , senderKeys : Dict.Dict String SenderKey.Theirs
+    , mine : Dict.Dict String SenderKey.Mine
+    , holders : Dict.Dict String (Set.Set String)
     }
 
 
@@ -89,6 +96,22 @@ load entries =
                         Nothing ->
                             store
 
+                "own-sender-key" :: rest ->
+                    case Base64.toBytes value |> Maybe.andThen SenderKey.decodeMine of
+                        Just mine ->
+                            { store | mine = Dict.insert (String.join ":" rest) mine store.mine }
+
+                        Nothing ->
+                            store
+
+                "sender-key-memory" :: rest ->
+                    case Json.Decode.decodeString (Json.Decode.list Json.Decode.string) value of
+                        Ok jids ->
+                            { store | holders = Dict.insert (String.join ":" rest) (Set.fromList jids) store.holders }
+
+                        Err _ ->
+                            store
+
                 _ ->
                     store
         )
@@ -98,7 +121,7 @@ load entries =
 
 clear : Store
 clear =
-    { preKeys = Dict.empty, sessions = Dict.empty, senderKeys = Dict.empty }
+    { preKeys = Dict.empty, sessions = Dict.empty, senderKeys = Dict.empty, mine = Dict.empty, holders = Dict.empty }
 
 
 preKey : Int -> String
@@ -123,6 +146,16 @@ saveSession addr session =
 saveSenderKey : String -> SenderKey.Theirs -> ( String, Maybe String )
 saveSenderKey key theirs =
     ( "sender-key:" ++ key, Just (Base64.fromBytes (SenderKey.encodeTheirs theirs)) )
+
+
+saveMine : String -> SenderKey.Mine -> ( String, Maybe String )
+saveMine group mine =
+    ( "own-sender-key:" ++ group, Just (Base64.fromBytes (SenderKey.encodeMine mine)) )
+
+
+saveHolders : String -> Set.Set String -> ( String, Maybe String )
+saveHolders group jids =
+    ( "sender-key-memory:" ++ group, Just (Json.Encode.encode 0 (Json.Encode.list Json.Encode.string (Set.toList jids))) )
 
 
 {-| The Signal address of a device JID: `user.device`, with the domain for
@@ -220,6 +253,7 @@ receive me node drbg store =
                                     , fromMe = r.fromMe
                                     , timestamp = timestamp
                                     , text = t
+                                    , kind = Chat.Said
                                     }
                                 )
                     , decrypted = True
@@ -483,9 +517,26 @@ devicesQuery me chat id =
 
             else
                 me.account.jid
+    in
+    membersQuery [ chat, ownUser ] id
 
+
+{-| Asks which devices these users have: a group's members, us among them.
+-}
+membersQuery : List String -> String -> BinaryNode.Node
+membersQuery jids id =
+    let
         users =
-            List.filterMap (Jid.parse >> Maybe.map Jid.user) [ chat, ownUser ]
+            List.foldr
+                (\u acc ->
+                    if List.member u acc then
+                        acc
+
+                    else
+                        u :: acc
+                )
+                []
+                (List.filterMap (Jid.parse >> Maybe.map Jid.user) jids)
     in
     { tag = "iq"
     , attrs = [ ( "id", id ), ( "to", Jid.server ), ( "type", "get" ), ( "xmlns", "usync" ) ]
@@ -659,6 +710,125 @@ encrypt me outgoing targets drbg store =
         own jid =
             sameUser jid me.account.jid || Maybe.withDefault False (Maybe.map (sameUser jid) me.account.lid)
 
+        fanned =
+            fanOut me
+                (\jid ->
+                    if own jid then
+                        Message.deviceSent outgoing.chat message
+
+                    else
+                        message
+                )
+                targets
+                drbg
+                store
+    in
+    { stanza =
+        { tag = "message"
+        , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ), ( "type", "text" ) ]
+        , content = BinaryNode.Nodes ({ tag = "participants", attrs = [], content = BinaryNode.Nodes fanned.nodes } :: fanned.identity)
+        }
+    , store = fanned.store
+    , drbg = fanned.drbg
+    , saves = fanned.saves
+    }
+
+
+{-| The devices a text goes to one by one, over its 1:1 session: all of them
+in a direct chat; in a group, those that don't hold our sender key yet
+(hosted devices take no sender keys).
+-}
+recipients : Outgoing -> List String -> Store -> List String
+recipients outgoing targets store =
+    if Jid.isGroup outgoing.chat then
+        let
+            held =
+                Dict.get outgoing.chat store.holders |> Maybe.withDefault Set.empty
+        in
+        List.filter
+            (\jid -> not (Set.member jid held) && not (List.member (Maybe.map .server (Jid.parse jid)) [ Just "hosted", Just "hosted.lid" ]))
+            targets
+
+    else
+        targets
+
+
+{-| The `<message>` stanza for a text to a group: one `skmsg` under our
+sender key for everybody (made on first use), plus the key itself, as a
+`SenderKeyDistributionMessage` over 1:1 sessions, for the devices that don't
+hold it yet. Those are remembered, so the next message is just the `skmsg`.
+A first message to a device carries our account-signed identity.
+-}
+encryptGroup : Me -> Group.Addressing -> Outgoing -> List String -> Drbg.Drbg -> Store -> { stanza : BinaryNode.Node, store : Store, drbg : Drbg.Drbg, saves : Saves }
+encryptGroup me addressing outgoing targets drbg store =
+    let
+        group =
+            outgoing.chat
+
+        ( key, drbg1 ) =
+            case Dict.get group store.mine of
+                Just existing ->
+                    ( existing, drbg )
+
+                Nothing ->
+                    SenderKey.create drbg
+
+        handover =
+            Message.distribution { groupId = group, bytes = SenderKey.distribution key } (Bytes.Encode.encode (Bytes.Encode.sequence []))
+
+        ( random, drbg2 ) =
+            Drbg.bytes 1 drbg1
+
+        ( ciphertext, advanced, drbg3 ) =
+            SenderKey.encrypt (Message.pad (firstByte random) (Message.text outgoing.text)) drbg2 key
+
+        fanned =
+            fanOut me (always handover) (recipients outgoing targets store) drbg3 store
+
+        holders =
+            Set.union (Set.fromList fanned.sent) (Dict.get group store.holders |> Maybe.withDefault Set.empty)
+
+        final =
+            fanned.store
+    in
+    { stanza =
+        { tag = "message"
+        , attrs = [ ( "addressing_mode", Group.mode addressing ), ( "id", outgoing.id ), ( "to", group ), ( "type", "text" ) ]
+        , content =
+            BinaryNode.Nodes
+                ({ tag = "enc", attrs = [ ( "v", "2" ), ( "type", "skmsg" ) ], content = BinaryNode.Data ciphertext }
+                    :: (if List.isEmpty fanned.nodes then
+                            []
+
+                        else
+                            [ { tag = "participants", attrs = [], content = BinaryNode.Nodes fanned.nodes } ]
+                       )
+                    ++ fanned.identity
+                )
+        }
+    , store = { final | mine = Dict.insert group advanced final.mine, holders = Dict.insert group holders final.holders }
+    , drbg = fanned.drbg
+    , saves = fanned.saves ++ [ saveMine group advanced, saveHolders group holders ]
+    }
+
+
+{-| Forgets our sender key for a group and who holds it: someone left, so
+the next message goes out under a new key, handed to everybody still there.
+-}
+rekey : String -> Store -> ( Store, Saves )
+rekey group store =
+    ( { store | mine = Dict.remove group store.mine, holders = Dict.remove group store.holders }
+    , [ ( "own-sender-key:" ++ group, Nothing ), ( "sender-key-memory:" ++ group, Nothing ) ]
+    )
+
+
+{-| Pads and encrypts a payload for each device we have a session with: the
+`<to>` nodes, the devices they are for, and our `<device-identity>` when one
+of them starts a session (`pkmsg`).
+-}
+fanOut : Me -> (String -> Bytes.Bytes) -> List String -> Drbg.Drbg -> Store -> { nodes : List BinaryNode.Node, sent : List String, identity : List BinaryNode.Node, store : Store, drbg : Drbg.Drbg, saves : Saves }
+fanOut me payload targets drbg store =
+    let
         ( participants, final ) =
             List.foldl
                 (\jid ( nodes, acc ) ->
@@ -668,15 +838,8 @@ encrypt me outgoing targets drbg store =
                                 ( random, nextDrbg ) =
                                     Drbg.bytes 1 acc.drbg
 
-                                payload =
-                                    if own jid then
-                                        Message.deviceSent outgoing.chat message
-
-                                    else
-                                        message
-
                                 ( encrypted, updated ) =
-                                    Signal.encrypt me.creds (Message.pad (firstByte random) payload) session
+                                    Signal.encrypt me.creds (Message.pad (firstByte random) (payload jid)) session
 
                                 ( kind, ciphertext ) =
                                     case encrypted of
@@ -689,7 +852,7 @@ encrypt me outgoing targets drbg store =
                                 accStore =
                                     acc.store
                             in
-                            ( nodes ++ [ ( kind, { tag = "to", attrs = [ ( "jid", jid ) ], content = BinaryNode.Nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext } ] } ) ]
+                            ( nodes ++ [ ( jid, kind, { tag = "to", attrs = [ ( "jid", jid ) ], content = BinaryNode.Nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext } ] } ) ]
                             , { store = { accStore | sessions = Dict.insert addr updated accStore.sessions }
                               , drbg = nextDrbg
                               , saves = acc.saves ++ [ saveSession addr updated ]
@@ -701,31 +864,27 @@ encrypt me outgoing targets drbg store =
                 )
                 ( [], { store = store, drbg = drbg, saves = [] } )
                 targets
-
-        identity =
-            if List.any (\( kind, _ ) -> kind == "pkmsg") participants then
-                [ { tag = "device-identity"
-                  , attrs = []
-                  , content =
-                        BinaryNode.Data
-                            (Proto.encodeSignedDeviceIdentity
-                                { details = me.account.details
-                                , accountSignatureKey = Just me.account.signatureKey
-                                , accountSignature = me.account.signature
-                                , deviceSignature = me.account.deviceSignature
-                                }
-                            )
-                  }
-                ]
-
-            else
-                []
     in
-    { stanza =
-        { tag = "message"
-        , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ), ( "type", "text" ) ]
-        , content = BinaryNode.Nodes ({ tag = "participants", attrs = [], content = BinaryNode.Nodes (List.map Tuple.second participants) } :: identity)
-        }
+    { nodes = List.map (\( _, _, node ) -> node) participants
+    , sent = List.map (\( jid, _, _ ) -> jid) participants
+    , identity =
+        if List.any (\( _, kind, _ ) -> kind == "pkmsg") participants then
+            [ { tag = "device-identity"
+              , attrs = []
+              , content =
+                    BinaryNode.Data
+                        (Proto.encodeSignedDeviceIdentity
+                            { details = me.account.details
+                            , accountSignatureKey = Just me.account.signatureKey
+                            , accountSignature = me.account.signature
+                            , deviceSignature = me.account.deviceSignature
+                            }
+                        )
+              }
+            ]
+
+        else
+            []
     , store = final.store
     , drbg = final.drbg
     , saves = final.saves

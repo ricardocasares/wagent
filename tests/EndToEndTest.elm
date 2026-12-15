@@ -98,6 +98,123 @@ suite =
                     |> say "¿qué tal?"
                     |> (\run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server)
                     |> Expect.equal [ ( Nothing, "hola Ana" ), ( Nothing, "¿qué tal?" ) ]
+        , Test.test "a group message shows under the group's subject, with who wrote it" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hola grupo")
+                    |> openChat "Weekend plans"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Weekend plans" ]
+                        , expectView [ Selector.text "Bob" ]
+                        , expectView [ Selector.text "hola grupo" ]
+                        , \run -> acks run |> Expect.equal [ ( "message", Nothing ) ]
+                        , \run -> metadataQueries run |> Expect.equal [ FakeWhatsApp.groupJid ]
+                        ]
+        , Test.test "a group keeps its subject after a reload" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hola grupo")
+                    |> reload
+                    |> expectView [ Selector.text "Weekend plans" ]
+        , Test.test "sending to a group reaches every member, with our sender key" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.anaJid "¿quedamos?")
+                    |> openChat "Weekend plans"
+                    |> say "hi all"
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "hi all" ) ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.bobJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "hi all" ) ]
+                        , \run -> FakeWhatsApp.inbox "15551234567@s.whatsapp.net" run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "hi all" ) ]
+                        , \run ->
+                            groupStanzas run
+                                |> Expect.equal
+                                    [ { encs = [ "skmsg" ]
+                                      , to = [ FakeWhatsApp.anaJid, FakeWhatsApp.bobJid, "15551234567@s.whatsapp.net" ]
+                                      , identity = True
+                                      , addressing = Just "pn"
+                                      }
+                                    ]
+                        , \run -> metadataQueries run |> Expect.equal [ FakeWhatsApp.groupJid ]
+                        , expectView [ Selector.text "hi all" ]
+                        ]
+        , Test.test "a second group message reuses the sender key" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.anaJid "¿quedamos?")
+                    |> openChat "Weekend plans"
+                    |> say "one"
+                    |> say "two"
+                    |> Expect.all
+                        [ \run -> groupStanzas run |> List.map .to |> Expect.equal [ [ FakeWhatsApp.anaJid, FakeWhatsApp.bobJid, "15551234567@s.whatsapp.net" ], [] ]
+                        , \run -> groupStanzas run |> List.map .identity |> Expect.equal [ True, False ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.bobJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "one" ), ( Just FakeWhatsApp.groupJid, "two" ) ]
+                        ]
+        , Test.test "who holds our sender key survives a reload" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.anaJid "¿quedamos?")
+                    |> openChat "Weekend plans"
+                    |> say "one"
+                    |> reload
+                    |> openChat "Weekend plans"
+                    |> say "two"
+                    |> Expect.all
+                        [ \run -> groupStanzas run |> List.map .to |> Expect.equal [ [ FakeWhatsApp.anaJid, FakeWhatsApp.bobJid, "15551234567@s.whatsapp.net" ], [] ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "one" ), ( Just FakeWhatsApp.groupJid, "two" ) ]
+                        ]
+        , Test.test "after someone is removed, the next message goes out under a new key" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hola grupo")
+                    |> openChat "Weekend plans"
+                    |> say "one"
+                    |> fromServer (FakeWhatsApp.removeMember FakeWhatsApp.bobJid)
+                    |> say "two"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Ana removed Bob" ]
+                        , \run -> groupStanzas run |> List.map .to |> Expect.equal [ [ FakeWhatsApp.anaJid, FakeWhatsApp.bobJid, "15551234567@s.whatsapp.net" ], [ FakeWhatsApp.anaJid, "15551234567@s.whatsapp.net" ] ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "one" ), ( Just FakeWhatsApp.groupJid, "two" ) ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.bobJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "one" ) ]
+                        ]
+        , Test.test "someone gone from the metadata on the next connection means a new key too" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hola grupo")
+                    |> openChat "Weekend plans"
+                    |> say "one"
+                    |> (\run -> { run | world = (\w -> { w | server = FakeWhatsApp.leaves FakeWhatsApp.bobJid w.server }) run.world })
+                    |> reload
+                    |> openChat "Weekend plans"
+                    |> say "two"
+                    |> Expect.all
+                        [ \run -> metadataQueries run |> Expect.equal [ FakeWhatsApp.groupJid, FakeWhatsApp.groupJid ]
+                        , \run -> groupStanzas run |> List.map .to |> Expect.equal [ [ FakeWhatsApp.anaJid, FakeWhatsApp.bobJid, "15551234567@s.whatsapp.net" ], [ FakeWhatsApp.anaJid, "15551234567@s.whatsapp.net" ] ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "one" ), ( Just FakeWhatsApp.groupJid, "two" ) ]
+                        ]
+        , Test.test "someone added gets our sender key with the next message" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.removeMember FakeWhatsApp.bobJid)
+                    |> openChat "Weekend plans"
+                    |> say "one"
+                    |> fromServer (FakeWhatsApp.addMember FakeWhatsApp.bobJid)
+                    |> say "two"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Ana added +4915550002" ]
+                        , \run -> groupStanzas run |> List.map .to |> Expect.equal [ [ FakeWhatsApp.anaJid, "15551234567@s.whatsapp.net" ], [ FakeWhatsApp.bobJid ] ]
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.bobJid run.world.server |> Expect.equal [ ( Just FakeWhatsApp.groupJid, "two" ) ]
+                        ]
+        , Test.test "a renamed group shows its new subject, and a line saying so" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hola grupo")
+                    |> fromServer (FakeWhatsApp.renameGroup "Road trip")
+                    |> openChat "Road trip"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Ana changed the subject to “Road trip”" ]
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.text "Weekend plans" ] run.test
+                        ]
         , Test.test "the QR code expires when every ref has been shown" <|
             \() ->
                 fresh
@@ -414,6 +531,21 @@ contactSends text run =
         |> pump
 
 
+{-| The server sends something of its own accord.
+-}
+fromServer : (FakeWhatsApp.Server -> ( FakeWhatsApp.Server, List FakeWhatsApp.Output )) -> Run -> Run
+fromServer act run =
+    let
+        world =
+            run.world
+
+        ( server, outputs ) =
+            act world.server
+    in
+    deliver outputs { run | world = { world | server = server } }
+        |> pump
+
+
 openChat : String -> Run -> Run
 openChat name run =
     pump { run | test = ProgramTest.clickButton name run.test }
@@ -449,6 +581,36 @@ acks run =
     FakeWhatsApp.received run.world.server
         |> List.filter (\node -> node.tag == "ack" && BinaryNode.attr "class" node == Just "message")
         |> List.map (\node -> ( "message", BinaryNode.attr "error" node ))
+
+
+{-| The groups whose metadata the client asked for.
+-}
+metadataQueries : Run -> List String
+metadataQueries run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == "iq" && BinaryNode.attr "xmlns" node == Just "w:g2")
+        |> List.filterMap (BinaryNode.attr "to")
+
+
+{-| Every message the client sent to the group: the types of its own `<enc>`s,
+who got our sender key over their 1:1 session, whether it carried our
+identity, and its addressing mode.
+-}
+groupStanzas : Run -> List { encs : List String, to : List String, identity : Bool, addressing : Maybe String }
+groupStanzas run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == "message" && BinaryNode.attr "to" node == Just FakeWhatsApp.groupJid)
+        |> List.map
+            (\node ->
+                { encs = List.filterMap (BinaryNode.attr "type") (BinaryNode.children "enc" node)
+                , to =
+                    BinaryNode.child "participants" node
+                        |> Maybe.map (BinaryNode.children "to" >> List.filterMap (BinaryNode.attr "jid"))
+                        |> Maybe.withDefault []
+                , identity = not (List.isEmpty (BinaryNode.children "device-identity" node))
+                , addressing = BinaryNode.attr "addressing_mode" node
+                }
+            )
 
 
 expectView : List Selector.Selector -> Run -> Expect.Expectation

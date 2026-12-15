@@ -1,24 +1,33 @@
 module FakeWhatsApp exposing
     ( Output(..)
     , Server
+    , addMember
     , anaJid
+    , bobJid
     , config
     , connect
     , contactSends
     , disconnect
+    , groupJid
     , inbox
+    , leaves
+    , memberSends
     , new
     , phoneJid
     , preKeys
     , receive
     , received
+    , removeMember
+    , renameGroup
     , scanQr
     )
 
 {-| A WhatsApp chat server (and the phone that links to it) small enough to
 test against: the Noise responder with its own certificate chain, QR linking,
-login, the iq queries a fresh device makes, and two people with real Signal
-sessions: Ana, a contact, and the account's phone. Pure, like the client.
+login, the iq queries a fresh device makes, and people with real Signal
+sessions: Ana and Bob, contacts, and the account's phone. The three of them
+and our client are a group, whose members write with sender keys of their
+own. Pure, like the client.
 -}
 
 import Bytes
@@ -34,6 +43,7 @@ import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Client as Client
 import WhatsApp.Creds as Creds
 import WhatsApp.Message as Message
+import WhatsApp.SenderKey as SenderKey
 import WhatsApp.Signal as Signal
 
 
@@ -52,21 +62,27 @@ type alias Model =
     , received : List BinaryNode.Node
     , nextId : Int
     , bundle : Maybe Signal.Bundle
+    , oneTime : List { id : Int, public : Bytes.Bytes }
     , parties : Dict.Dict String Party
+    , group : { subject : String, members : List String }
     , clock : Int
     }
 
 
 {-| Someone with a WhatsApp device of their own: their keys, their session with
 our client, and the texts they got from it (with the chat it was meant for,
-for copies on the phone).
+for copies on the phone and group messages). In the group they have a sender
+key of their own, and our client's once it handed it over.
 -}
 type alias Party =
-    { creds : Creds.Creds
+    { name : String
+    , creds : Creds.Creds
     , preKey : Creds.KeyPair
     , session : Maybe Signal.Session
     , drbg : Drbg.Drbg
     , inbox : List { chat : Maybe String, text : String }
+    , senderKey : Maybe SenderKey.Mine
+    , clientKey : Maybe SenderKey.Theirs
     }
 
 
@@ -124,7 +140,9 @@ new =
                 , received = []
                 , nextId = 1
                 , bundle = Nothing
-                , parties = Dict.fromList [ ( anaJid, party 21 ), ( ownerJid, party 22 ) ]
+                , oneTime = []
+                , parties = Dict.fromList [ ( anaJid, party 21 "Ana" ), ( ownerJid, party 22 "Me" ), ( bobJid, party 23 "Bob" ) ]
+                , group = { subject = "Weekend plans", members = [ anaJid, bobJid, ownerJid ] }
                 , clock = 1765700000
                 }
 
@@ -132,15 +150,15 @@ new =
             Debug.todo "cannot make server keys"
 
 
-party : Int -> Party
-party n =
+party : Int -> String -> Party
+party n name =
     let
         drbg0 =
             Drbg.fromSeed (bytes (List.repeat 32 n))
     in
     case Creds.generate drbg0 |> Maybe.andThen (\( c, d ) -> Creds.keyPair d |> Maybe.map (\( k, d2 ) -> ( c, k, d2 ))) of
         Just ( c, k, d ) ->
-            { creds = c, preKey = k, session = Nothing, drbg = d, inbox = [] }
+            { name = name, creds = c, preKey = k, session = Nothing, drbg = d, inbox = [], senderKey = Nothing, clientKey = Nothing }
 
         Nothing ->
             Debug.todo "party keys"
@@ -149,6 +167,16 @@ party n =
 anaJid : String
 anaJid =
     "4915550001@s.whatsapp.net"
+
+
+bobJid : String
+bobJid =
+    "4915550002@s.whatsapp.net"
+
+
+groupJid : String
+groupJid =
+    "120363000000000001@g.us"
 
 
 {-| The account's own phone (device 0 of the account we link to).
@@ -372,7 +400,7 @@ respond node ((Server model) as server) =
                 uploaded =
                     BinaryNode.child "list" node |> Maybe.map (BinaryNode.children "key") |> Maybe.withDefault []
             in
-            result [] (Server { model | preKeys = model.preKeys + List.length uploaded, bundle = uploadedBundle node })
+            result [] (Server { model | preKeys = model.preKeys + List.length uploaded, bundle = uploadedBundle node, oneTime = List.filterMap oneTimeKey uploaded })
 
         ( "iq", Just "encrypt", Just "key" ) ->
             let
@@ -444,6 +472,39 @@ respond node ((Server model) as server) =
 
         ( "message", _, _ ) ->
             deliverToParties node server
+
+        ( "iq", Just "w:g2", _ ) ->
+            sendNode
+                (\_ ->
+                    { tag = "iq"
+                    , attrs = [ ( "from", groupJid ), ( "type", "result" ), ( "id", id ) ]
+                    , content =
+                        nodes
+                            [ { tag = "group"
+                              , attrs = [ ( "id", "120363000000000001" ), ( "subject", model.group.subject ), ( "creator", anaJid ), ( "creation", "1765600000" ), ( "addressing_mode", "pn" ) ]
+                              , content =
+                                    nodes
+                                        (List.map
+                                            (\member ->
+                                                { tag = "participant"
+                                                , attrs =
+                                                    ( "jid", member )
+                                                        :: (if member == anaJid then
+                                                                [ ( "type", "superadmin" ) ]
+
+                                                            else
+                                                                []
+                                                           )
+                                                , content = BinaryNode.Empty
+                                                }
+                                            )
+                                            model.group.members
+                                        )
+                              }
+                            ]
+                    }
+                )
+                server
 
         ( "iq", Just "passive", _ ) ->
             result [] server
@@ -524,7 +585,7 @@ deliverToParties node (Server model) =
         participants =
             BinaryNode.child "participants" node |> Maybe.map (BinaryNode.children "to") |> Maybe.withDefault []
 
-        parties =
+        direct =
             List.foldl
                 (\to acc ->
                     let
@@ -555,12 +616,7 @@ deliverToParties node (Server model) =
                                 Ok d ->
                                     case Message.unpad d.plaintext |> Maybe.andThen Message.decode of
                                         Just decoded ->
-                                            case decoded.body of
-                                                Message.Text t ->
-                                                    Dict.insert jid { p | session = Just d.session, drbg = d.drbg, inbox = { chat = decoded.destination, text = t } :: p.inbox } acc
-
-                                                _ ->
-                                                    Dict.insert jid { p | session = Just d.session, drbg = d.drbg } acc
+                                            Dict.insert jid (took decoded.destination decoded { p | session = Just d.session, drbg = d.drbg }) acc
 
                                         Nothing ->
                                             acc
@@ -574,6 +630,49 @@ deliverToParties node (Server model) =
                 model.parties
                 participants
 
+        skmsg =
+            BinaryNode.children "enc" node
+                |> List.filter (\enc -> BinaryNode.attr "type" enc == Just "skmsg")
+                |> List.filterMap
+                    (\enc ->
+                        case enc.content of
+                            BinaryNode.Data ciphertext ->
+                                Just ciphertext
+
+                            _ ->
+                                Nothing
+                    )
+                |> List.head
+
+        parties =
+            case ( BinaryNode.attr "to" node == Just groupJid, skmsg ) of
+                ( True, Just ciphertext ) ->
+                    -- every member reads the group message with our client's sender key
+                    List.foldl
+                        (\member acc ->
+                            case Dict.get member acc |> Maybe.andThen (\p -> p.clientKey |> Maybe.map (Tuple.pair p)) of
+                                Just ( p, theirs ) ->
+                                    case SenderKey.decrypt ciphertext theirs of
+                                        Ok ( plaintext, next ) ->
+                                            case Message.unpad plaintext |> Maybe.andThen Message.decode of
+                                                Just decoded ->
+                                                    Dict.insert member (took (Just groupJid) decoded { p | clientKey = Just next }) acc
+
+                                                Nothing ->
+                                                    acc
+
+                                        Err _ ->
+                                            acc
+
+                                Nothing ->
+                                    acc
+                        )
+                        direct
+                        model.group.members
+
+                _ ->
+                    direct
+
         clock =
             model.clock + 1
     in
@@ -585,6 +684,213 @@ deliverToParties node (Server model) =
             }
         )
         (Server { model | parties = parties, clock = clock })
+
+
+{-| A party takes in a message from our client: the group sender key it
+hands over, and what it says (`chat` set on copies and group messages).
+-}
+took : Maybe String -> Message.Message -> Party -> Party
+took chat decoded p =
+    let
+        keyed =
+            case decoded.distribution of
+                Just d ->
+                    case SenderKey.process d.bytes p.clientKey of
+                        Ok theirs ->
+                            { p | clientKey = Just theirs }
+
+                        Err _ ->
+                            p
+
+                Nothing ->
+                    p
+    in
+    case decoded.body of
+        Message.Text t ->
+            { keyed | inbox = { chat = chat, text = t } :: keyed.inbox }
+
+        _ ->
+            keyed
+
+
+
+-- THE GROUP
+
+
+{-| A member writes to the group: one `skmsg` under their sender key, with
+the key itself for our client the first time (over their 1:1 session, a
+`pkmsg` that starts it if need be), in the same stanza, as the server
+delivers them.
+-}
+memberSends : String -> String -> Server -> ( Server, List Output )
+memberSends member said ((Server model) as server) =
+    case Dict.get member model.parties of
+        Just p ->
+            let
+                ( key, handover, drbg1 ) =
+                    case p.senderKey of
+                        Just existing ->
+                            ( existing, Nothing, p.drbg )
+
+                        Nothing ->
+                            let
+                                ( created, d ) =
+                                    SenderKey.create p.drbg
+                            in
+                            ( created, Just (SenderKey.distribution created), d )
+
+                ( random, drbg2 ) =
+                    Drbg.bytes 1 drbg1
+
+                ( ciphertext, advanced, drbg3 ) =
+                    SenderKey.encrypt (Message.pad (firstByte random) (Message.text said)) drbg2 key
+
+                sealed =
+                    case handover of
+                        Just distribution ->
+                            sealFor member { p | drbg = drbg3 } (Message.distribution { groupId = groupJid, bytes = distribution } empty) model
+                                |> Maybe.map (\( sealedParty, enc ) -> ( sealedParty, [ enc ] ))
+
+                        Nothing ->
+                            Just ( { p | drbg = drbg3 }, [] )
+
+                clock =
+                    model.clock + 60
+            in
+            case sealed of
+                Just ( sender, encs ) ->
+                    sendNode
+                        (\id ->
+                            { tag = "message"
+                            , attrs = [ ( "from", groupJid ), ( "participant", member ), ( "id", "G" ++ id ), ( "t", String.fromInt clock ), ( "type", "text" ), ( "notify", p.name ) ]
+                            , content = nodes (encs ++ [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", "skmsg" ) ], content = BinaryNode.Data ciphertext } ])
+                            }
+                        )
+                        (Server { model | clock = clock, parties = Dict.insert member { sender | senderKey = Just advanced } model.parties })
+
+                Nothing ->
+                    ( server, [] )
+
+        Nothing ->
+            ( server, [] )
+
+
+{-| A party encrypts for our client over their 1:1 session, starting it from
+the bundle our client uploaded (each party with a one-time pre-key of its
+own) when there is none yet.
+-}
+sealFor : String -> Party -> Bytes.Bytes -> Model -> Maybe ( Party, BinaryNode.Node )
+sealFor jid p plaintext model =
+    let
+        index =
+            [ anaJid, bobJid, ownerJid ]
+                |> List.indexedMap Tuple.pair
+                |> List.filter (\( _, j ) -> j == jid)
+                |> List.head
+                |> Maybe.map Tuple.first
+                |> Maybe.withDefault 0
+
+        started =
+            case p.session of
+                Just session ->
+                    Just ( session, p.drbg )
+
+                Nothing ->
+                    model.bundle
+                        |> Maybe.andThen (\b -> Signal.initiate p.creds { b | preKey = List.head (List.drop index model.oneTime) } p.drbg Nothing |> Result.toMaybe)
+    in
+    started
+        |> Maybe.map
+            (\( session, drbg ) ->
+                let
+                    ( random, drbg2 ) =
+                        Drbg.bytes 1 drbg
+
+                    ( encrypted, next ) =
+                        Signal.encrypt p.creds (Message.pad (firstByte random) plaintext) session
+
+                    ( kind, ciphertext ) =
+                        case encrypted of
+                            Signal.Pkmsg b ->
+                                ( "pkmsg", b )
+
+                            Signal.Msg b ->
+                                ( "msg", b )
+                in
+                ( { p | session = Just next, drbg = drbg2 }
+                , { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext }
+                )
+            )
+
+
+{-| Ana, the group's admin, renames it.
+-}
+renameGroup : String -> Server -> ( Server, List Output )
+renameGroup subject =
+    groupChanges (\g -> { g | subject = subject })
+        { tag = "subject", attrs = [ ( "subject", subject ), ( "s_o", anaJid ) ], content = BinaryNode.Empty }
+
+
+{-| Ana removes someone from the group.
+-}
+removeMember : String -> Server -> ( Server, List Output )
+removeMember jid =
+    groupChanges (\g -> { g | members = List.filter ((/=) jid) g.members })
+        { tag = "remove", attrs = [], content = nodes [ { tag = "participant", attrs = [ ( "jid", jid ) ], content = BinaryNode.Empty } ] }
+
+
+{-| Ana adds someone to the group.
+-}
+addMember : String -> Server -> ( Server, List Output )
+addMember jid =
+    groupChanges (\g -> { g | members = g.members ++ [ jid ] })
+        { tag = "add", attrs = [], content = nodes [ { tag = "participant", attrs = [ ( "jid", jid ) ], content = BinaryNode.Empty } ] }
+
+
+{-| Someone leaves the group while our client isn't looking: it only learns
+from the group's metadata.
+-}
+leaves : String -> Server -> Server
+leaves jid (Server model) =
+    let
+        group =
+            model.group
+    in
+    Server { model | group = { group | members = List.filter ((/=) jid) group.members } }
+
+
+groupChanges : ({ subject : String, members : List String } -> { subject : String, members : List String }) -> BinaryNode.Node -> Server -> ( Server, List Output )
+groupChanges change child (Server model) =
+    let
+        clock =
+            model.clock + 60
+    in
+    sendNode
+        (\id ->
+            { tag = "notification"
+            , attrs = [ ( "from", groupJid ), ( "id", id ), ( "participant", anaJid ), ( "notify", "Ana" ), ( "t", String.fromInt clock ), ( "type", "w:gp2" ) ]
+            , content = nodes [ child ]
+            }
+        )
+        (Server { model | clock = clock, group = change model.group })
+
+
+oneTimeKey : BinaryNode.Node -> Maybe { id : Int, public : Bytes.Bytes }
+oneTimeKey key =
+    let
+        bytesOf tag =
+            BinaryNode.child tag key
+                |> Maybe.andThen
+                    (\n ->
+                        case n.content of
+                            BinaryNode.Data b ->
+                                Just b
+
+                            _ ->
+                                Nothing
+                    )
+    in
+    Maybe.map2 (\id public -> { id = id, public = public }) (bytesOf "id" |> Maybe.andThen bigEndian) (bytesOf "value")
 
 
 {-| The bundle our client uploaded, with its first one-time pre-key.

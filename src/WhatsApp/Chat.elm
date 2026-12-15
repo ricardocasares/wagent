@@ -1,12 +1,12 @@
 module WhatsApp.Chat exposing
-    ( Chats, Entry, Summary
+    ( Chats, Entry, Kind(..), Summary
     , empty, insert, summaries, messages
     , key, encode, decoder
     )
 
 {-| The messages this device has seen, by chat.
 
-@docs Chats, Entry, Summary
+@docs Chats, Entry, Kind, Summary
 @docs empty, insert, summaries, messages
 @docs key, encode, decoder
 
@@ -32,7 +32,16 @@ type alias Entry =
     , fromMe : Bool
     , timestamp : Int
     , text : String
+    , kind : Kind
     }
+
+
+{-| Something someone said, or a line about the chat itself (a group's
+subject changed, someone joined).
+-}
+type Kind
+    = Said
+    | Info
 
 
 type alias Summary =
@@ -105,12 +114,19 @@ encode entry =
          , ( "text", Encode.string entry.text )
          ]
             ++ (entry.name |> Maybe.map (\n -> [ ( "name", Encode.string n ) ]) |> Maybe.withDefault [])
+            ++ (case entry.kind of
+                    Said ->
+                        []
+
+                    Info ->
+                        [ ( "kind", Encode.string "info" ) ]
+               )
         )
 
 
 decoder : Decode.Decoder Entry
 decoder =
-    Decode.map7 Entry
+    Decode.map8 Entry
         (Decode.field "chat" Decode.string)
         (Decode.field "id" Decode.string)
         (Decode.field "sender" Decode.string)
@@ -118,3 +134,17 @@ decoder =
         (Decode.field "fromMe" Decode.bool)
         (Decode.field "timestamp" Decode.int)
         (Decode.field "text" Decode.string)
+        (Decode.maybe (Decode.field "kind" Decode.string)
+            |> Decode.andThen
+                (\kind ->
+                    case kind of
+                        Nothing ->
+                            Decode.succeed Said
+
+                        Just "info" ->
+                            Decode.succeed Info
+
+                        Just other ->
+                            Decode.fail ("unknown entry kind " ++ other)
+                )
+        )

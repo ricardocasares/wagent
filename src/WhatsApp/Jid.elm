@@ -1,4 +1,4 @@
-module WhatsApp.Jid exposing (Jid, parse, server, toString, user)
+module WhatsApp.Jid exposing (Jid, isGroup, parse, server, toString, user)
 
 {-| WhatsApp addresses: `user[:device]@server`, e.g. `491701234567:3@s.whatsapp.net`
 or `123456789@lid`.
@@ -54,3 +54,10 @@ user jid =
 server : String
 server =
     "s.whatsapp.net"
+
+
+{-| Whether the JID is a group's (`…@g.us`).
+-}
+isGroup : String -> Bool
+isGroup jid =
+    Maybe.map .server (parse jid) == Just "g.us"

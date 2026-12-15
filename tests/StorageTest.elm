@@ -33,6 +33,10 @@ suite =
             \() ->
                 Json.Decode.decodeValue Chat.decoder (Chat.encode entry)
                     |> Expect.equal (Ok entry)
+        , Test.test "an info line round-trips as one" <|
+            \() ->
+                Json.Decode.decodeValue Chat.decoder (Chat.encode { entry | kind = Chat.Info })
+                    |> Expect.equal (Ok { entry | kind = Chat.Info })
         , Test.test "chats are listed most recent first, named after the other side" <|
             \() ->
                 Chat.empty
@@ -123,4 +127,4 @@ account =
 
 entry : Chat.Entry
 entry =
-    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola" }
+    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola", kind = Chat.Said }
