@@ -2,6 +2,7 @@ module WhatsApp.Messages exposing
     ( Store, Me, load, preKey, addPreKeys, clear
     , Received, receive
     , Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
+    , peer
     )
 
 {-| End-to-end messages: the Signal keys we hold, decrypting what arrives and
@@ -11,6 +12,7 @@ queries.
 @docs Store, Me, load, preKey, addPreKeys, clear
 @docs Received, receive
 @docs Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
+@docs peer
 
 -}
 
@@ -162,11 +164,12 @@ address jid =
 
 
 {-| What a `<message>` stanza amounts to: the entry to show (if it says
-something), whether any part decrypted, the receipt to send, and the
-changed keys.
+something), the app-state keys our own phone shared in it, whether any part
+decrypted, the receipt to send, and the changed keys.
 -}
 type alias Received =
     { entry : Maybe Chat.Entry
+    , keys : List Message.SharedKey
     , decrypted : Bool
     , receipt : Maybe BinaryNode.Node
     , store : Store
@@ -186,7 +189,7 @@ receive me node drbg store =
             BinaryNode.attr name node
 
         nothing =
-            { entry = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
+            { entry = Nothing, keys = [], decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
     in
     case ( attr "id", attr "from", Maybe.andThen (route me node) (attr "from") ) of
         ( Just id, Just _, Just r ) ->
@@ -222,6 +225,12 @@ receive me node drbg store =
                                     , text = t
                                     }
                                 )
+                    , keys =
+                        if r.fromMe then
+                            Maybe.withDefault [] message.keyShare
+
+                        else
+                            []
                     , decrypted = True
                     , receipt = Just (receipt id r node)
                     , store = parts.store
@@ -730,6 +739,63 @@ encrypt me outgoing targets drbg store =
     , drbg = final.drbg
     , saves = final.saves
     }
+
+
+{-| A peer message: a request to our own phone (`recipient`, its device 0),
+encrypted on our session with it alone and sent with its `<enc>` directly
+under the stanza, addressed `to` our account. `Nothing` without a session.
+-}
+peer : Me -> { recipient : String, to : String, id : String, attrs : List ( String, String ), message : Bytes.Bytes } -> Drbg.Drbg -> Store -> Maybe { stanza : BinaryNode.Node, store : Store, drbg : Drbg.Drbg, saves : Saves }
+peer me request drbg store =
+    address request.recipient
+        |> Maybe.andThen (\addr -> Dict.get addr store.sessions |> Maybe.map (Tuple.pair addr))
+        |> Maybe.map
+            (\( addr, session ) ->
+                let
+                    ( random, nextDrbg ) =
+                        Drbg.bytes 1 drbg
+
+                    ( encrypted, updated ) =
+                        Signal.encrypt me.creds (Message.pad (firstByte random) request.message) session
+
+                    ( kind, ciphertext, identity ) =
+                        case encrypted of
+                            Signal.Pkmsg b ->
+                                ( "pkmsg"
+                                , b
+                                , [ { tag = "device-identity"
+                                    , attrs = []
+                                    , content =
+                                        BinaryNode.Data
+                                            (Proto.encodeSignedDeviceIdentity
+                                                { details = me.account.details
+                                                , accountSignatureKey = Just me.account.signatureKey
+                                                , accountSignature = me.account.signature
+                                                , deviceSignature = me.account.deviceSignature
+                                                }
+                                            )
+                                    }
+                                  ]
+                                )
+
+                            Signal.Msg b ->
+                                ( "msg", b, [] )
+                in
+                { stanza =
+                    { tag = "message"
+                    , attrs = [ ( "id", request.id ), ( "to", request.to ), ( "type", "text" ), ( "category", "peer" ) ] ++ request.attrs
+                    , content =
+                        BinaryNode.Nodes
+                            ({ tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext }
+                                :: identity
+                                ++ [ { tag = "meta", attrs = [ ( "appdata", "default" ) ], content = BinaryNode.Empty } ]
+                            )
+                    }
+                , store = { store | sessions = Dict.insert addr updated store.sessions }
+                , drbg = nextDrbg
+                , saves = [ saveSession addr updated ]
+                }
+            )
 
 
 

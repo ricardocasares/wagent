@@ -2,6 +2,7 @@ module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
     , whatsApp, load, link, opened, received, closed, timer, elapsed, status
     , chats, sendText
+    , appState, modify
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -12,6 +13,7 @@ what to persist.
 @docs Client, Status, Out, Server, Timer
 @docs whatsApp, load, link, opened, received, closed, timer, elapsed, status
 @docs chats, sendText
+@docs appState, modify
 
 -}
 
@@ -25,6 +27,7 @@ import Dict
 import Drbg
 import Json.Decode
 import Json.Encode
+import WhatsApp.AppState as AppState
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
 import WhatsApp.Connection as Connection
@@ -35,6 +38,7 @@ import WhatsApp.Message as Message
 import WhatsApp.Messages as Messages
 import WhatsApp.Noise as Noise
 import WhatsApp.Proto as Proto
+import WhatsApp.Sync as Sync
 
 
 type Client
@@ -58,6 +62,7 @@ type alias Model =
     , device : Device.Device
     , store : Messages.Store
     , chats : Chat.Chats
+    , sync : Sync.Sync
     , clock : Int
     , drbg : Drbg.Drbg
     , session : Session
@@ -80,6 +85,7 @@ type alias Connected =
     , phase : Phase
     , pending : Dict.Dict String Query
     , nextId : Int
+    , jobs : Sync.Jobs
     }
 
 
@@ -100,6 +106,9 @@ type Query
     | Ping
     | Devices Messages.Outgoing
     | Bundles Messages.Outgoing (List String)
+    | AppStateSync Sync.Round
+    | AppStatePatch Sync.Sent
+    | KeyBundle (List String)
 
 
 type Problem
@@ -177,7 +186,7 @@ load server seed entries =
                 Ok device ->
                     let
                         client =
-                            Client { server = server, device = device, store = store, chats = stored, clock = 0, drbg = drbg0, session = Offline }
+                            Client { server = server, device = device, store = store, chats = stored, sync = Sync.load entries, clock = 0, drbg = drbg0, session = Offline }
                     in
                     case device of
                         Device.Paired _ _ ->
@@ -196,7 +205,7 @@ load server seed entries =
                         device =
                             Device.Unpaired creds
                     in
-                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
+                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, sync = Sync.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
 
                 Nothing ->
                     Err "cannot generate keys"
@@ -215,7 +224,7 @@ link ((Client model) as client) =
                         device =
                             Device.Unpaired creds
                     in
-                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, drbg = drbg })
+                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, sync = Sync.empty, drbg = drbg })
                         |> Tuple.mapSecond (\outs -> saveDevice device :: forget model :: outs)
 
                 Nothing ->
@@ -241,6 +250,7 @@ forget model =
                 ++ List.map (\a -> ( "session:" ++ a, () )) (Dict.keys model.store.sessions)
                 ++ List.map (\k -> ( "sender-key:" ++ k, () )) (Dict.keys model.store.senderKeys)
                 ++ List.concatMap (\summary -> List.map (\e -> ( Chat.key e, () )) (Chat.messages summary.jid model.chats)) (Chat.summaries model.chats)
+                ++ List.map (\k -> ( k, () )) (Sync.stored model.sync)
             )
         )
 
@@ -320,6 +330,7 @@ received data ((Client model) as client) =
                                 LoggingIn
                     , pending = Dict.empty
                     , nextId = 1
+                    , jobs = Sync.idle
                     }
                 )
 
@@ -461,6 +472,13 @@ handleNode node client =
 
         "notification" ->
             send (ack node client) client
+                |> andThen
+                    (if BinaryNode.attr "type" node == Just "server_sync" then
+                        requestSync (AppState.serverSync node)
+
+                     else
+                        \c -> ( c, [] )
+                    )
 
         "call" ->
             send (ack node client) client
@@ -571,6 +589,27 @@ answered pending ok node client =
                                 ( model.store, model.drbg, [] )
                     in
                     relay me outgoing targets (Client { model | store = store, drbg = drbg })
+                        |> Tuple.mapSecond ((::) (Save saves))
+                )
+
+        AppStateSync round ->
+            synced round ok node client
+
+        AppStatePatch sent ->
+            patched sent ok client
+
+        KeyBundle ids ->
+            withMe client
+                (\me model ->
+                    let
+                        ( store, drbg, saves ) =
+                            if ok then
+                                Messages.start me (Messages.bundles node) model.drbg model.store
+
+                            else
+                                ( model.store, model.drbg, [] )
+                    in
+                    sendKeyRequest ids (Client { model | store = store, drbg = drbg })
                         |> Tuple.mapSecond ((::) (Save saves))
                 )
 
@@ -721,6 +760,7 @@ loggedIn node ((Client model) as client) =
             query PreKeyCount
                 (\id -> iq id "get" "encrypt" [ { tag = "count", attrs = [], content = BinaryNode.Empty } ])
                 (Client { model | device = device, clock = max model.clock (timestamp node), session = Live { connected | phase = Ready } })
+                |> andThen syncOnLogin
                 |> Tuple.mapSecond ((::) (saveDevice device))
 
         _ ->
@@ -965,6 +1005,7 @@ receiveMessage node ((Client model) as client) =
                         { acked | attrs = acked.attrs ++ [ ( "error", "500" ) ] }
                     )
                 |> andThen (\c -> Maybe.map (\receipt -> send receipt c) r.receipt |> Maybe.withDefault ( c, [] ))
+                |> andThen (shareKeys r.keys)
                 |> Tuple.mapSecond ((::) (Save (r.saves ++ entrySave)))
 
         Device.Unpaired _ ->
@@ -1036,6 +1077,277 @@ timestamp node =
 
 
 
+-- APP STATE
+
+
+{-| What app-state sync says about chats and contacts.
+-}
+appState : Client -> Sync.Sync
+appState (Client model) =
+    model.sync
+
+
+{-| Changes a chat on every device of the account: the change waits for a
+sync of its collection, then goes out as a patch on the server's version.
+Nothing happens before the phone has shared an app-state key.
+-}
+modify : String -> AppState.Modification -> Client -> ( Client, List Out )
+modify jid modification ((Client model) as client) =
+    case ( model.session, model.sync.own ) of
+        ( Live connected, Just _ ) ->
+            let
+                input =
+                    AppState.patchFor jid modification (model.clock * 1000)
+
+                jobs =
+                    connected.jobs
+            in
+            drain (Client { model | session = Live { connected | jobs = { jobs | queued = jobs.queued ++ [ input.collection ], patches = jobs.patches ++ [ input ] } } })
+
+        _ ->
+            ( client, [] )
+
+
+withJobs : (Sync.Jobs -> Sync.Jobs) -> Client -> Client
+withJobs f ((Client model) as client) =
+    case model.session of
+        Live connected ->
+            Client { model | session = Live { connected | jobs = f connected.jobs } }
+
+        _ ->
+            client
+
+
+{-| A device that already holds an app-state key catches up on every
+collection; a newly linked one waits for the phone to share one.
+-}
+syncOnLogin : Client -> ( Client, List Out )
+syncOnLogin ((Client model) as client) =
+    case model.sync.own of
+        Just _ ->
+            requestSync AppState.collections (withJobs (\jobs -> { jobs | synced = True }) client)
+
+        Nothing ->
+            ( client, [] )
+
+
+requestSync : List AppState.Collection -> Client -> ( Client, List Out )
+requestSync collections client =
+    if List.isEmpty collections then
+        ( client, [] )
+
+    else
+        drain (withJobs (\jobs -> { jobs | queued = jobs.queued ++ collections }) client)
+
+
+{-| One app-state query at a time: the collections waiting for a sync go
+first, then our own patches.
+-}
+drain : Client -> ( Client, List Out )
+drain ((Client model) as client) =
+    case model.session of
+        Live connected ->
+            let
+                jobs =
+                    connected.jobs
+
+                withJobsSet changed =
+                    Client { model | session = Live { connected | jobs = changed } }
+            in
+            case ( jobs.busy, jobs.queued, jobs.patches ) of
+                ( False, (_ :: _) as queued, _ ) ->
+                    let
+                        round =
+                            Sync.start queued model.sync
+                    in
+                    query (AppStateSync round) (Sync.query round model.sync) (withJobsSet { jobs | busy = True, queued = [] })
+
+                ( False, [], input :: rest ) ->
+                    let
+                        ( iv, drbg ) =
+                            Drbg.bytes 16 model.drbg
+                    in
+                    case Sync.publish input iv model.sync of
+                        Just ( sent, build ) ->
+                            query (AppStatePatch sent) build (Client { model | drbg = drbg, session = Live { connected | jobs = { jobs | busy = True, patches = rest } } })
+
+                        Nothing ->
+                            drain (withJobsSet { jobs | patches = rest })
+
+                _ ->
+                    ( client, [] )
+
+        _ ->
+            ( client, [] )
+
+
+done : Client -> ( Client, List Out )
+done client =
+    drain (withJobs (\jobs -> { jobs | busy = False }) client)
+
+
+{-| A sync reply: apply it, then ask again for what is left, and the phone
+for keys we lack.
+-}
+synced : Sync.Round -> Bool -> BinaryNode.Node -> Client -> ( Client, List Out )
+synced round ok node ((Client model) as client) =
+    if ok then
+        let
+            outcome =
+                Sync.receive round node model.chats model.sync
+
+            next =
+                Client { model | sync = outcome.sync, chats = outcome.chats }
+                    |> withJobs (\jobs -> { jobs | blocked = jobs.blocked ++ outcome.blocked })
+        in
+        (case outcome.next of
+            Just again ->
+                query (AppStateSync again) (Sync.query again outcome.sync) next
+
+            Nothing ->
+                done next
+        )
+            |> andThen (requestKeys outcome.missing)
+            |> Tuple.mapSecond ((::) (Save outcome.saves))
+
+    else
+        done client
+
+
+{-| The server took our patch, or refused it (another device wrote first):
+then the collection syncs again and the change is dropped.
+-}
+patched : Sync.Sent -> Bool -> Client -> ( Client, List Out )
+patched sent ok ((Client model) as client) =
+    if ok then
+        let
+            applied =
+                Sync.published sent model.chats model.sync
+        in
+        done (Client { model | sync = applied.sync, chats = applied.chats })
+            |> Tuple.mapSecond ((::) (Save applied.saves))
+
+    else
+        drain (withJobs (\jobs -> { jobs | busy = False, queued = jobs.queued ++ [ sent.collection ] }) client)
+
+
+{-| Our phone shared app-state keys. The first share on a connection syncs
+everything; later ones sync what waited for a key.
+-}
+shareKeys : List Message.SharedKey -> Client -> ( Client, List Out )
+shareKeys keys ((Client model) as client) =
+    if List.isEmpty keys then
+        ( client, [] )
+
+    else
+        let
+            ( sync, saves ) =
+                Sync.share keys model.sync
+
+            ids =
+                List.map (.id >> Base64.fromBytes) keys
+        in
+        case model.session of
+            Live connected ->
+                let
+                    jobs =
+                        connected.jobs
+                in
+                requestSync
+                    (if jobs.synced then
+                        jobs.blocked
+
+                     else
+                        AppState.collections
+                    )
+                    (Client { model | sync = sync, session = Live { connected | jobs = { jobs | synced = True, blocked = [], requested = List.filter (\id -> not (List.member id ids)) jobs.requested } } })
+                    |> Tuple.mapSecond ((::) (Save saves))
+
+            _ ->
+                ( Client { model | sync = sync }, [ Save saves ] )
+
+
+{-| Asks our phone for app-state keys we lack, each once per connection,
+starting a session with it first if we have none.
+-}
+requestKeys : List String -> Client -> ( Client, List Out )
+requestKeys ids ((Client model) as client) =
+    case ( model.session, model.device ) of
+        ( Live connected, Device.Paired _ account ) ->
+            let
+                jobs =
+                    connected.jobs
+
+                fresh =
+                    List.foldl
+                        (\id acc ->
+                            if List.member id acc || List.member id jobs.requested then
+                                acc
+
+                            else
+                                acc ++ [ id ]
+                        )
+                        []
+                        ids
+
+                next =
+                    Client { model | session = Live { connected | jobs = { jobs | requested = jobs.requested ++ fresh } } }
+
+                phone =
+                    ourPhone account
+            in
+            if List.isEmpty fresh then
+                ( client, [] )
+
+            else if List.isEmpty (Messages.lacking [ phone ] model.store) then
+                sendKeyRequest fresh next
+
+            else
+                query (KeyBundle fresh) (Messages.bundlesQuery [ phone ]) next
+
+        _ ->
+            ( client, [] )
+
+
+{-| Our phone as peer messages reach it: device 0 of our LID once we have
+one (the phone keeps its sessions with our devices there), else of our
+number.
+-}
+ourPhone : Device.Account -> String
+ourPhone account =
+    Maybe.withDefault account.jid account.lid
+        |> Jid.parse
+        |> Maybe.map Jid.user
+        |> Maybe.withDefault account.jid
+
+
+sendKeyRequest : List String -> Client -> ( Client, List Out )
+sendKeyRequest ids client =
+    withMe client
+        (\me model ->
+            let
+                ( random, drbg ) =
+                    Drbg.bytes 16 model.drbg
+
+                request =
+                    { recipient = ourPhone me.account
+                    , to = Jid.parse me.account.jid |> Maybe.map Jid.user |> Maybe.withDefault me.account.jid
+                    , id = Message.id random
+                    , attrs = [ ( "push_priority", "high" ) ]
+                    , message = AppState.keyRequest (List.filterMap Base64.toBytes ids)
+                    }
+            in
+            case Messages.peer me request drbg model.store of
+                Just sent ->
+                    send sent.stanza (Client { model | store = sent.store, drbg = sent.drbg })
+                        |> Tuple.mapSecond ((::) (Save sent.saves))
+
+                Nothing ->
+                    ( Client { model | drbg = drbg }, [] )
+        )
+
+
+
 -- STATUS
 
 
@@ -1074,7 +1386,16 @@ status (Client model) =
                     Busy "Logging in…"
 
                 ( Ready, Device.Paired _ account ) ->
-                    Online { jid = account.jid, name = account.name }
+                    Online
+                        { jid = account.jid
+                        , name =
+                            case model.sync.pushName of
+                                Just pushName ->
+                                    Just pushName
+
+                                Nothing ->
+                                    account.name
+                        }
 
                 ( Ready, Device.Unpaired _ ) ->
                     Busy "Logging in…"

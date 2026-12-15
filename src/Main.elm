@@ -15,8 +15,10 @@ import Route
 import Theme
 import Time
 import Url
+import WhatsApp.AppState as AppState
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
+import WhatsApp.Sync as Sync
 
 
 
@@ -40,6 +42,7 @@ type alias App =
     , chat : Maybe String
     , draft : String
     , number : String
+    , archived : Bool
     }
 
 
@@ -168,6 +171,7 @@ initApp server flags url =
     , chat = Nothing
     , draft = ""
     , number = ""
+    , archived = False
     }
 
 
@@ -189,6 +193,8 @@ type Msg
     | SentDraft
     | ChangedNumber String
     | StartedChat
+    | ToggledArchived
+    | ModifiedChat String AppState.Modification
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -350,6 +356,17 @@ updateApp msg app =
 
                 digits ->
                     ( { app | chat = Just (digits ++ "@s.whatsapp.net"), number = "" }, NoEffect )
+
+        ToggledArchived ->
+            ( { app | archived = not app.archived }, NoEffect )
+
+        ModifiedChat jid modification ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.modify jid modification) ready app
+
+                _ ->
+                    ( app, NoEffect )
 
         TimerElapsed which ->
             case app.whatsapp of
@@ -633,6 +650,23 @@ viewChats app client me =
     let
         chats =
             Client.chats client
+
+        sync =
+            Client.appState client
+
+        ( archived, inbox ) =
+            Chat.summaries chats
+                |> List.partition (\summary -> (Sync.settings summary.jid sync).archived)
+
+        ( pinned, rest ) =
+            List.partition (\summary -> (Sync.settings summary.jid sync).pinned /= Nothing) inbox
+
+        shown =
+            if app.archived then
+                archived
+
+            else
+                List.sortBy (\summary -> negate (Maybe.withDefault 0 (Sync.settings summary.jid sync).pinned)) pinned ++ rest
     in
     div [ class "grid w-[min(48rem,90vw)] gap-3" ]
         [ p [ class "text-sm text-emerald-600 dark:text-emerald-400" ] [ text ("Online as " ++ me) ]
@@ -642,12 +676,32 @@ viewChats app client me =
                     [ input [ id "number", attribute "aria-label" "Phone number", type_ "tel", placeholder "Phone number", value app.number, onInput ChangedNumber, class "min-w-0 flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 text-sm dark:border-slate-600" ] []
                     , button [ class "rounded bg-slate-200 px-2 text-sm dark:bg-slate-700" ] [ text "Chat" ]
                     ]
-                , ul [] (List.map (viewSummary app.chat) (Chat.summaries chats))
+                , if app.archived || not (List.isEmpty archived) then
+                    button [ onClick ToggledArchived, class "px-3 py-1 text-left text-sm text-slate-500 hover:underline" ]
+                        [ text
+                            (if app.archived then
+                                "← Chats"
+
+                             else
+                                "Archived (" ++ String.fromInt (List.length archived) ++ ")"
+                            )
+                        ]
+
+                  else
+                    text ""
+                , ul [ id "chats" ] (List.map (viewSummary sync app.chat) shown)
                 ]
             , case app.chat of
                 Just jid ->
-                    div [ class "grid grid-rows-[1fr_auto]" ]
-                        [ ul [ class "grid content-end gap-2 p-3" ] (List.map viewEntry (Chat.messages jid chats))
+                    div [ class "grid grid-rows-[auto_1fr_auto]" ]
+                        [ case sync.own of
+                            -- without an app-state key, changes can't be published
+                            Just _ ->
+                                viewChatActions jid chats (Sync.settings jid sync)
+
+                            Nothing ->
+                                div [] []
+                        , ul [ class "grid content-end gap-2 p-3" ] (List.map (viewEntry sync) (Chat.messages jid chats))
                         , form [ onSubmit SentDraft, class "flex gap-2 border-t border-slate-200 p-2 dark:border-slate-700" ]
                             [ input [ id "draft", attribute "aria-label" "Message", placeholder "Message", value app.draft, onInput ChangedDraft, class "flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
                             , button [ class "rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500" ] [ text "Send" ]
@@ -660,8 +714,19 @@ viewChats app client me =
         ]
 
 
-viewSummary : Maybe String -> Chat.Summary -> Html Msg
-viewSummary selected summary =
+viewSummary : Sync.Sync -> Maybe String -> Chat.Summary -> Html Msg
+viewSummary sync selected summary =
+    let
+        settings =
+            Sync.settings summary.jid sync
+
+        badge label symbol on =
+            if on then
+                span [ attribute "aria-label" label, class "text-xs" ] [ text symbol ]
+
+            else
+                text ""
+    in
     li []
         [ button
             [ onClick (SelectedChat summary.jid)
@@ -674,14 +739,65 @@ viewSummary selected summary =
                 )
             , class "grid w-full gap-0.5 px-3 py-2 text-left hover:bg-slate-100 aria-[current=true]:bg-slate-200 dark:hover:bg-slate-800 dark:aria-[current=true]:bg-slate-700"
             ]
-            [ span [ class "font-medium" ] [ text (Maybe.withDefault summary.jid summary.name) ]
+            [ span [ class "flex items-center gap-1 font-medium" ]
+                [ span [ class "flex-1 truncate" ] [ text (Sync.contact summary.jid sync |> orElse summary.name |> Maybe.withDefault summary.jid) ]
+                , badge "Pinned" "📌" (settings.pinned /= Nothing)
+                , badge "Muted" "🔇" (settings.muted /= Sync.Unmuted)
+                , badge "Unread" "●" settings.unread
+                ]
             , span [ class "truncate text-sm text-slate-500" ] [ text summary.last.text ]
             ]
         ]
 
 
-viewEntry : Chat.Entry -> Html Msg
-viewEntry entry =
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse fallback first =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            fallback
+
+
+{-| Pin, archive, mute and mark read: changes the phone and every other
+device see too.
+-}
+viewChatActions : String -> Chat.Chats -> Sync.Settings -> Html Msg
+viewChatActions jid chats settings =
+    let
+        action label modification =
+            button [ onClick (ModifiedChat jid modification), class "rounded bg-slate-200 px-2 py-0.5 text-xs dark:bg-slate-700" ] [ text label ]
+
+        last =
+            Sync.last jid chats
+    in
+    div [ class "flex flex-wrap gap-1 border-b border-slate-200 p-2 dark:border-slate-700" ]
+        [ if settings.pinned == Nothing then
+            action "Pin" (AppState.PinChat True)
+
+          else
+            action "Unpin" (AppState.PinChat False)
+        , if settings.archived then
+            action "Unarchive" (AppState.ArchiveChat { archived = False, last = last })
+
+          else
+            action "Archive" (AppState.ArchiveChat { archived = True, last = last })
+        , if settings.muted == Sync.Unmuted then
+            action "Mute" (AppState.MuteChat { muted = True, until = Nothing })
+
+          else
+            action "Unmute" (AppState.MuteChat { muted = False, until = Nothing })
+        , if settings.unread then
+            action "Mark read" (AppState.MarkChatRead { read = True, last = last })
+
+          else
+            action "Mark unread" (AppState.MarkChatRead { read = False, last = last })
+        ]
+
+
+viewEntry : Sync.Sync -> Chat.Entry -> Html Msg
+viewEntry sync entry =
     li
         [ classList
             [ ( "max-w-[75%] rounded-lg px-3 py-1.5", True )
@@ -689,7 +805,13 @@ viewEntry entry =
             , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
             ]
         ]
-        [ text entry.text ]
+        [ if Sync.starred entry sync then
+            span [ attribute "aria-label" "Starred" ] [ text "★ " ]
+
+          else
+            text ""
+        , text entry.text
+        ]
 
 
 linkButton : String -> Html Msg

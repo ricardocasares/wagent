@@ -1,5 +1,5 @@
 module WhatsApp.Message exposing
-    ( Message, Body(..), Distribution
+    ( Message, Body(..), Distribution, SharedKey
     , decode, text, deviceSent, distribution
     , pad, unpad, id
     )
@@ -7,7 +7,7 @@ module WhatsApp.Message exposing
 {-| The end-to-end `Message` protobuf (`WAProto.proto`): the parts this client
 shows and sends, and the padding around it.
 
-@docs Message, Body, Distribution
+@docs Message, Body, Distribution, SharedKey
 @docs decode, text, deviceSent, distribution
 @docs pad, unpad, id
 
@@ -22,12 +22,15 @@ import Protobuf.Encode as Encode
 
 
 {-| A decrypted message: what it says, the chat it was for when it is a copy
-of one we sent from another device, and the group sender key it carries.
+of one we sent from another device, the group sender key it carries, and the
+app-state keys it shares (a `protocolMessage` of type
+`APP_STATE_SYNC_KEY_SHARE`, from our phone).
 -}
 type alias Message =
     { body : Body
     , destination : Maybe String
     , distribution : Maybe Distribution
+    , keyShare : Maybe (List SharedKey)
     }
 
 
@@ -42,6 +45,13 @@ type Body
 -}
 type alias Distribution =
     { groupId : String, bytes : Bytes.Bytes }
+
+
+{-| An app-state sync key as the phone shares it: its wire id and its 32
+bytes.
+-}
+type alias SharedKey =
+    { id : Bytes.Bytes, data : Bytes.Bytes }
 
 
 
@@ -59,13 +69,14 @@ type Raw
         , reaction : Maybe String
         , distribution : Maybe Distribution
         , destination : Maybe String
+        , keyShare : Maybe (List SharedKey)
         , inner : Maybe Raw
         }
 
 
 emptyRaw : Raw
 emptyRaw =
-    Raw { conversation = Nothing, extendedText = Nothing, media = Nothing, reaction = Nothing, distribution = Nothing, destination = Nothing, inner = Nothing }
+    Raw { conversation = Nothing, extendedText = Nothing, media = Nothing, reaction = Nothing, distribution = Nothing, destination = Nothing, keyShare = Nothing, inner = Nothing }
 
 
 rawDecoder : Decode.Decoder Raw
@@ -96,6 +107,30 @@ rawDecoder =
 
         wrapped field =
             Decode.optional field wrapper (\v -> update (\r -> { r | inner = orElse r.inner v }))
+
+        bytesField =
+            Decode.message Nothing [ Decode.optional 1 (Decode.map Just Decode.bytes) always ]
+
+        sharedKey =
+            Decode.message { id = Nothing, data = Nothing }
+                [ Decode.optional 1 bytesField (\v r -> { r | id = v })
+                , Decode.optional 2 bytesField (\v r -> { r | data = v })
+                ]
+                |> Decode.map (\r -> Maybe.map2 SharedKey r.id r.data)
+
+        protocolDecoder =
+            Decode.message { kind = Nothing, keys = [] }
+                [ Decode.optional 2 (Decode.map Just Decode.int32) (\v r -> { r | kind = v })
+                , Decode.optional 7 (Decode.message [] [ Decode.repeated 1 sharedKey identity always ]) (\v r -> { r | keys = v })
+                ]
+                |> Decode.map
+                    (\r ->
+                        if r.kind == Just 6 then
+                            Just (List.filterMap identity r.keys)
+
+                        else
+                            Nothing
+                    )
     in
     Decode.message emptyRaw
         [ Decode.optional 1 Decode.string (\v -> update (\r -> { r | conversation = Just v }))
@@ -105,6 +140,7 @@ rawDecoder =
         , Decode.optional 7 (media "document" 20) (\v -> update (\r -> { r | media = Just v }))
         , Decode.optional 8 (media "audio" 0) (\v -> update (\r -> { r | media = Just v }))
         , Decode.optional 9 (media "video" 7) (\v -> update (\r -> { r | media = Just v }))
+        , Decode.optional 12 protocolDecoder (\v -> update (\r -> { r | keyShare = v }))
         , Decode.optional 26 (media "sticker" 0) (\v -> update (\r -> { r | media = Just v }))
         , Decode.optional 31 deviceSentDecoder (\v -> update (\r -> { r | destination = v.destination, inner = orElse r.inner v.message }))
         , wrapped 37
@@ -137,6 +173,7 @@ decode bytes =
                 { body = body raw
                 , destination = destinationOf raw
                 , distribution = distributionOf raw
+                , keyShare = keyShareOf raw
                 }
             )
 
@@ -181,6 +218,16 @@ distributionOf (Raw r) =
 
         Nothing ->
             Maybe.andThen distributionOf r.inner
+
+
+keyShareOf : Raw -> Maybe (List SharedKey)
+keyShareOf (Raw r) =
+    case r.keyShare of
+        Just keys ->
+            Just keys
+
+        Nothing ->
+            Maybe.andThen keyShareOf r.inner
 
 
 

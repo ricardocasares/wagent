@@ -1,13 +1,13 @@
 module WhatsApp.Chat exposing
     ( Chats, Entry, Summary
-    , empty, insert, summaries, messages
+    , empty, insert, remove, summaries, messages
     , key, encode, decoder
     )
 
 {-| The messages this device has seen, by chat.
 
 @docs Chats, Entry, Summary
-@docs empty, insert, summaries, messages
+@docs empty, insert, remove, summaries, messages
 @docs key, encode, decoder
 
 -}
@@ -47,6 +47,23 @@ empty =
 insert : Entry -> Chats -> Chats
 insert entry =
     Dict.update entry.chat (Maybe.withDefault Dict.empty >> Dict.insert entry.id entry >> Just)
+
+
+{-| Drops a message (by chat and id).
+-}
+remove : String -> String -> Chats -> Chats
+remove chat id =
+    Dict.update chat
+        (Maybe.map (Dict.remove id)
+            >> Maybe.andThen
+                (\entries ->
+                    if Dict.isEmpty entries then
+                        Nothing
+
+                    else
+                        Just entries
+                )
+        )
 
 
 {-| Chats, most recent first, named after the other side's push name.

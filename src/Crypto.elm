@@ -1,7 +1,7 @@
-module Crypto exposing (aesCbcDecrypt, aesCbcEncrypt, aesCtr, aesGcmDecrypt, aesGcmEncrypt, hkdf, hmacSha256, sha256)
+module Crypto exposing (aesCbcDecrypt, aesCbcEncrypt, aesCtr, aesGcmDecrypt, aesGcmEncrypt, hkdf, hmacSha256, hmacSha512, sha256)
 
 {-| The symmetric primitives of the WhatsApp protocol, in pure Elm: SHA-256,
-HMAC-SHA256, HKDF-SHA256 and AES (128, 192 or 256-bit keys) in GCM, CBC and
+HMAC-SHA256, HMAC-SHA512, HKDF-SHA256 and AES (128, 192 or 256-bit keys) in GCM, CBC and
 CTR modes.
 
 AES is bitsliced like BearSSL's `aes_ct`: two blocks at a time, with bitwise
@@ -16,6 +16,7 @@ import Bytes
 import Bytes.Decode as Decode
 import Bytes.Encode as Encode
 import SHA256
+import SHA512
 
 
 
@@ -47,6 +48,31 @@ hmacSha256 key data =
             Encode.sequence (List.map (\w -> Encode.unsignedInt32 Bytes.BE (Bitwise.xor mask w)) keyWords)
     in
     sha256 (concat [ padded 0x5C5C5C5C, Encode.bytes (sha256 (concat [ padded 0x36363636, Encode.bytes data ])) ])
+
+
+{-| HMAC-SHA512 of some data (the second argument) under a key.
+-}
+hmacSha512 : Bytes.Bytes -> Bytes.Bytes -> Bytes.Bytes
+hmacSha512 key data =
+    let
+        hash bytes =
+            SHA512.toBytes (SHA512.fromBytes bytes)
+
+        short =
+            if Bytes.width key > 128 then
+                hash key
+
+            else
+                key
+
+        keyWords =
+            concat [ Encode.bytes short, zeros (128 - Bytes.width short) ]
+                |> decodeOr [] (words Bytes.BE 32)
+
+        padded mask =
+            Encode.sequence (List.map (\w -> Encode.unsignedInt32 Bytes.BE (Bitwise.xor mask w)) keyWords)
+    in
+    hash (concat [ padded 0x5C5C5C5C, Encode.bytes (hash (concat [ padded 0x36363636, Encode.bytes data ])) ])
 
 
 {-| HKDF-SHA256 (RFC 5869) of some input key material. An empty salt is the
