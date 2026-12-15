@@ -35,6 +35,7 @@ These override everything else in this file:
 - Use Bun for everything (`bun`, `bun add`, `bunx`). Never npm, npx or node.
 - Scripts run tools with `bun --bun <tool>`.
 - `bun run dev`: interop watcher + Vite. `bun run build`: interop, typecheck, build. `bun run test`: elm-test. Run `bun run build` and `bun run test` to verify changes; while iterating, run one file: `bun run test tests/MainTest.elm`.
+- Format Elm after editing it: `bunx elm-format --yes src tests` (`--validate` instead of `--yes` only checks).
 - Interactive CLIs (`elm install`, `elm-test install`) ask `[Y/n]`: pipe `yes |` into them. Test packages go in with `yes | bunx --bun elm-test install <pkg>` (into `test-dependencies`), never `elm install`.
 - TypeScript is 7 (native): no `tsserver`, no JS compiler API. `.zed/settings.json` runs the project's copy (`tsc --lsp --stdio`) as Zed's `typescript-ls`, from the `tsgo` extension.
 
@@ -52,6 +53,7 @@ These override everything else in this file:
 - Record field names (Elm records and interop JSON): one word when possible (`scheme`, `theme`, `key`).
 - Module functions don't repeat the type name: `Theme.toString`, `Theme.fromString`, `Theme.all` (not `preferenceToString`).
 - For Elm, follow the `elm-patterns` skill: make impossible states impossible, parse don't validate.
+- Never write a `Nothing -> Nothing` branch (elm-language-server warns): use `Maybe.map` or `Maybe.andThen` instead of the `case`.
 - Elm imports are qualified, no `exposing`. Exception: `Html`, `Html.Attributes` and `Html.Events` expose what the views use.
 - Related modules live under `src/<Module>/` imported `as` their last segment.
 - One user action = one `Msg`: update the model and send its port command(s) in the same branch (`Cmd.batch` if several).

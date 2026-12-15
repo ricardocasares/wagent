@@ -329,29 +329,28 @@ route me node from =
         mine jid =
             sameUser jid me.account.jid || Maybe.withDefault False (Maybe.map (sameUser jid) me.account.lid)
     in
-    case Jid.parse from |> Maybe.map .server of
-        Just "g.us" ->
-            BinaryNode.attr "participant" node
-                |> Maybe.map (\participant -> { chat = from, author = participant, fromMe = mine participant })
+    Jid.parse from
+        |> Maybe.andThen
+            (\{ server } ->
+                if server == "g.us" then
+                    BinaryNode.attr "participant" node
+                        |> Maybe.map (\participant -> { chat = from, author = participant, fromMe = mine participant })
 
-        Just server ->
-            if List.member server [ "s.whatsapp.net", "lid", "hosted", "hosted.lid" ] then
-                case BinaryNode.attr "recipient" node of
-                    Just recipient ->
-                        if mine from then
-                            Just { chat = recipient, author = from, fromMe = True }
+                else if List.member server [ "s.whatsapp.net", "lid", "hosted", "hosted.lid" ] then
+                    case BinaryNode.attr "recipient" node of
+                        Just recipient ->
+                            if mine from then
+                                Just { chat = recipient, author = from, fromMe = True }
 
-                        else
-                            Nothing
+                            else
+                                Nothing
 
-                    Nothing ->
-                        Just { chat = from, author = from, fromMe = mine from }
+                        Nothing ->
+                            Just { chat = from, author = from, fromMe = mine from }
 
-            else
-                Nothing
-
-        Nothing ->
-            Nothing
+                else
+                    Nothing
+            )
 
 
 {-| The LIDs a `<message>` names with their phone numbers: its author, and
@@ -749,23 +748,23 @@ devices me reply =
                             |> Maybe.withDefault []
                             |> List.filterMap
                                 (\d ->
-                                    case BinaryNode.attr "id" d |> Maybe.andThen String.toInt of
-                                        Just n ->
-                                            let
-                                                keyIndex =
-                                                    BinaryNode.attr "key-index" d |> Maybe.andThen String.toInt |> Maybe.withDefault 0
+                                    BinaryNode.attr "id" d
+                                        |> Maybe.andThen String.toInt
+                                        |> Maybe.andThen
+                                            (\n ->
+                                                let
+                                                    keyIndex =
+                                                        BinaryNode.attr "key-index" d |> Maybe.andThen String.toInt |> Maybe.withDefault 0
 
-                                                isOurs =
-                                                    n == ownDevice && List.any (\o -> o.user == jid.user && o.server == jid.server) ours
-                                            in
-                                            if n >= 0 && (n == 0 || keyIndex > 0) && not isOurs then
-                                                Just (Jid.toString { jid | device = n })
+                                                    isOurs =
+                                                        n == ownDevice && List.any (\o -> o.user == jid.user && o.server == jid.server) ours
+                                                in
+                                                if n >= 0 && (n == 0 || keyIndex > 0) && not isOurs then
+                                                    Just (Jid.toString { jid | device = n })
 
-                                            else
-                                                Nothing
-
-                                        Nothing ->
-                                            Nothing
+                                                else
+                                                    Nothing
+                                            )
                                 )
 
                     Nothing ->

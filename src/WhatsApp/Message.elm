@@ -923,21 +923,6 @@ fields kind =
             { message = 26, url = 1, mimetype = 5, caption = 0, sha256 = 2, length = 9, key = 4, encSha256 = 3, path = 8, timestamp = 10, thumbnail = 16, name = 0 }
 
 
-type alias RawMedia =
-    { url : Maybe String
-    , mimetype : Maybe String
-    , caption : Maybe String
-    , sha256 : Maybe Bytes.Bytes
-    , length : Maybe Int
-    , key : Maybe Bytes.Bytes
-    , encSha256 : Maybe Bytes.Bytes
-    , path : Maybe String
-    , timestamp : Maybe Int
-    , thumbnail : Maybe Bytes.Bytes
-    , name : Maybe String
-    }
-
-
 {-| A media message of `kind` and the `contextInfo` (field 17 in every kind)
 of its caption.
 -}

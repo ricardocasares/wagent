@@ -690,16 +690,15 @@ learn pairs sync =
 -}
 number : String -> Sync -> Maybe String
 number jid sync =
-    case Jid.parse jid of
-        Just parsed ->
-            if parsed.server == Jid.server then
-                Just (Jid.user parsed)
+    Jid.parse jid
+        |> Maybe.andThen
+            (\parsed ->
+                if parsed.server == Jid.server then
+                    Just (Jid.user parsed)
 
-            else
-                Dict.get (Jid.user parsed) sync.numbers
-
-        Nothing ->
-            Nothing
+                else
+                    Dict.get (Jid.user parsed) sync.numbers
+            )
 
 
 {-| The one JID to tell an account by, whichever of its two it goes by here:
