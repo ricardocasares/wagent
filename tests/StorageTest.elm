@@ -4,6 +4,7 @@ module StorageTest exposing (suite)
 -}
 
 import Bytes.Encode
+import Dict
 import Drbg
 import Expect
 import Hex
@@ -50,6 +51,37 @@ suite =
                     |> Chat.messages "1@s.whatsapp.net"
                     |> List.map .id
                     |> Expect.equal [ "A", "late" ]
+        , Test.test "a reply with reactions, edited, round-trips" <|
+            \() ->
+                let
+                    changed =
+                        { entry
+                            | quote = Just { id = "Q", sender = Just "2@s.whatsapp.net", text = Just "¿hola?" }
+                            , reactions = Dict.fromList [ ( "1@s.whatsapp.net", "👍" ), ( "2@s.whatsapp.net", "❤️" ) ]
+                            , revision = Chat.Edited
+                        }
+                in
+                Json.Decode.decodeValue Chat.decoder (Chat.encode changed)
+                    |> Expect.equal (Ok changed)
+        , Test.test "a deleted entry and a notice round-trip" <|
+            \() ->
+                [ { entry | revision = Chat.Deleted }, { entry | timer = Just 604800 } ]
+                    |> List.map (\e -> Json.Decode.decodeValue Chat.decoder (Chat.encode e))
+                    |> Expect.equal [ Ok { entry | revision = Chat.Deleted }, Ok { entry | timer = Just 604800 } ]
+        , Test.test "entries stored before replies and reactions read as plain originals" <|
+            \() ->
+                Json.Decode.decodeString Chat.decoder "{\"chat\":\"1@s.whatsapp.net\",\"id\":\"A\",\"sender\":\"1@s.whatsapp.net\",\"name\":\"Ana\",\"fromMe\":false,\"timestamp\":100,\"text\":\"hola\"}"
+                    |> Expect.equal (Ok entry)
+        , Test.test "a chat's disappearing timer is the one its latest notice set" <|
+            \() ->
+                Chat.empty
+                    |> Chat.insert entry
+                    |> Chat.insert { entry | id = "on", timestamp = 110, timer = Just 86400 }
+                    |> Chat.insert { entry | id = "off", timestamp = 120, timer = Just 0 }
+                    |> Chat.insert { entry | id = "again", timestamp = 130, timer = Just 604800 }
+                    |> Chat.insert { entry | id = "later", timestamp = 140 }
+                    |> Chat.timer "1@s.whatsapp.net"
+                    |> Expect.equal 604800
         ]
 
 
@@ -123,4 +155,4 @@ account =
 
 entry : Chat.Entry
 entry =
-    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola" }
+    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola", quote = Nothing, reactions = Dict.empty, revision = Chat.Original, timer = Nothing }

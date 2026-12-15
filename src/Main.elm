@@ -17,6 +17,7 @@ import Time
 import Url
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
+import WhatsApp.Jid as Jid
 
 
 
@@ -39,8 +40,18 @@ type alias App =
     , whatsapp : WhatsApp
     , chat : Maybe String
     , draft : String
+    , mode : Mode
     , number : String
     }
+
+
+{-| What sending the draft does: a new message, a reply to the message with
+that id, or new text for our message with that id.
+-}
+type Mode
+    = Writing
+    | Replying String
+    | Editing String
 
 
 {-| The WhatsApp client and the JS resources it runs on: the IndexedDB
@@ -167,6 +178,7 @@ initApp server flags url =
     , whatsapp = OpeningDatabase server flags.seed
     , chat = Nothing
     , draft = ""
+    , mode = Writing
     , number = ""
     }
 
@@ -189,6 +201,11 @@ type Msg
     | SentDraft
     | ChangedNumber String
     | StartedChat
+    | ClickedReply String
+    | ClickedReaction String String
+    | ClickedEdit String
+    | ClickedDelete String
+    | ClickedCancel
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -323,7 +340,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
         SelectedChat jid ->
-            ( { app | chat = Just jid }, NoEffect )
+            ( { app | chat = Just jid } |> compose, NoEffect )
 
         ChangedDraft draft ->
             ( { app | draft = draft }, NoEffect )
@@ -335,10 +352,64 @@ updateApp msg app =
                         ( app, NoEffect )
 
                     else
-                        step (Client.sendText { chat = chat, text = draft }) ready { app | draft = "" }
+                        step
+                            (case app.mode of
+                                Writing ->
+                                    Client.sendText { chat = chat, text = draft }
+
+                                Replying id ->
+                                    Client.sendReply { chat = chat, id = id, text = draft }
+
+                                Editing id ->
+                                    Client.edit { chat = chat, id = id, text = draft }
+                            )
+                            ready
+                            { app | draft = "", mode = Writing }
 
                 _ ->
                     ( app, NoEffect )
+
+        ClickedReply id ->
+            ( { app | mode = Replying id }, NoEffect )
+
+        ClickedReaction id emoji ->
+            case ( app.whatsapp, app.chat ) of
+                ( Ready ready, Just chat ) ->
+                    step (Client.react { chat = chat, id = id, emoji = emoji }) ready app
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClickedEdit id ->
+            case ( app.whatsapp, app.chat ) of
+                ( Ready { client }, Just chat ) ->
+                    case Chat.messages chat (Client.chats client) |> List.filter (\e -> e.id == id) of
+                        entry :: _ ->
+                            ( { app | mode = Editing id, draft = entry.text }, NoEffect )
+
+                        [] ->
+                            ( app, NoEffect )
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClickedDelete id ->
+            case ( app.whatsapp, app.chat ) of
+                ( Ready ready, Just chat ) ->
+                    step (Client.revoke { chat = chat, id = id })
+                        ready
+                        (if app.mode == Replying id || app.mode == Editing id then
+                            compose app
+
+                         else
+                            app
+                        )
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClickedCancel ->
+            ( compose app, NoEffect )
 
         ChangedNumber number ->
             ( { app | number = number }, NoEffect )
@@ -349,7 +420,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
                 digits ->
-                    ( { app | chat = Just (digits ++ "@s.whatsapp.net"), number = "" }, NoEffect )
+                    ( { app | chat = Just (digits ++ "@s.whatsapp.net"), number = "" } |> compose, NoEffect )
 
         TimerElapsed which ->
             case app.whatsapp of
@@ -377,6 +448,18 @@ updateApp msg app =
                     }
                 )
             )
+
+
+{-| Back to writing a new message; the text of an abandoned edit goes too.
+-}
+compose : App -> App
+compose app =
+    case app.mode of
+        Editing _ ->
+            { app | mode = Writing, draft = "" }
+
+        _ ->
+            { app | mode = Writing }
 
 
 {-| Feeds an input to the client and carries out what it asks for.
@@ -602,7 +685,7 @@ viewWhatsApp app =
         Ready { client } ->
             case Client.status client of
                 Client.Online { jid, name } ->
-                    viewChats app client (Maybe.withDefault jid name)
+                    viewChats app client jid (Maybe.withDefault jid name)
 
                 Client.Unlinked ->
                     linkButton "Link WhatsApp"
@@ -628,8 +711,8 @@ viewWhatsApp app =
                         ]
 
 
-viewChats : App -> Client.Client -> String -> Html Msg
-viewChats app client me =
+viewChats : App -> Client.Client -> String -> String -> Html Msg
+viewChats app client account me =
     let
         chats =
             Client.chats client
@@ -646,11 +729,38 @@ viewChats app client me =
                 ]
             , case app.chat of
                 Just jid ->
+                    let
+                        entries =
+                            Chat.messages jid chats
+
+                        textOf id =
+                            entries |> List.filter (\e -> e.id == id) |> List.head |> Maybe.map .text
+                    in
                     div [ class "grid grid-rows-[1fr_auto]" ]
-                        [ ul [ class "grid content-end gap-2 p-3" ] (List.map viewEntry (Chat.messages jid chats))
-                        , form [ onSubmit SentDraft, class "flex gap-2 border-t border-slate-200 p-2 dark:border-slate-700" ]
-                            [ input [ id "draft", attribute "aria-label" "Message", placeholder "Message", value app.draft, onInput ChangedDraft, class "flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
-                            , button [ class "rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500" ] [ text "Send" ]
+                        [ ul [ attribute "aria-label" "Messages", class "grid content-end gap-2 p-3" ] (List.map (viewEntry account textOf) entries)
+                        , div [ class "grid border-t border-slate-200 dark:border-slate-700" ]
+                            [ case app.mode of
+                                Writing ->
+                                    text ""
+
+                                Replying id ->
+                                    viewComposing ("Replying to: " ++ Maybe.withDefault "…" (textOf id))
+
+                                Editing _ ->
+                                    viewComposing "Editing message"
+                            , form [ onSubmit SentDraft, class "flex gap-2 p-2" ]
+                                [ input [ id "draft", attribute "aria-label" "Message", placeholder "Message", value app.draft, onInput ChangedDraft, class "flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
+                                , button [ class "rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500" ]
+                                    [ text
+                                        (case app.mode of
+                                            Editing _ ->
+                                                "Save"
+
+                                            _ ->
+                                                "Send"
+                                        )
+                                    ]
+                                ]
                             ]
                         ]
 
@@ -680,16 +790,123 @@ viewSummary selected summary =
         ]
 
 
-viewEntry : Chat.Entry -> Html Msg
-viewEntry entry =
-    li
-        [ classList
-            [ ( "max-w-[75%] rounded-lg px-3 py-1.5", True )
-            , ( "justify-self-end bg-emerald-600 text-white", entry.fromMe )
-            , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
-            ]
+{-| What sending the draft will do, with a way back to a new message.
+-}
+viewComposing : String -> Html Msg
+viewComposing label =
+    div [ class "flex items-center gap-2 px-2 pt-2 text-sm" ]
+        [ p [ class "min-w-0 flex-1 truncate border-l-4 border-emerald-600 pl-2 text-slate-600 dark:text-slate-300" ] [ text label ]
+        , button [ onClick ClickedCancel, class "rounded px-2 hover:bg-slate-200 dark:hover:bg-slate-700" ] [ text "Cancel" ]
         ]
-        [ text entry.text ]
+
+
+{-| A message: the one it quotes (its text, or ours when the reply didn't
+carry it), what it says, the reactions to it and what we can do with it.
+`account` is our JID; our reaction is under its user.
+-}
+viewEntry : String -> (String -> Maybe String) -> Chat.Entry -> Html Msg
+viewEntry account textOf entry =
+    let
+        own =
+            Jid.parse account |> Maybe.map Jid.user |> Maybe.withDefault account
+
+        mine =
+            Dict.get own entry.reactions
+
+        counts =
+            Dict.values entry.reactions
+                |> List.foldl (\emoji -> Dict.update emoji (Maybe.withDefault 0 >> (+) 1 >> Just)) Dict.empty
+                |> Dict.toList
+
+        action label msg shown =
+            button
+                ([ onClick msg, class "rounded px-1 hover:bg-black/10" ]
+                    ++ (if label == shown then
+                            []
+
+                        else
+                            [ attribute "aria-label" label ]
+                       )
+                )
+                [ text shown ]
+
+        reactButton emoji =
+            if mine == Just emoji then
+                action ("Remove " ++ emoji) (ClickedReaction entry.id "") emoji
+
+            else
+                action ("React " ++ emoji) (ClickedReaction entry.id emoji) emoji
+    in
+    case ( entry.timer, entry.revision ) of
+        ( Just _, _ ) ->
+            li [ class "justify-self-center rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-500 dark:bg-slate-800" ] [ text entry.text ]
+
+        ( Nothing, Chat.Deleted ) ->
+            li
+                [ classList
+                    [ ( "max-w-[75%] rounded-lg px-3 py-1.5 italic opacity-70", True )
+                    , ( "justify-self-end bg-emerald-600 text-white", entry.fromMe )
+                    , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
+                    ]
+                ]
+                [ text entry.text ]
+
+        _ ->
+            li
+                [ classList
+                    [ ( "group grid max-w-[75%] gap-1 rounded-lg px-3 py-1.5", True )
+                    , ( "justify-self-end bg-emerald-600 text-white", entry.fromMe )
+                    , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
+                    ]
+                ]
+                [ case entry.quote of
+                    Just quote ->
+                        p [ class "truncate border-l-4 border-black/20 pl-2 text-sm opacity-80" ]
+                            [ text (quote.text |> Maybe.withDefault (textOf quote.id |> Maybe.withDefault "…")) ]
+
+                    Nothing ->
+                        text ""
+                , span []
+                    [ text entry.text
+                    , case entry.revision of
+                        Chat.Edited ->
+                            span [ class "ml-2 text-xs opacity-70" ] [ text "edited" ]
+
+                        _ ->
+                            text ""
+                    ]
+                , if List.isEmpty counts then
+                    text ""
+
+                  else
+                    div [ attribute "aria-label" "Reactions", class "flex gap-1 text-sm" ]
+                        (List.map
+                            (\( emoji, count ) ->
+                                span [ class "rounded-full bg-black/10 px-1.5" ]
+                                    [ text
+                                        (if count == 1 then
+                                            emoji
+
+                                         else
+                                            emoji ++ " " ++ String.fromInt count
+                                        )
+                                    ]
+                            )
+                            counts
+                        )
+                , div [ class "hidden gap-1 text-xs group-hover:flex group-focus-within:flex" ]
+                    (action "Reply" (ClickedReply entry.id) "Reply"
+                        :: List.map reactButton [ "👍", "❤️", "😂" ]
+                        ++ (if entry.fromMe then
+                                [ action "Edit" (ClickedEdit entry.id) "Edit"
+                                , action "Delete for everyone" (ClickedDelete entry.id) "Delete"
+                                ]
+
+                            else
+                                []
+                           )
+                    )
+                ]
 
 
 linkButton : String -> Html Msg

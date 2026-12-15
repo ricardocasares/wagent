@@ -1,7 +1,7 @@
 module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
     , whatsApp, load, link, opened, received, closed, timer, elapsed, status
-    , chats, sendText
+    , chats, sendText, sendReply, react, edit, revoke
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -11,7 +11,7 @@ what to persist.
 
 @docs Client, Status, Out, Server, Timer
 @docs whatsApp, load, link, opened, received, closed, timer, elapsed, status
-@docs chats, sendText
+@docs chats, sendText, sendReply, react, edit, revoke
 
 -}
 
@@ -26,6 +26,7 @@ import Drbg
 import Json.Decode
 import Json.Encode
 import WhatsApp.BinaryNode as BinaryNode
+import WhatsApp.Change as Change
 import WhatsApp.Chat as Chat
 import WhatsApp.Connection as Connection
 import WhatsApp.Creds as Creds
@@ -947,11 +948,14 @@ receiveMessage node ((Client model) as client) =
                 r =
                     Messages.receive { creds = creds, account = account } node model.drbg model.store
 
+                updated =
+                    List.filterMap identity [ r.entry, Maybe.andThen (\c -> Change.apply c model.chats) r.change ]
+
                 nextChats =
-                    Maybe.map (\e -> Chat.insert e model.chats) r.entry |> Maybe.withDefault model.chats
+                    List.foldl Chat.insert model.chats updated
 
                 entrySave =
-                    r.entry |> Maybe.map (\e -> [ ( Chat.key e, Just (Json.Encode.encode 0 (Chat.encode e)) ) ]) |> Maybe.withDefault []
+                    List.map (\e -> ( Chat.key e, Just (Json.Encode.encode 0 (Chat.encode e)) )) updated
 
                 acked =
                     ack node client
@@ -975,7 +979,116 @@ receiveMessage node ((Client model) as client) =
 the devices to encrypt for (and their pre-keys, for new ones).
 -}
 sendText : { chat : String, text : String } -> Client -> ( Client, List Out )
-sendText outgoing ((Client model) as client) =
+sendText outgoing client =
+    write outgoing.chat outgoing.text Nothing client
+
+
+{-| Sends a text that replies to (quotes) the chat's message `id`.
+-}
+sendReply : { chat : String, id : String, text : String } -> Client -> ( Client, List Out )
+sendReply outgoing ((Client model) as client) =
+    case Dict.get outgoing.chat model.chats |> Maybe.andThen (Dict.get outgoing.id) of
+        Just quoted ->
+            write outgoing.chat outgoing.text (Just quoted) client
+
+        Nothing ->
+            ( client, [] )
+
+
+{-| Reacts to the chat's message `id` with an emoji; an empty one takes our
+reaction back.
+-}
+react : { chat : String, id : String, emoji : String } -> Client -> ( Client, List Out )
+react target ((Client model) as client) =
+    alter target (Change.React target.emoji) (\key -> Message.reaction { key = key, text = target.emoji, timestamp = model.clock * 1000 }) client
+
+
+{-| Gives one of our messages new text.
+-}
+edit : { chat : String, id : String, text : String } -> Client -> ( Client, List Out )
+edit target ((Client model) as client) =
+    alter { chat = target.chat, id = target.id } (Change.Edit target.text) (\key -> Message.edit { key = key, text = target.text, timestamp = model.clock * 1000 }) client
+
+
+{-| Deletes one of our messages for everyone.
+-}
+revoke : { chat : String, id : String } -> Client -> ( Client, List Out )
+revoke target client =
+    alter target Change.Revoke Message.revoke client
+
+
+write : String -> String -> Maybe Chat.Entry -> Client -> ( Client, List Out )
+write chat said quoted ((Client model) as client) =
+    dispatch chat
+        (\account id ->
+            Just
+                ( Message.words
+                    { text = said
+                    , quote =
+                        quoted
+                            |> Maybe.map
+                                (\q ->
+                                    { id = q.id
+                                    , participant = Just (userJid q.sender)
+                                    , message = Just (Message.Text q.text)
+                                    }
+                                )
+                    , expiration = Chat.timer chat model.chats
+                    }
+                , { chat = chat
+                  , id = id
+                  , sender = account.jid
+                  , name = Nothing
+                  , fromMe = True
+                  , timestamp = model.clock
+                  , text = said
+                  , quote = quoted |> Maybe.map (\q -> { id = q.id, sender = Just q.sender, text = Just q.text })
+                  , reactions = Dict.empty
+                  , revision = Chat.Original
+                  , timer = Nothing
+                  }
+                )
+        )
+        client
+
+
+{-| Sends what changes an earlier message, once it changes our copy: the
+message's key, as we hold it, goes into the message that changes it.
+-}
+alter : { a | chat : String, id : String } -> Change.Action -> (Message.Key -> Message.Encoded) -> Client -> ( Client, List Out )
+alter target action encode ((Client model) as client) =
+    dispatch target.chat
+        (\account _ ->
+            Dict.get target.chat model.chats
+                |> Maybe.andThen (Dict.get target.id)
+                |> Maybe.andThen
+                    (\entry ->
+                        Change.apply { chat = target.chat, id = target.id, by = userJid account.jid, fromMe = True, action = action } model.chats
+                            |> Maybe.map
+                                (Tuple.pair
+                                    (encode
+                                        { chat = entry.chat
+                                        , fromMe = entry.fromMe
+                                        , id = entry.id
+                                        , participant =
+                                            if not entry.fromMe && String.endsWith "@g.us" entry.chat then
+                                                Just entry.sender
+
+                                            else
+                                                Nothing
+                                        }
+                                    )
+                                )
+                    )
+        )
+        client
+
+
+{-| Sends a message under a fresh id: the entry it makes or changes shows
+right away, then the client asks for the devices to encrypt for.
+-}
+dispatch : String -> (Device.Account -> String -> Maybe ( Message.Encoded, Chat.Entry )) -> Client -> ( Client, List Out )
+dispatch chat build ((Client model) as client) =
     case ( model.device, model.session ) of
         ( Device.Paired creds account, Live _ ) ->
             let
@@ -985,19 +1098,26 @@ sendText outgoing ((Client model) as client) =
                 id =
                     Message.id random
 
-                entry =
-                    { chat = outgoing.chat, id = id, sender = account.jid, name = Nothing, fromMe = True, timestamp = model.clock, text = outgoing.text }
-
                 me =
                     { creds = creds, account = account }
             in
-            query (Devices { chat = outgoing.chat, id = id, text = outgoing.text })
-                (Messages.devicesQuery me outgoing.chat)
-                (Client { model | drbg = drbg, chats = Chat.insert entry model.chats })
-                |> Tuple.mapSecond ((::) (Save [ ( Chat.key entry, Just (Json.Encode.encode 0 (Chat.encode entry)) ) ]))
+            case build account id of
+                Just ( message, entry ) ->
+                    query (Devices { chat = chat, id = id, message = message })
+                        (Messages.devicesQuery me chat)
+                        (Client { model | drbg = drbg, chats = Chat.insert entry model.chats })
+                        |> Tuple.mapSecond ((::) (Save [ ( Chat.key entry, Just (Json.Encode.encode 0 (Chat.encode entry)) ) ]))
+
+                Nothing ->
+                    ( client, [] )
 
         _ ->
             ( client, [] )
+
+
+userJid : String -> String
+userJid jid =
+    Jid.parse jid |> Maybe.map Jid.user |> Maybe.withDefault jid
 
 
 relay : Messages.Me -> Messages.Outgoing -> List String -> Client -> ( Client, List Out )

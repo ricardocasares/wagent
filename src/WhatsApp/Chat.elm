@@ -1,13 +1,13 @@
 module WhatsApp.Chat exposing
-    ( Chats, Entry, Summary
-    , empty, insert, summaries, messages
+    ( Chats, Entry, Summary, Quote, Revision(..)
+    , empty, insert, summaries, messages, timer
     , key, encode, decoder
     )
 
 {-| The messages this device has seen, by chat.
 
-@docs Chats, Entry, Summary
-@docs empty, insert, summaries, messages
+@docs Chats, Entry, Summary, Quote, Revision
+@docs empty, insert, summaries, messages, timer
 @docs key, encode, decoder
 
 -}
@@ -22,7 +22,10 @@ type alias Chats =
 
 
 {-| One message as shown: who wrote it (their JID and push name), when
-(seconds since the epoch), and what it says.
+(seconds since the epoch), and what it says; the message it replies to, the
+reactions to it by sender user JID, whether it was edited or deleted, and,
+for a disappearing-messages notice, the timer it set for the chat (seconds, 0
+for off).
 -}
 type alias Entry =
     { chat : String
@@ -32,7 +35,24 @@ type alias Entry =
     , fromMe : Bool
     , timestamp : Int
     , text : String
+    , quote : Maybe Quote
+    , reactions : Dict.Dict String String
+    , revision : Revision
+    , timer : Maybe Int
     }
+
+
+{-| A replied-to message: its id, its author, and its text when the reply
+carried it.
+-}
+type alias Quote =
+    { id : String, sender : Maybe String, text : Maybe String }
+
+
+type Revision
+    = Original
+    | Edited
+    | Deleted
 
 
 type alias Summary =
@@ -85,6 +105,14 @@ sortEntries =
     List.sortBy (\e -> ( e.timestamp, e.id ))
 
 
+{-| The chat's disappearing-messages timer in seconds, as its latest notice
+set it; 0 when its messages stay.
+-}
+timer : String -> Chats -> Int
+timer jid chats =
+    messages jid chats |> List.filterMap .timer |> List.reverse |> List.head |> Maybe.withDefault 0
+
+
 
 -- STORAGE
 
@@ -105,11 +133,47 @@ encode entry =
          , ( "text", Encode.string entry.text )
          ]
             ++ (entry.name |> Maybe.map (\n -> [ ( "name", Encode.string n ) ]) |> Maybe.withDefault [])
+            ++ (entry.quote |> Maybe.map (\q -> [ ( "quote", encodeQuote q ) ]) |> Maybe.withDefault [])
+            ++ (if Dict.isEmpty entry.reactions then
+                    []
+
+                else
+                    [ ( "reactions", Encode.dict identity Encode.string entry.reactions ) ]
+               )
+            ++ (case entry.revision of
+                    Original ->
+                        []
+
+                    Edited ->
+                        [ ( "revision", Encode.string "Edited" ) ]
+
+                    Deleted ->
+                        [ ( "revision", Encode.string "Deleted" ) ]
+               )
+            ++ (entry.timer |> Maybe.map (\t -> [ ( "timer", Encode.int t ) ]) |> Maybe.withDefault [])
         )
 
 
+encodeQuote : Quote -> Encode.Value
+encodeQuote quote =
+    Encode.object
+        (( "id", Encode.string quote.id )
+            :: List.filterMap identity
+                [ Maybe.map (\s -> ( "sender", Encode.string s )) quote.sender
+                , Maybe.map (\t -> ( "text", Encode.string t )) quote.text
+                ]
+        )
+
+
+{-| Entries stored before replies, reactions and edits existed read as plain
+originals.
+-}
 decoder : Decode.Decoder Entry
 decoder =
+    let
+        andMap =
+            Decode.map2 (|>)
+    in
     Decode.map7 Entry
         (Decode.field "chat" Decode.string)
         (Decode.field "id" Decode.string)
@@ -118,3 +182,33 @@ decoder =
         (Decode.field "fromMe" Decode.bool)
         (Decode.field "timestamp" Decode.int)
         (Decode.field "text" Decode.string)
+        |> andMap
+            (Decode.maybe
+                (Decode.field "quote"
+                    (Decode.map3 Quote
+                        (Decode.field "id" Decode.string)
+                        (Decode.maybe (Decode.field "sender" Decode.string))
+                        (Decode.maybe (Decode.field "text" Decode.string))
+                    )
+                )
+            )
+        |> andMap (Decode.oneOf [ Decode.field "reactions" (Decode.dict Decode.string), Decode.succeed Dict.empty ])
+        |> andMap
+            (Decode.oneOf
+                [ Decode.field "revision" Decode.string
+                    |> Decode.andThen
+                        (\revision ->
+                            case revision of
+                                "Edited" ->
+                                    Decode.succeed Edited
+
+                                "Deleted" ->
+                                    Decode.succeed Deleted
+
+                                _ ->
+                                    Decode.fail ("unknown revision " ++ revision)
+                        )
+                , Decode.succeed Original
+                ]
+            )
+        |> andMap (Decode.maybe (Decode.field "timer" Decode.int))

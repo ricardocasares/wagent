@@ -5,8 +5,10 @@ module FakeWhatsApp exposing
     , config
     , connect
     , contactSends
+    , contactSendsMessage
     , disconnect
     , inbox
+    , messages
     , new
     , phoneJid
     , preKeys
@@ -58,15 +60,14 @@ type alias Model =
 
 
 {-| Someone with a WhatsApp device of their own: their keys, their session with
-our client, and the texts they got from it (with the chat it was meant for,
-for copies on the phone).
+our client, and the messages they got from it, newest first.
 -}
 type alias Party =
     { creds : Creds.Creds
     , preKey : Creds.KeyPair
     , session : Maybe Signal.Session
     , drbg : Drbg.Drbg
-    , inbox : List { chat : Maybe String, text : String }
+    , inbox : List Message.Message
     }
 
 
@@ -162,8 +163,24 @@ ownerJid =
 the chat is set on copies of our own messages.
 -}
 inbox : String -> Server -> List ( Maybe String, String )
-inbox jid (Server model) =
-    Dict.get jid model.parties |> Maybe.map (.inbox >> List.reverse >> List.map (\m -> ( m.chat, m.text ))) |> Maybe.withDefault []
+inbox jid server =
+    messages jid server
+        |> List.filterMap
+            (\m ->
+                case m.body of
+                    Message.Text t ->
+                        Just ( m.destination, t )
+
+                    _ ->
+                        Nothing
+            )
+
+
+{-| Every message someone decrypted from our client, oldest first.
+-}
+messages : String -> Server -> List Message.Message
+messages jid (Server model) =
+    Dict.get jid model.parties |> Maybe.map (.inbox >> List.reverse) |> Maybe.withDefault []
 
 
 {-| Where the client should connect, trusting this server's root key.
@@ -467,7 +484,14 @@ respond node ((Server model) as server) =
 uploaded bundle the first time, a `msg` after that.
 -}
 contactSends : String -> Server -> ( Server, List Output )
-contactSends said ((Server model) as server) =
+contactSends said =
+    contactSendsMessage (Message.text said)
+
+
+{-| Ana sends any encoded `Message`: a reaction, an edit, a reply, …
+-}
+contactSendsMessage : Bytes.Bytes -> Server -> ( Server, List Output )
+contactSendsMessage said ((Server model) as server) =
     case ( Dict.get anaJid model.parties, model.bundle ) of
         ( Just ana, Just clientBundle ) ->
             let
@@ -486,7 +510,7 @@ contactSends said ((Server model) as server) =
                             Drbg.bytes 1 drbg
 
                         ( encrypted, next ) =
-                            Signal.encrypt ana.creds (Message.pad (firstByte random) (Message.text said)) session
+                            Signal.encrypt ana.creds (Message.pad (firstByte random) said) session
 
                         ( kind, ciphertext ) =
                             case encrypted of
@@ -555,12 +579,7 @@ deliverToParties node (Server model) =
                                 Ok d ->
                                     case Message.unpad d.plaintext |> Maybe.andThen Message.decode of
                                         Just decoded ->
-                                            case decoded.body of
-                                                Message.Text t ->
-                                                    Dict.insert jid { p | session = Just d.session, drbg = d.drbg, inbox = { chat = decoded.destination, text = t } :: p.inbox } acc
-
-                                                _ ->
-                                                    Dict.insert jid { p | session = Just d.session, drbg = d.drbg } acc
+                                            Dict.insert jid { p | session = Just d.session, drbg = d.drbg, inbox = decoded :: p.inbox } acc
 
                                         Nothing ->
                                             acc
