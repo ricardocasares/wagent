@@ -3,6 +3,7 @@ module InteropDefinitions exposing (Flags, FromElm(..), ToElm(..), interop)
 import Base64
 import Bytes
 import Json.Decode
+import Ollama.Stream
 import Theme
 import TsJson.Decode as TsDecode
 import TsJson.Encode as TsEncode
@@ -33,12 +34,13 @@ type FromElm
     | OpenDatabase { name : String }
     | ReadDatabase Json.Decode.Value
     | WriteDatabase { db : Json.Decode.Value, entries : List { key : String, value : Maybe String } }
+    | StreamOllama Json.Decode.Value -- an `Ollama.Stream` message, for `ollama` in src/ollama.ts
 
 
 fromElm : TsEncode.Encoder FromElm
 fromElm =
     TsEncode.union
-        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb value ->
+        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vOllama value ->
             case value of
                 ReadLocalStorage key ->
                     vRead key
@@ -63,6 +65,9 @@ fromElm =
 
                 WriteDatabase request ->
                     vWriteDb request
+
+                StreamOllama message ->
+                    vOllama message
         )
         |> TsEncode.variantTagged "ReadLocalStorage"
             (TsEncode.object [ TsEncode.required "key" identity TsEncode.string ])
@@ -100,6 +105,8 @@ fromElm =
                     )
                 ]
             )
+        |> TsEncode.variantTagged "StreamOllama"
+            (TsEncode.object [ TsEncode.required "message" identity TsEncode.value ])
         |> TsEncode.buildUnion
 
 
@@ -127,6 +134,7 @@ type ToElm
     | DatabaseReadErr { error : String }
     | DatabaseWriteOk
     | DatabaseWriteErr { error : String }
+    | OllamaEvent Ollama.Stream.Event
 
 
 toElm : TsDecode.Decoder ToElm
@@ -175,6 +183,20 @@ toElm =
         , ( "DatabaseReadErr", TsDecode.map (\error -> DatabaseReadErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "DatabaseWriteOk", TsDecode.succeed DatabaseWriteOk )
         , ( "DatabaseWriteErr", TsDecode.map (\error -> DatabaseWriteErr { error = error }) (TsDecode.field "error" TsDecode.string) )
+        , ( "OllamaEvent"
+          , TsDecode.field "event" TsDecode.value
+                |> TsDecode.andThen
+                    (TsDecode.andThenInit
+                        (\event ->
+                            case Json.Decode.decodeValue Ollama.Stream.decoder event of
+                                Ok decoded ->
+                                    TsDecode.succeed (OllamaEvent decoded)
+
+                                Err error ->
+                                    TsDecode.fail (Json.Decode.errorToString error)
+                        )
+                    )
+          )
         , ( "SocketClosed"
           , TsDecode.map2 (\code reason -> SocketClosed { code = code, reason = reason })
                 (TsDecode.field "code" TsDecode.int)

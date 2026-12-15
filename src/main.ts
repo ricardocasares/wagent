@@ -1,6 +1,7 @@
 import { Elm } from "./Main.elm";
 import type { JsonValue } from "./Main.elm";
 import "./style.css";
+import { ollama, type OllamaIn } from "./ollama.ts";
 
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const colorScheme = (prefersDark: boolean) => (prefersDark ? "Dark" : "Light");
@@ -21,6 +22,12 @@ darkQuery.addEventListener("change", (event) => {
 
 app.ports.interopFromElm.subscribe((msg) => {
   switch (msg.tag) {
+    case "StreamOllama": {
+      // Built by `Ollama.Stream`, whose shape `OllamaIn` mirrors.
+      void ollama(msg.data.message as OllamaIn, (event) => app.ports.interopToElm.send({ tag: "OllamaEvent", event }));
+      break;
+    }
+
     case "ReadLocalStorage": {
       try {
         const value = localStorage.getItem(msg.data.key);

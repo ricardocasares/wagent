@@ -1130,6 +1130,18 @@ simulateEffects effect =
         Main.ReadFile _ ->
             SimulatedEffect.Cmd.none
 
+        Main.ListOllamaModels ->
+            SimulatedEffect.Cmd.none
+
+        Main.SelectImages ->
+            SimulatedEffect.Cmd.none
+
+        Main.ReadImages _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Decide _ ->
+            SimulatedEffect.Cmd.none
+
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
 

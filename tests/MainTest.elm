@@ -1,12 +1,18 @@
 module MainTest exposing (suite)
 
+import Dict
 import Expect
+import Http
 import InteropPorts
 import Json.Decode
 import Json.Encode
 import Main
+import Ollama.Client
+import Ollama.Decision
+import Ollama.Models
 import ProgramTest
 import SimulatedEffect.Cmd
+import SimulatedEffect.Http
 import SimulatedEffect.Navigation
 import SimulatedEffect.Ports
 import SimulatedEffect.Process
@@ -71,12 +77,185 @@ suite =
                             -- "WA\u{6}\u{3}" then a 3-byte length: base64 "V0EGAw"
                             >> Expect.equal [ "V0EGAw" ]
                         )
+        , Test.describe "Ollama" ollama
+        , Test.describe "Decisions" decisions
         , Test.test "a socket the app didn't ask for is closed" <|
             \() ->
                 loaded
                     |> toElm "SocketOpenOk" [ ( "socket", socket ) ]
                     |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.reverse >> List.head >> Expect.equal (Just "CloseSocket"))
         ]
+
+
+ollama : List Test.Test
+ollama =
+    [ Test.test "lists the server's chat models when the page opens" <|
+        \() ->
+            withModels
+                |> ProgramTest.ensureViewHas [ Selector.tag "option", Selector.text "qwen4:35b-a3b-nvfp4" ]
+                |> ProgramTest.expectViewHasNot [ Selector.tag "option", Selector.text "embeddinggemma" ]
+    , Test.test "an unreachable server can be retried" <|
+        \() ->
+            start flags
+                |> ProgramTest.clickLink "Ollama" "/ollama"
+                |> ProgramTest.simulateHttpResponse "GET" "/api/tags" Http.NetworkError_
+                |> ProgramTest.ensureViewHas [ Selector.text "Couldn't reach Ollama. Is it running?" ]
+                |> ProgramTest.clickButton "Retry"
+                |> ProgramTest.simulateHttpOk "GET" "/api/tags" tags
+                |> ProgramTest.expectViewHas [ Selector.text "Ask qwen4:35b-a3b-nvfp4 anything." ]
+    , Test.test "sending a prompt streams the conversation, with thinking on" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> ProgramTest.clickButton "Send"
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
+                    (message "StreamOllama"
+                        (Json.Decode.field "message"
+                            (Json.Decode.map3 (\t url body -> String.join " " [ t, url, Json.Encode.encode 0 body ])
+                                (Json.Decode.field "tag" Json.Decode.string)
+                                (Json.Decode.field "url" Json.Decode.string)
+                                (Json.Decode.field "body" Json.Decode.value)
+                            )
+                        )
+                    )
+                    (List.filterMap identity
+                        >> Expect.equal [ """Start /api/chat {"stream":true,"model":"qwen4:35b-a3b-nvfp4","messages":[{"role":"user","content":"Hi"}],"think":true}""" ]
+                    )
+    , Test.test "the reply shows as it arrives, then joins the conversation" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> ProgramTest.clickButton "Send"
+                |> streamEvent "Started" [ ( "controller", controller ) ]
+                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"","thinking":"A greeting."},"done":false}"""
+                |> ProgramTest.ensureViewHas [ Selector.text "Thinking…" ]
+                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"Hello"},"done":false}"""
+                |> ProgramTest.ensureViewHas [ Selector.text "Hello▍" ]
+                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":" there."},"done":false}"""
+                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","eval_count":3}"""
+                |> streamEvent "Ended" []
+                |> ProgramTest.ensureViewHas [ Selector.text "Hello there." ]
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.text "Send" ]
+    , Test.test "stop aborts the stream and keeps what arrived" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> ProgramTest.clickButton "Send"
+                |> streamEvent "Started" [ ( "controller", controller ) ]
+                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"Hel"},"done":false}"""
+                |> ProgramTest.clickButton "Stop"
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "StreamOllama" (Json.Decode.at [ "message", "tag" ] Json.Decode.string))
+                    (List.filterMap identity >> Expect.equal [ "Start", "Abort" ])
+                |> streamEvent "Aborted" []
+                |> ProgramTest.expectViewHas [ Selector.text "Hel" ]
+    , Test.test "a failed stream shows the server's error" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> ProgramTest.clickButton "Send"
+                |> streamEvent "Started" [ ( "controller", controller ) ]
+                |> streamEvent "Failed" [ ( "status", Json.Encode.int 404 ), ( "error", Json.Encode.string """{"error":"model 'qwen4' not found"}""" ) ]
+                |> ProgramTest.expectViewHas [ Selector.text "HTTP 404: model 'qwen4' not found" ]
+    ]
+
+
+decisions : List Test.Test
+decisions =
+    [ Test.test "opening the page asks Clef about the first sample only" <|
+        \() ->
+            start flags
+                |> ProgramTest.clickLink "Decide" "/decide"
+                |> ProgramTest.expectHttpRequest "POST"
+                    "/v1/systemone"
+                    (.body
+                        >> Json.Decode.decodeString
+                            (Json.Decode.map3 (\model state questions -> ( model, String.left 32 state, questions ))
+                                (Json.Decode.field "model" Json.Decode.string)
+                                (Json.Decode.field "state" Json.Decode.string)
+                                (Json.Decode.field "questions" (Json.Decode.keyValuePairs Json.Decode.value |> Json.Decode.map (List.map Tuple.first)))
+                            )
+                        >> Expect.equal (Ok ( "clef", "From: dana@brightloop.example\nSu", [ "category", "priority", "needs_reply", "sentiment" ] ))
+                    )
+    , Test.test "an answer shows typed, then the next sample is asked" <|
+        \() ->
+            start flags
+                |> ProgramTest.clickLink "Decide" "/decide"
+                |> ProgramTest.simulateHttpOk "POST" "/v1/systemone" triage
+                |> ProgramTest.ensureViewHas [ Selector.text "High · Technical Issue" ]
+                |> ProgramTest.ensureViewHas [ Selector.text "confidence 100%" ]
+                |> ProgramTest.ensureViewHas [ Selector.text "score 2.30 / 3" ]
+                |> ProgramTest.ensureViewHas [ Selector.text "p(yes) 28%" ]
+                |> ProgramTest.expectHttpRequest "POST"
+                    "/v1/systemone"
+                    (.body
+                        >> Json.Decode.decodeString (Json.Decode.field "state" Json.Decode.string)
+                        >> Result.map (String.contains "Guest post opportunity")
+                        >> Expect.equal (Ok True)
+                    )
+    , Test.test "a missing model stops the pass and says how to pull it" <|
+        \() ->
+            start flags
+                |> ProgramTest.clickLink "Decide" "/decide"
+                |> ProgramTest.simulateHttpResponse "POST"
+                    "/v1/systemone"
+                    (Http.BadStatus_ { url = "/v1/systemone", statusCode = 404, statusText = "Not Found", headers = Dict.empty } """{"error":"model 'clef' not found"}""")
+                |> ProgramTest.ensureViewHas [ Selector.text "HTTP 404: model 'clef' not found. Pull it with “ollama pull clef”." ]
+                |> ProgramTest.expectHttpRequests "POST" "/v1/systemone" (List.length >> Expect.equal 0)
+    , Test.test "another scenario asks about its own samples" <|
+        \() ->
+            start flags
+                |> ProgramTest.clickLink "Decide" "/decide"
+                |> ProgramTest.simulateHttpResponse "POST"
+                    "/v1/systemone"
+                    (Http.BadStatus_ { url = "/v1/systemone", statusCode = 404, statusText = "Not Found", headers = Dict.empty } """{"error":"model 'clef' not found"}""")
+                |> ProgramTest.clickButton "Comment moderation"
+                |> ProgramTest.expectHttpRequest "POST"
+                    "/v1/systemone"
+                    (.body
+                        >> Json.Decode.decodeString (Json.Decode.field "questions" (Json.Decode.keyValuePairs Json.Decode.value |> Json.Decode.map (List.map Tuple.first)))
+                        >> Expect.equal (Ok [ "action", "sentiment", "spam", "attack" ])
+                    )
+    ]
+
+
+{-| Clef's answers about the first email, in the documented response shape.
+-}
+triage : String
+triage =
+    """{"model":"clef","answers":{"category":{"type":"choice","choice":"technical_issue","probabilities":{"technical_issue":0.998,"sales_inquiry":0.001,"newsletter_or_spam":0.0,"billing":0.001,"partnership":0.0},"confidence":0.997},"priority":{"type":"score","score":2.3,"legend":["low","medium","high","urgent"],"probabilities":{"0":0.09,"1":0.17,"2":0.1,"3":0.65},"confidence":0.41},"needs_reply":{"type":"noul","noul":0.28},"sentiment":{"type":"score","score":0.42,"legend":["upset","neutral","pleased"],"probabilities":{"0":0.6,"1":0.38,"2":0.02},"confidence":0.3}},"usage":{"input_tokens":212,"output_tokens":4}}"""
+
+
+{-| On the Ollama page, with one chat model and one embedding model listed.
+-}
+withModels : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+withModels =
+    start flags
+        |> ProgramTest.clickLink "Ollama" "/ollama"
+        |> ProgramTest.simulateHttpOk "GET" "/api/tags" tags
+
+
+tags : String
+tags =
+    """{"models":[{"name":"qwen4:35b-a3b-nvfp4","size":35891786705,"capabilities":["completion","vision","tools","thinking"]},{"name":"embeddinggemma","size":621875417,"capabilities":["embedding"]}]}"""
+
+
+controller : Json.Encode.Value
+controller =
+    Json.Encode.string "AbortController"
+
+
+{-| An event of the first reply's stream (id "1"), from `src/ollama.ts`.
+-}
+streamEvent : String -> List ( String, Json.Encode.Value ) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+streamEvent name fields =
+    toElm "OllamaEvent"
+        [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string "1" ) :: fields) ) ]
+
+
+streamLine : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+streamLine line =
+    streamEvent "Line" [ ( "line", Json.Encode.string line ) ]
 
 
 
@@ -124,6 +303,29 @@ simulateEffects effect =
 
         Main.ReadFile _ ->
             SimulatedEffect.Cmd.none
+
+        Main.ListOllamaModels ->
+            SimulatedEffect.Http.get
+                { url = "/api/tags"
+                , expect = SimulatedEffect.Http.expectStringResponse Main.GotOllamaModels (Ollama.Client.fromResponse Ollama.Models.decoder)
+                }
+
+        Main.SelectImages ->
+            SimulatedEffect.Cmd.none
+
+        Main.ReadImages _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Decide { pass, index, request } ->
+            SimulatedEffect.Http.post
+                { url = "/v1/systemone"
+                , body = SimulatedEffect.Http.jsonBody (Ollama.Decision.encode request)
+                , expect =
+                    SimulatedEffect.Http.expectStringResponse (Main.Decided pass index)
+                        (Ollama.Client.fromResponse (Ollama.Decision.decoder request.questions)
+                            >> Result.map (\response -> { response = response, ms = 100 + 10 * index })
+                        )
+                }
 
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
