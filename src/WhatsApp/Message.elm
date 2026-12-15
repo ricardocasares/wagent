@@ -1,7 +1,7 @@
 module WhatsApp.Message exposing
     ( Message, Body(..), Distribution, SharedKey, Key, Context, Quote
     , decode, text, deviceSent, distribution
-    , Encoded, words, reaction, edit, revoke
+    , Encoded, words, reaction, edit, revoke, Poll, poll, openVote
     , pad, unpad, id
     , MediaMessage, Kind(..), Voice, kindToString, media
     , History
@@ -12,7 +12,7 @@ shows and sends, and the padding around it.
 
 @docs Message, Body, Distribution, SharedKey, Key, Context, Quote
 @docs decode, text, deviceSent, distribution
-@docs Encoded, words, reaction, edit, revoke
+@docs Encoded, words, reaction, edit, revoke, Poll, poll, openVote
 @docs pad, unpad, id
 @docs MediaMessage, Kind, Voice, kindToString, media
 @docs History
@@ -48,7 +48,8 @@ type alias Message =
 
 {-| What a message says. A `Reaction` with empty text takes the sender's
 reaction back, `Edit` is the new text of an earlier message, `Revoke` deletes
-one for everyone, and `Disappearing` sets the chat's timer in seconds (0 turns
+one for everyone, `Vote` is an answer to a poll, sealed until `openVote`, and
+`Disappearing` sets the chat's timer in seconds (0 turns
 it off). Timestamps are milliseconds since the epoch.
 -}
 type Body
@@ -57,6 +58,7 @@ type Body
     | Reaction { key : Key, text : String, timestamp : Int }
     | Edit { key : Key, text : String }
     | Revoke Key
+    | Vote { key : Key, payload : Bytes.Bytes, iv : Bytes.Bytes }
     | Disappearing Int
     | Unsupported
 
@@ -114,6 +116,7 @@ type Raw
         , context : Maybe Context
         , media : Maybe MediaMessage
         , reaction : Maybe { key : Key, text : String, timestamp : Int }
+        , vote : Maybe { key : Key, payload : Bytes.Bytes, iv : Bytes.Bytes }
         , protocol : Maybe Body
         , history : Maybe History
         , keyShare : Maybe (List SharedKey)
@@ -126,7 +129,7 @@ type Raw
 
 emptyRaw : Raw
 emptyRaw =
-    Raw { conversation = Nothing, extendedText = Nothing, context = Nothing, media = Nothing, reaction = Nothing, protocol = Nothing, history = Nothing, keyShare = Nothing, association = Nothing, distribution = Nothing, destination = Nothing, inner = Nothing }
+    Raw { conversation = Nothing, extendedText = Nothing, context = Nothing, media = Nothing, reaction = Nothing, vote = Nothing, protocol = Nothing, history = Nothing, keyShare = Nothing, association = Nothing, distribution = Nothing, destination = Nothing, inner = Nothing }
 
 
 rawDecoder : Decode.Decoder Raw
@@ -184,6 +187,7 @@ rawDecoder =
         , wrapped 37
         , wrapped 40
         , Decode.optional 46 reactionDecoder (\v -> update (\r -> { r | reaction = v }))
+        , Decode.optional 50 voteDecoder (\v -> update (\r -> { r | vote = v }))
         , wrapped 53
         , wrapped 55
         , wrapped 58
@@ -214,6 +218,22 @@ reactionDecoder =
         , Decode.optional 4 (Decode.map fromInt64 Decode.int64) (\v r -> { r | timestamp = v })
         ]
         |> Decode.map (\r -> Maybe.map (\k -> { key = k, text = r.text, timestamp = r.timestamp }) r.key)
+
+
+voteDecoder : Decode.Decoder (Maybe { key : Key, payload : Bytes.Bytes, iv : Bytes.Bytes })
+voteDecoder =
+    let
+        sealed =
+            Decode.message { payload = Nothing, iv = Nothing }
+                [ Decode.optional 1 (Decode.map Just Decode.bytes) (\v r -> { r | payload = v })
+                , Decode.optional 2 (Decode.map Just Decode.bytes) (\v r -> { r | iv = v })
+                ]
+    in
+    Decode.message { key = Nothing, payload = Nothing, iv = Nothing }
+        [ Decode.optional 1 keyDecoder (\v r -> { r | key = v })
+        , Decode.optional 2 sealed (\v r -> { r | payload = v.payload, iv = v.iv })
+        ]
+        |> Decode.map (\r -> Maybe.map3 (\key payload iv -> { key = key, payload = payload, iv = iv }) r.key r.payload r.iv)
 
 
 {-| A `ProtocolMessage`, decoded once for everything it can carry: a revoke,
@@ -413,7 +433,7 @@ body (Raw r) =
             Reaction reacted
 
         _ ->
-            Unsupported
+            r.vote |> Maybe.map Vote |> Maybe.withDefault Unsupported
 
 
 destinationOf : Raw -> Maybe String
@@ -468,10 +488,11 @@ text t =
 
 
 {-| A message to send, encoded, with the attributes its `<message>` stanza
-(`type`, `edit`) and each of its `<enc>` nodes (`decrypt-fail`) carry.
+(`type`, `edit`) and each of its `<enc>` nodes (`decrypt-fail`) carry, and
+those of its `<meta>` node, if it has one.
 -}
 type alias Encoded =
-    { bytes : Bytes.Bytes, attrs : List ( String, String ), enc : List ( String, String ) }
+    { bytes : Bytes.Bytes, attrs : List ( String, String ), enc : List ( String, String ), meta : List ( String, String ) }
 
 
 {-| A text, as robotina's `textMessage`: always an `extendedTextMessage`, with
@@ -525,6 +546,7 @@ words w =
             )
     , attrs = [ ( "type", "text" ) ]
     , enc = []
+    , meta = []
     }
 
 
@@ -549,6 +571,7 @@ reaction r =
                     []
                )
     , enc = [ ( "decrypt-fail", "hide" ) ]
+    , meta = []
     }
 
 
@@ -581,6 +604,7 @@ edit e =
             )
     , attrs = [ ( "type", "text" ), ( "edit", "1" ) ]
     , enc = [ ( "decrypt-fail", "hide" ) ]
+    , meta = []
     }
 
 
@@ -601,7 +625,83 @@ revoke key =
           )
         ]
     , enc = [ ( "decrypt-fail", "hide" ) ]
+    , meta = []
     }
+
+
+{-| The answers of a poll: people pick one of them, or any number when
+`multiple`. They encrypt their votes with `secret`, 32 random bytes.
+-}
+type alias Poll =
+    { options : List String, multiple : Bool, secret : Bytes.Bytes }
+
+
+{-| A poll that asks `text`, as Baileys': a `pollCreationMessage`, or its
+third version when there is one answer to pick.
+-}
+poll : { text : String, poll : Poll, expiration : Int } -> Encoded
+poll p =
+    let
+        ( field, selectable ) =
+            if p.poll.multiple then
+                ( 49, 0 )
+
+            else
+                ( 64, 1 )
+    in
+    { bytes =
+        Encode.encode
+            (Encode.message
+                [ ( 35, Encode.message [ ( 3, Encode.bytes p.poll.secret ) ] )
+                , ( field
+                  , Encode.message
+                        (( 2, Encode.string p.text )
+                            :: List.map (\option -> ( 3, Encode.message [ ( 1, Encode.string option ) ] )) p.poll.options
+                            ++ ( 4, Encode.uint32 selectable )
+                            :: (if p.expiration > 0 then
+                                    [ ( 5, Encode.message [ ( 25, Encode.uint32 p.expiration ) ] ) ]
+
+                                else
+                                    []
+                               )
+                        )
+                  )
+                ]
+            )
+    , attrs = [ ( "type", "poll" ) ]
+    , enc = []
+    , meta = [ ( "polltype", "creation" ) ]
+    }
+
+
+{-| The options a vote in a poll (by its id) picks; none when it takes the voter's
+earlier vote back. The key comes from the poll's secret and the user JIDs of
+who sent the poll and who votes, as in Baileys' `decryptPollVote`. Either may
+go by their number or their LID, so this tries all it is given: only the right
+pair opens the vote.
+-}
+openVote : { poll : String, creators : List String, voters : List String } -> Poll -> { a | payload : Bytes.Bytes, iv : Bytes.Bytes } -> Maybe (List String)
+openVote key { options, secret } { payload, iv } =
+    let
+        utf8 =
+            Bytes.Encode.string >> Bytes.Encode.encode
+
+        opened ( creator, voter ) =
+            Crypto.aesGcmDecrypt
+                { key = Crypto.hkdf { salt = utf8 "", info = utf8 (key.poll ++ creator ++ voter ++ "Poll Vote"), length = 32 } secret
+                , iv = iv
+                , aad = utf8 (key.poll ++ "\u{0000}" ++ voter)
+                }
+                payload
+
+        picked hashes =
+            List.filter (\option -> List.member (hex (Crypto.sha256 (utf8 option))) hashes) options
+    in
+    List.concatMap (\creator -> List.map (Tuple.pair creator) key.voters) key.creators
+        |> List.filterMap opened
+        |> List.head
+        |> Maybe.andThen (Decode.decode (Decode.message [] [ Decode.repeated 1 (Decode.map hex Decode.bytes) identity always ]))
+        |> Maybe.map picked
 
 
 encodeKey : Key -> Encode.Encoder
@@ -635,11 +735,23 @@ fromInt64 value =
           )
 
 
-{-| What our other devices get for a message we sent to `destination`.
+{-| What our other devices get for a message we sent to `destination`. Its
+`messageContextInfo` (a poll's secret) goes next to it too, as in Baileys'
+`meMsg`.
 -}
 deviceSent : String -> Bytes.Bytes -> Bytes.Bytes
 deviceSent destination message =
-    Encode.encode (Encode.message [ ( 31, Encode.message [ ( 1, Encode.string destination ), ( 2, Encode.bytes message ) ] ) ])
+    let
+        context =
+            Decode.decode (Decode.message Nothing [ Decode.optional 35 (Decode.map Just Decode.bytes) always ]) message
+                |> Maybe.andThen identity
+    in
+    Encode.encode
+        (Encode.message
+            (( 31, Encode.message [ ( 1, Encode.string destination ), ( 2, Encode.bytes message ) ] )
+                :: (context |> Maybe.map (\info -> [ ( 35, Encode.bytes info ) ]) |> Maybe.withDefault [])
+            )
+        )
 
 
 {-| A message that hands our group sender key to a recipient, alongside the
@@ -965,6 +1077,7 @@ media m =
                 "ptt"
           )
         ]
+    , meta = []
     }
 
 

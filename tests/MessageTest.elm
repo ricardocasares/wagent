@@ -302,6 +302,35 @@ content =
                 Message.media { kind = Message.Sticker, caption = Nothing, mimetype = Just "image/webp", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Nothing }
                     |> (\e -> ( e.attrs, e.enc ))
                     |> Expect.equal ( [ ( "type", "media" ) ], [ ( "mediatype", "sticker" ) ] )
+        , Test.test "a poll encodes as Baileys', with one answer to pick or several" <|
+            \() ->
+                [ Message.poll { text = "Dinner?", poll = { dinner | multiple = False }, expiration = 0 }
+                , Message.poll { text = "Dinner?", poll = { dinner | multiple = True }, expiration = 86400 }
+                ]
+                    |> List.map (\e -> ( Hex.fromBytes e.bytes, e.attrs, e.meta ))
+                    |> Expect.equal
+                        [ ( singlePoll, [ ( "type", "poll" ) ], [ ( "polltype", "creation" ) ] )
+                        , ( "9a02221a20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8a0329120744696e6e65723f1a070a0550697a7a611a0c0a0a537573686920f09f8da320002a05c80180a305", [ ( "type", "poll" ) ], [ ( "polltype", "creation" ) ] )
+                        ]
+        , Test.test "a vote Baileys can read opens for its poll, creator and voter, by whichever name fits" <|
+            \() ->
+                case Hex.toBytes "9203750a280a1a313535353132333435363740732e77686174736170702e6e657410001a0833454230504f4c4c12420a32545459c75e2c0b48acec7ca1a3a7d0d81a3d612b4ae3e981320ee06f072c986c1ac995bece39c35e7c0af0623936d898a48e120c0102030405060708090a0b0c20fbb2afdfb133" |> Message.decode |> Maybe.map .body of
+                    Just (Message.Vote vote) ->
+                        [ { poll = vote.key.id, creators = [ "15551234567@s.whatsapp.net" ], voters = [ "4915550001@s.whatsapp.net" ] }
+                        , { poll = vote.key.id, creators = [ "98765@lid", "15551234567@s.whatsapp.net" ], voters = [ "111@lid", "4915550001@s.whatsapp.net" ] }
+                        , { poll = vote.key.id, creators = [ "15551234567@s.whatsapp.net" ], voters = [ "4915550002@s.whatsapp.net" ] }
+                        , { poll = "3EB0OTHER", creators = [ "15551234567@s.whatsapp.net" ], voters = [ "4915550001@s.whatsapp.net" ] }
+                        ]
+                            |> List.map (\names -> Message.openVote names dinner vote)
+                            |> Expect.equal [ Just [ "Sushi 🍣" ], Just [ "Sushi 🍣" ], Nothing, Nothing ]
+
+                    other ->
+                        Expect.fail (Debug.toString other)
+        , Test.test "our other devices get a poll's secret next to their copy too, as from Baileys" <|
+            \() ->
+                Message.deviceSent "1@s.whatsapp.net" (Hex.toBytes singlePoll)
+                    |> Hex.fromBytes
+                    |> Expect.equal ("fa015e0a103140732e77686174736170702e6e6574124a" ++ singlePoll ++ "9a02221a20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
         , Test.test "a voice message says how long and how loud it is, and that it is one" <|
             \() ->
                 let
@@ -358,6 +387,16 @@ groupKey =
 extendedText : String
 extendedText =
     "32ea020a286865792040616c6963652040626f622c207365652068747470733a2f2f6578616d706c652e636f6d121368747470733a2f2f6578616d706c652e636f6d2a0a416e206578616d706c65320e4578616d706c6520446f6d61696e3d000000ff45ffffffff480650058201141433527190afceed0c2b4a6988a7c6e5042342618a01e3010a143345423043373637443041314632453842314334121c3535313139393939393838383840732e77686174736170702e6e65741a0f0a0d6f726967696e616c2074657874221731323033363330323532343631323534383640672e75737a1c3535313139393939393030303140732e77686174736170702e6e65747a1c3535313139393939393030303240732e77686174736170702e6e65747a0d313233343536373839406c6964a80102b00101c80180f524d001809eb0d5f9ffffffff01da01201534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d69001009a02570a310a0a1635547392b1d0ef0e2d1081e2cfaa061a040102ac0220002801420a1736557493b2d1f00f2e4882e2cfaa0652010410021a201837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9"
+
+
+dinner : Message.Poll
+dinner =
+    { options = [ "Pizza", "Sushi 🍣" ], multiple = False, secret = Hex.toBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }
+
+
+singlePoll : String
+singlePoll =
+    "9a02221a20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f820422120744696e6e65723f1a070a0550697a7a611a0c0a0a537573686920f09f8da32001"
 
 
 deviceSentReply : String

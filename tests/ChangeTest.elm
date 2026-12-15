@@ -5,6 +5,7 @@ module ChangeTest exposing (suite)
 
 import Dict
 import Expect
+import Hex
 import Test
 import WhatsApp.Change as Change
 import WhatsApp.Chat as Chat
@@ -46,6 +47,38 @@ suite =
                     |> applyAll [ react "2@s.whatsapp.net" "👍", by ana Change.Revoke ]
                     |> Maybe.map (\e -> ( e.text, e.revision, ( e.quote, Dict.size e.reactions ) ))
                     |> Expect.equal (Just ( "This message was deleted", Chat.Deleted, ( Nothing, 0 ) ))
+        , Test.test "a vote finds its poll from the voter's other chat, and nothing else takes votes" <|
+            \() ->
+                let
+                    -- Baileys' vote for "Sushi 🍣" in 3EB0POLL.
+                    vote =
+                        { chat = "111@lid"
+                        , id = "3EB0POLL"
+                        , by = "4915550001@s.whatsapp.net"
+                        , fromMe = False
+                        , action =
+                            Change.Vote
+                                { name = Just "Ana"
+                                , creators = [ "15551234567@s.whatsapp.net" ]
+                                , voters = [ "111@lid", "4915550001@s.whatsapp.net" ]
+                                , payload = Hex.toBytes "545459c75e2c0b48acec7ca1a3a7d0d81a3d612b4ae3e981320ee06f072c986c1ac995bece39c35e7c0af0623936d898a48e"
+                                , iv = Hex.toBytes "0102030405060708090a0b0c"
+                                }
+                        }
+
+                    poll =
+                        { options = [ "Pizza", "Sushi 🍣" ], multiple = False, secret = Hex.toBytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }
+
+                    votes kind =
+                        case Change.apply vote (Chat.insert { entry | chat = "4915550001@s.whatsapp.net", id = "3EB0POLL", fromMe = True, kind = kind } Chat.empty) |> Maybe.map .kind of
+                            Just (Chat.Poll _ counted) ->
+                                Dict.toList counted
+
+                            _ ->
+                                []
+                in
+                [ votes (Chat.Poll poll Dict.empty), votes Chat.Said ]
+                    |> Expect.equal [ [ ( "4915550001@s.whatsapp.net", { name = Just "Ana", options = [ "Sushi 🍣" ] } ) ], [] ]
         , Test.test "a deleted message, a notice or an unknown one doesn't change" <|
             \() ->
                 [ Change.apply (react "2@s.whatsapp.net" "👍") (Chat.insert { entry | revision = Chat.Deleted } Chat.empty)

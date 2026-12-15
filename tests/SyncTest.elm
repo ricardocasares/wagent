@@ -128,6 +128,38 @@ suite =
                         , Just "Ana López"
                         , Dict.fromList [ ( "critical_unblock_low", 1 ), ( "regular_low", 3 ) ]
                         )
+        , Test.test "the phone numbers of LIDs survive storage, and a number is its own" <|
+            \() ->
+                let
+                    ( _, saves ) =
+                        Sync.learn [ ( "111@lid", ana ) ] Sync.empty
+
+                    loaded =
+                        Sync.load (stored saves)
+                in
+                ( List.map (\jid -> Sync.number jid loaded) [ "111:3@lid", ana, "222@lid" ], Sync.learn [ ( "111@lid", ana ) ] loaded |> Tuple.second )
+                    |> Expect.equal ( [ Just ana, Just ana, Nothing ], [] )
+        , Test.test "somebody is called the same by their LID and their number: as saved, else as they call themselves" <|
+            \() ->
+                let
+                    ( met, saves ) =
+                        Sync.named [ ( "111:3@lid", "R2D2" ), ( "222@lid", "C3PO" ), ( "333@lid", "" ) ] Sync.empty
+
+                    known =
+                        Sync.learn [ ( "111@lid", ana ) ] met |> Tuple.first
+
+                    contacts =
+                        (receive AppState.CriticalUnblockLow False (patches [ ( AppState.Set, AppState.SaveContact { name = "Ana López", firstName = Nothing } ) ]) withKey).sync.contacts
+
+                    called sync =
+                        List.map (\jid -> Sync.called jid sync) [ "111:3@lid", ana, "222@lid", "333@lid" ]
+                in
+                [ called known, called { known | contacts = contacts }, called (Sync.load (stored saves)) ]
+                    |> Expect.equal
+                        [ [ Just "R2D2", Just "R2D2", Just "C3PO", Nothing ]
+                        , [ Just "Ana López", Just "Ana López", Just "C3PO", Nothing ]
+                        , [ Just "R2D2", Nothing, Just "C3PO", Nothing ]
+                        ]
         , Test.test "a removed record undoes its setting" <|
             \() ->
                 let

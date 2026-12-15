@@ -1,12 +1,13 @@
 module WhatsApp.Group exposing
     ( Group, Participant, Role(..), Addressing(..)
-    , query, parse, mode
+    , query, parse, queryAll, parseAll, mode
+    , create, refused, numbers
     , Change(..), changes, apply, describe
     , key, encode, decoder
     )
 
-{-| Group metadata: the `w:g2` query that asks for it, the parser for the
-answer, and the `w:gp2` notifications that change it.
+{-| Group metadata: the `w:g2` query that asks for it, the one that creates a
+group, the parser for the answer to both, and the `w:gp2` notifications that change it.
 
     <iq to=group type=get xmlns=w:g2><query request=interactive/></iq>
     ->
@@ -21,7 +22,8 @@ creator, how members are addressed and the member list. A port of robotina's
 `Groups.ts`; the notifications follow Baileys' `handleGroupNotification`.
 
 @docs Group, Participant, Role, Addressing
-@docs query, parse, mode
+@docs query, parse, queryAll, parseAll, mode
+@docs create, refused, numbers
 @docs Change, changes, apply, describe
 @docs key, encode, decoder
 
@@ -79,9 +81,33 @@ query group id =
     }
 
 
+{-| The query for the metadata of every group we are in.
+-}
+queryAll : String -> BinaryNode.Node
+queryAll id =
+    let
+        empty tag =
+            { tag = tag, attrs = [], content = BinaryNode.Empty }
+    in
+    { tag = "iq"
+    , attrs = [ ( "id", id ), ( "to", "@g.us" ), ( "type", "get" ), ( "xmlns", "w:g2" ) ]
+    , content = BinaryNode.Nodes [ { tag = "participating", attrs = [], content = BinaryNode.Nodes [ empty "participants", empty "description" ] } ]
+    }
+
+
+{-| The groups in the answer to `queryAll`.
+-}
+parseAll : BinaryNode.Node -> List Group
+parseAll result =
+    BinaryNode.child "groups" result
+        |> Maybe.map (BinaryNode.children "group")
+        |> Maybe.withDefault []
+        |> List.filterMap (\group -> parse { result | content = BinaryNode.Nodes [ group ] } |> Result.toMaybe)
+
+
 {-| Reads the `<group>` of a metadata result (or of a `<create>`
 notification). A bare id becomes a `@g.us` JID; participants without a `jid`
-are skipped.
+are skipped, and so are those who couldn't be added (`refused`).
 -}
 parse : BinaryNode.Node -> Result String Group
 parse result =
@@ -104,7 +130,7 @@ parse result =
 
                             else
                                 Pn
-                        , participants = List.filterMap participant (BinaryNode.children "participant" group)
+                        , participants = List.filterMap participant (BinaryNode.children "participant" group |> List.filter (BinaryNode.attr "error" >> (==) Nothing))
                         }
 
                 Nothing ->
@@ -117,6 +143,65 @@ parse result =
 
                 Nothing ->
                     Err "group metadata: missing <group>"
+
+
+{-| Creates a group with these members, besides us. The server answers
+`400 bad-request` to a LID without its `phone` number.
+-}
+create : { subject : String, members : List { a | jid : String, phone : String } } -> String -> BinaryNode.Node
+create group id =
+    let
+        member { jid, phone } =
+            { tag = "participant"
+            , attrs =
+                ( "jid", jid )
+                    :: (if jid == phone then
+                            []
+
+                        else
+                            [ ( "phone_number", phone ) ]
+                       )
+            , content = BinaryNode.Empty
+            }
+    in
+    { tag = "iq"
+    , attrs = [ ( "id", id ), ( "to", "@g.us" ), ( "type", "set" ), ( "xmlns", "w:g2" ) ]
+    , content =
+        BinaryNode.Nodes
+            [ { tag = "create"
+              , attrs = [ ( "subject", group.subject ) ]
+              , content = BinaryNode.Nodes (List.map member group.members)
+              }
+            ]
+    }
+
+
+{-| Who the server didn't add to a group it created, by every address it
+gives: it marks them with an `error` (403 when their privacy settings ask for
+an invitation).
+-}
+refused : BinaryNode.Node -> List String
+refused result =
+    BinaryNode.child "group" result
+        |> Maybe.map (BinaryNode.children "participant")
+        |> Maybe.withDefault []
+        |> List.filter (BinaryNode.attr "error" >> (/=) Nothing)
+        |> List.concatMap (\node -> List.filterMap (\name -> BinaryNode.attr name node) [ "jid", "phone_number", "lid" ])
+
+
+{-| The members' LIDs with their phone numbers, wherever the node lists them.
+-}
+numbers : BinaryNode.Node -> List ( String, String )
+numbers node =
+    case ( node.tag, node.content ) of
+        ( "participant", _ ) ->
+            List.filterMap (\name -> Maybe.map2 Jid.numbered (BinaryNode.attr "jid" node) (BinaryNode.attr name node) |> Maybe.andThen identity) [ "phone_number", "lid" ]
+
+        ( _, BinaryNode.Nodes children ) ->
+            List.concatMap numbers children
+
+        _ ->
+            []
 
 
 participant : BinaryNode.Node -> Maybe Participant

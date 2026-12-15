@@ -157,7 +157,8 @@ app.ports.interopFromElm.subscribe(async (msg) => {
 
     case "WriteLocalStorage": {
       try {
-        localStorage.setItem(msg.data.key, msg.data.value);
+        if (msg.data.value === null) localStorage.removeItem(msg.data.key);
+        else localStorage.setItem(msg.data.key, msg.data.value);
         app.ports.interopToElm.send({ tag: "LocalStorageWriteOk", key: msg.data.key });
       } catch (error) {
         app.ports.interopToElm.send({ tag: "LocalStorageWriteErr", key: msg.data.key, error: String(error) });

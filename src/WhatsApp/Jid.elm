@@ -1,4 +1,4 @@
-module WhatsApp.Jid exposing (Jid, isGroup, parse, server, toString, user)
+module WhatsApp.Jid exposing (Jid, isGroup, numbered, parse, readable, server, toString, user)
 
 {-| WhatsApp addresses: `user[:device]@server`, e.g. `491701234567:3@s.whatsapp.net`
 or `123456789@lid`.
@@ -54,6 +54,44 @@ user jid =
 server : String
 server =
     "s.whatsapp.net"
+
+
+{-| A JID as people read it: a phone number as one, else its user part.
+-}
+readable : String -> String
+readable jid =
+    case parse jid of
+        Just parsed ->
+            if parsed.user == "" then
+                jid
+
+            else if parsed.server == server then
+                "+" ++ parsed.user
+
+            else
+                parsed.user
+
+        Nothing ->
+            jid
+
+
+{-| An account's LID and its phone number's JID, from the two in any order.
+-}
+numbered : String -> String -> Maybe ( String, String )
+numbered one other =
+    case ( parse one, parse other ) of
+        ( Just a, Just b ) ->
+            if a.server == "lid" && b.server == server then
+                Just ( user a, user b )
+
+            else if a.server == server && b.server == "lid" then
+                Just ( user b, user a )
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
 
 
 {-| Whether the JID is a group's (`…@g.us`).

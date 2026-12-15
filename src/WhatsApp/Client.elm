@@ -1,10 +1,11 @@
 module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
     , whatsApp, load, link, opened, received, closed, timer, elapsed, status, linkedTo
-    , chats, sendText, subject, groupInfo, read, sendReply, react, edit, revoke
+    , chats, sendText, sendPoll, subject, groupInfo, read, sendReply, react, edit, revoke
     , Transfer, Request, fetched, resume, sendMedia, download, attachment
     , appState, modify
     , linkWithCode, presence, subscribe, compose, pause, setVisible, setName
+    , Creation(..), createGroup, creation, knownGroups
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -14,10 +15,11 @@ what to persist.
 
 @docs Client, Status, Out, Server, Timer
 @docs whatsApp, load, link, opened, received, closed, timer, elapsed, status, linkedTo
-@docs chats, sendText, subject, groupInfo, read, sendReply, react, edit, revoke
+@docs chats, sendText, sendPoll, subject, groupInfo, read, sendReply, react, edit, revoke
 @docs Transfer, Request, fetched, resume, sendMedia, download, attachment
 @docs appState, modify
 @docs linkWithCode, presence, subscribe, compose, pause, setVisible, setName
+@docs Creation, createGroup, creation, knownGroups
 
 -}
 
@@ -109,7 +111,17 @@ type alias Connected =
     , nextId : Int
     , fetched : Set.Set String
     , jobs : Sync.Jobs
+    , creation : Maybe Creation
     }
+
+
+{-| The group last asked for on this connection: whether the server created
+it, and who it didn't add.
+-}
+type Creation
+    = Requested
+    | Created { refused : List String }
+    | Rejected String
 
 
 type Phase
@@ -130,6 +142,8 @@ type Query
     | Devices Messages.Outgoing
     | Bundles Messages.Outgoing (List String)
     | Metadata String
+    | AllMetadata
+    | GroupCreation
     | Members Messages.Outgoing
     | PreKeyTopUp
     | Resend Resent
@@ -233,8 +247,23 @@ load server seed entries =
             case Json.Decode.decodeString Device.decoder json of
                 Ok device ->
                     let
+                        -- What was stored before names and numbers were kept
+                        -- still tells: messages carry their author's name, and
+                        -- groups their members' two addresses.
+                        sync =
+                            Sync.load entries
+                                |> Sync.learn (Dict.values groups |> List.concatMap .participants |> List.filterMap (\member -> Maybe.andThen (Jid.numbered member.jid) member.lid))
+                                |> Tuple.first
+
+                        told =
+                            Dict.values stored
+                                |> List.concatMap Dict.values
+                                |> List.sortBy .timestamp
+                                |> namesIn
+                                |> unheard sync
+
                         client =
-                            Client { server = server, device = device, store = store, chats = stored, groups = groups, media = Media.load entries, history = HistorySync.empty, sync = Sync.load entries, clock = 0, drbg = drbg0, session = Offline, retries = Dict.empty, resends = Dict.empty, presences = Dict.empty, visible = True, composing = Nothing }
+                            Client { server = server, device = device, store = store, chats = stored, groups = groups, media = Media.load entries, history = HistorySync.empty, sync = Sync.named told sync |> Tuple.first, clock = 0, drbg = drbg0, session = Offline, retries = Dict.empty, resends = Dict.empty, presences = Dict.empty, visible = True, composing = Nothing }
                     in
                     case device of
                         Device.Paired _ _ ->
@@ -443,6 +472,7 @@ received data ((Client model) as client) =
                     , nextId = 1
                     , fetched = Set.empty
                     , jobs = Sync.idle
+                    , creation = Nothing
                     }
                 )
 
@@ -728,6 +758,17 @@ answered pending ok node client =
         Metadata group ->
             learned group ok node client
 
+        AllMetadata ->
+            learnedAll node client
+
+        GroupCreation ->
+            case Group.parse node of
+                Ok group ->
+                    learned group.id ok node (setCreation (Created { refused = Group.refused node }) client)
+
+                Err reason ->
+                    ( setCreation (Rejected reason) client, [] )
+
         Members outgoing ->
             learned outgoing.chat ok node client
                 |> andThen
@@ -947,6 +988,7 @@ loggedIn node ((Client model) as client) =
                 (\id -> iq id "get" "encrypt" [ { tag = "count", attrs = [], content = BinaryNode.Empty } ])
                 (Client { model | device = device, clock = max model.clock (timestamp node), session = Live { connected | phase = Ready } })
                 |> andThen syncOnLogin
+                |> andThen lookUpAll
                 |> Tuple.mapSecond ((::) (saveDevice device))
 
         _ ->
@@ -1214,6 +1256,8 @@ receiveMessage node ((Client model) as client) =
                     )
                 |> andThen (\c -> Maybe.map (\receipt -> send receipt c) r.receipt |> Maybe.withDefault ( c, [] ))
                 |> andThen (\c -> Maybe.map (\e -> lookUp e.chat c) r.entry |> Maybe.withDefault ( c, [] ))
+                |> andThen (learnNumbers (Messages.numbers node))
+                |> andThen (learnNames (introduction node))
                 |> andThen (receivedMedia node r)
                 |> andThen (shareKeys r.keys)
                 |> Tuple.mapSecond ((::) (Save (r.saves ++ entrySave)))
@@ -1300,6 +1344,41 @@ write chat said quoted ((Client model) as client) =
                 )
         )
         client
+
+
+{-| Sends a poll, like a text. Its answers and secret stay with the entry, to
+send the same poll again to a device that couldn't read it.
+-}
+sendPoll : { chat : String, question : String, options : List String, multiple : Bool } -> Client -> ( Client, List Out )
+sendPoll { chat, question, options, multiple } (Client model) =
+    let
+        ( secret, drbg ) =
+            Drbg.bytes 32 model.drbg
+
+        poll =
+            { options = options, multiple = multiple, secret = secret }
+    in
+    dispatch chat
+        (\account id ->
+            Just
+                ( Message.poll { text = question, poll = poll, expiration = Chat.timer chat model.chats }
+                , { chat = chat
+                  , id = id
+                  , sender = account.jid
+                  , name = Nothing
+                  , fromMe = True
+                  , timestamp = model.clock
+                  , text = question
+                  , kind = Chat.Poll poll Dict.empty
+                  , status = Chat.Pending
+                  , quote = Nothing
+                  , reactions = Dict.empty
+                  , revision = Chat.Original
+                  , timer = Nothing
+                  }
+                )
+        )
+        (Client { model | drbg = drbg })
 
 
 {-| Sends what changes an earlier message, once it changes our copy: the
@@ -1449,9 +1528,56 @@ learned jid ok node ((Client model) as client) =
             ( Client { model | store = store, groups = Dict.insert jid group model.groups, session = Live { connected | fetched = Set.insert jid connected.fetched } }
             , [ Save (keySaves ++ [ ( Group.key jid, Just (Json.Encode.encode 0 (Group.encode group)) ) ]) ]
             )
+                |> andThen (learnNumbers (Group.numbers node))
 
         _ ->
             ( client, [] )
+
+
+{-| The metadata of every group we are in arrived: keep that of the ones we
+know nothing of. The others' is asked for when we write to them.
+-}
+learnedAll : BinaryNode.Node -> Client -> ( Client, List Out )
+learnedAll node (Client model) =
+    let
+        new =
+            Group.parseAll node |> List.filter (\group -> not (Dict.member group.id model.groups))
+    in
+    ( Client { model | groups = List.foldl (\group -> Dict.insert group.id group) model.groups new }
+    , [ Save (List.map (\group -> ( Group.key group.id, Just (Json.Encode.encode 0 (Group.encode group)) )) new) ]
+    )
+        |> andThen (learnNumbers (Group.numbers node))
+
+
+{-| Creates a group with these members, besides us; `creation` says what came
+of it.
+-}
+createGroup : { subject : String, members : List { a | jid : String, phone : String } } -> Client -> ( Client, List Out )
+createGroup group client =
+    query GroupCreation (Group.create group) (setCreation Requested client)
+
+
+{-| `Nothing` without a request on this connection: losing it loses the
+answer too.
+-}
+creation : Client -> Maybe Creation
+creation (Client model) =
+    case model.session of
+        Live connected ->
+            connected.creation
+
+        _ ->
+            Nothing
+
+
+setCreation : Creation -> Client -> Client
+setCreation next ((Client model) as client) =
+    case model.session of
+        Live connected ->
+            Client { model | session = Live { connected | creation = Just next } }
+
+        _ ->
+            client
 
 
 {-| Asks for a group's metadata when we know nothing of it and haven't asked
@@ -1471,13 +1597,33 @@ lookUp jid ((Client model) as client) =
             ( client, [] )
 
 
+{-| Asks for the metadata of all our groups at once when there are chats of
+groups we know nothing of, as history leaves them.
+-}
+lookUpAll : Client -> ( Client, List Out )
+lookUpAll ((Client model) as client) =
+    if List.any (\jid -> Jid.isGroup jid && not (Dict.member jid model.groups)) (Dict.keys model.chats) then
+        query AllMetadata Group.queryAll client
+
+    else
+        ( client, [] )
+
+
 {-| A `<notification type=w:gp2>`: the group changed. Its metadata follows
 (or is fetched, when we have none), every change shows as a line in the
 chat, and when someone leaves, our sender key is replaced so they can't read
 on.
 -}
 groupChanged : BinaryNode.Node -> Client -> ( Client, List Out )
-groupChanged node ((Client model) as client) =
+groupChanged node client =
+    client
+        |> learnNumbers (Group.numbers node)
+        |> andThen (learnNames (introduction node))
+        |> andThen (noteChanges node)
+
+
+noteChanges : BinaryNode.Node -> Client -> ( Client, List Out )
+noteChanges node ((Client model) as client) =
     case ( BinaryNode.attr "from" node, model.device ) of
         ( Just jid, Device.Paired _ account ) ->
             let
@@ -1498,20 +1644,7 @@ groupChanged node ((Client model) as client) =
                         "You"
 
                     else
-                        (if sameUser other author then
-                            notify
-
-                         else
-                            Nothing
-                        )
-                            |> orElse
-                                (Chat.messages jid model.chats
-                                    |> List.filter (\e -> sameUser e.sender other)
-                                    |> List.filterMap .name
-                                    |> List.reverse
-                                    |> List.head
-                                )
-                            |> Maybe.withDefault (number other)
+                        Sync.called other model.sync |> Maybe.withDefault (Sync.address other model.sync)
 
                 id =
                     Maybe.withDefault "" (BinaryNode.attr "id" node)
@@ -1606,6 +1739,13 @@ groupChanged node ((Client model) as client) =
 subject : String -> Client -> Maybe String
 subject jid =
     groupInfo jid >> Maybe.map .subject
+
+
+{-| The groups we know, by JID, also those nobody wrote in yet.
+-}
+knownGroups : Client -> Dict.Dict String Group.Group
+knownGroups (Client model) =
+    model.groups
 
 
 {-| What we know of a group: its subject and members.
@@ -1845,11 +1985,14 @@ resendRequested me retry request (Client model) =
                             { chat = request.chat
                             , id = request.id
                             , message =
-                                case Media.attachment entry model.media of
-                                    Just a ->
+                                case ( Media.attachment entry model.media, entry.kind ) of
+                                    ( Just a, _ ) ->
                                         Message.media a.media
 
-                                    Nothing ->
+                                    ( Nothing, Chat.Poll poll _ ) ->
+                                        Message.poll { text = entry.text, poll = poll, expiration = Chat.timer request.chat model.chats }
+
+                                    ( Nothing, _ ) ->
                                         Message.words { text = entry.text, quote = Nothing, expiration = Chat.timer request.chat model.chats }
                             }
                         , device = request.device
@@ -2745,22 +2888,6 @@ sameUser a b =
             False
 
 
-{-| How to call someone we have no name for: their phone number.
--}
-number : String -> String
-number jid =
-    case Jid.parse jid of
-        Just j ->
-            if j.server == Jid.server then
-                "+" ++ j.user
-
-            else
-                j.user
-
-        Nothing ->
-            jid
-
-
 orElse : Maybe a -> Maybe a -> Maybe a
 orElse fallback first =
     case first of
@@ -2881,7 +3008,7 @@ fetched transfer response ((Client model) as client) =
                                     ( Err reason, _ ) ->
                                         Err reason
                         in
-                        importChunk (Result.andThen (HistorySync.items (ownJid model)) decrypted) client
+                        importChunk (Result.andThen (HistorySync.read (ownJid model)) decrypted) client
 
                     else
                         ( client, [] )
@@ -3231,7 +3358,7 @@ nextChunk ((Client model) as client) =
             in
             case ( job.history.inline, job.history.blob |> Maybe.andThen MediaCrypto.downloadUrl ) of
                 ( Just inline, _ ) ->
-                    importChunk (HistorySync.items (ownJid model) inline) (started HistorySync.Idle)
+                    importChunk (HistorySync.read (ownJid model) inline) (started HistorySync.Idle)
 
                 ( Nothing, Just url ) ->
                     ( started (HistorySync.Fetching job), [ Fetch { transfer = Blob job.id, method = "GET", url = url, body = emptyBytes } ] )
@@ -3245,15 +3372,18 @@ nextChunk ((Client model) as client) =
 
 {-| A chunk that didn't download or decode is skipped, as robotina does.
 -}
-importChunk : Result String (List HistorySync.Item) -> Client -> ( Client, List Out )
+importChunk : Result String HistorySync.Chunk -> Client -> ( Client, List Out )
 importChunk chunk (Client model) =
     let
         history =
             model.history
     in
     case chunk of
-        Ok items ->
-            resume (Client { model | history = { history | current = HistorySync.Importing items } })
+        Ok { items, numbers, names } ->
+            Client { model | history = { history | current = HistorySync.Importing items } }
+                |> learnNumbers numbers
+                |> andThen (learnNames (unheard model.sync (names ++ namesIn (List.map .entry items))))
+                |> andThen resume
 
         Err _ ->
             nextChunk (Client { model | history = { history | current = HistorySync.Idle } })
@@ -3307,6 +3437,58 @@ resume ((Client model) as client) =
 
         _ ->
             ( client, [] )
+
+
+{-| Keeps the phone numbers of LIDs: the server wants them to add somebody to
+a group.
+-}
+learnNumbers : List ( String, String ) -> Client -> ( Client, List Out )
+learnNumbers pairs ((Client model) as client) =
+    case Sync.learn pairs model.sync of
+        ( _, [] ) ->
+            ( client, [] )
+
+        ( sync, saves ) ->
+            ( Client { model | sync = sync }, [ Save saves ] )
+
+
+{-| Keeps what people call themselves, by their JID.
+-}
+learnNames : List ( String, String ) -> Client -> ( Client, List Out )
+learnNames pairs ((Client model) as client) =
+    case Sync.named pairs model.sync of
+        ( _, [] ) ->
+            ( client, [] )
+
+        ( sync, saves ) ->
+            ( Client { model | sync = sync }, [ Save saves ] )
+
+
+{-| What the author of a stanza calls themselves.
+-}
+introduction : BinaryNode.Node -> List ( String, String )
+introduction node =
+    Maybe.map2 Tuple.pair
+        (BinaryNode.attr "participant" node |> orElse (BinaryNode.attr "from" node))
+        (BinaryNode.attr "notify" node)
+        |> Maybe.map List.singleton
+        |> Maybe.withDefault []
+        |> List.filter (Tuple.first >> Jid.isGroup >> not)
+
+
+{-| What the authors of these messages called themselves.
+-}
+namesIn : List Chat.Entry -> List ( String, String )
+namesIn =
+    List.filter (not << .fromMe) >> List.filterMap (\entry -> Maybe.map (Tuple.pair entry.sender) entry.name)
+
+
+{-| Old names, without those of people we have a name from already: theirs may
+be newer. The last of several for somebody is kept.
+-}
+unheard : Sync.Sync -> List ( String, String ) -> List ( String, String )
+unheard sync =
+    List.filter (\( jid, _ ) -> not (Dict.member (Jid.parse jid |> Maybe.map Jid.user |> Maybe.withDefault jid) sync.names)) >> Dict.fromList >> Dict.toList
 
 
 ownJid : Model -> String

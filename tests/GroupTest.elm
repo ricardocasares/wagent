@@ -22,6 +22,39 @@ suite =
                         , attrs = [ ( "id", "7" ), ( "to", group ), ( "type", "get" ), ( "xmlns", "w:g2" ) ]
                         , content = BinaryNode.Nodes [ { tag = "query", attrs = [ ( "request", "interactive" ) ], content = BinaryNode.Empty } ]
                         }
+        , Test.test "asks for all our groups at once, and reads each" <|
+            \() ->
+                ( Group.queryAll "7"
+                , Group.parseAll (result (node "groups" [] [ node "group" [ ( "id", "14257775567-1395433389" ), ( "subject", "Old friends" ) ] [], node "group" [ ( "subject", "Nameless" ) ] [] ]))
+                    |> List.map (\g -> ( g.id, g.subject ))
+                )
+                    |> Expect.equal
+                        ( node "iq" [ ( "id", "7" ), ( "to", "@g.us" ), ( "type", "get" ), ( "xmlns", "w:g2" ) ] [ node "participating" [] [ node "participants" [] [], node "description" [] [] ] ]
+                        , [ ( "14257775567-1395433389@g.us", "Old friends" ) ]
+                        )
+        , Test.test "creates a group, with the phone number of a member who goes by LID" <|
+            \() ->
+                Group.create { subject = "Colegio", members = [ { jid = alice, phone = alice }, { jid = carolLid, phone = carol } ] } "7"
+                    |> Expect.equal
+                        (node "iq"
+                            [ ( "id", "7" ), ( "to", "@g.us" ), ( "type", "set" ), ( "xmlns", "w:g2" ) ]
+                            [ node "create" [ ( "subject", "Colegio" ) ] [ node "participant" [ ( "jid", alice ) ] [], node "participant" [ ( "jid", carolLid ), ( "phone_number", carol ) ] [] ] ]
+                        )
+        , Test.test "who couldn't be added isn't a member, and goes by every address given" <|
+            \() ->
+                let
+                    answer =
+                        result
+                            (node "group"
+                                [ ( "id", group ), ( "subject", "Colegio" ) ]
+                                [ node "participant" [ ( "jid", alice ) ] []
+                                , node "participant" [ ( "jid", bob ), ( "error", "403" ) ] [ node "add_request" [ ( "code", "x" ) ] [] ]
+                                , node "participant" [ ( "jid", carolLid ), ( "phone_number", carol ), ( "error", "403" ) ] []
+                                ]
+                            )
+                in
+                ( Group.parse answer |> Result.map (.participants >> List.map .jid), Group.refused answer, Group.numbers answer )
+                    |> Expect.equal ( Ok [ alice ], [ bob, carolLid, carol ], [ ( carolLid, carol ) ] )
         , Test.test "reads the id, subject, owner, addressing and members" <|
             \() ->
                 Group.parse full

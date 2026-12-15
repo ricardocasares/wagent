@@ -28,10 +28,10 @@ import WhatsApp.Client as Client
 suite : Test.Test
 suite =
     Test.describe "Main"
-        [ Test.test "boots by reading the theme and opening the database" <|
+        [ Test.test "boots by reading the theme and the model, and opening the database" <|
             \() ->
                 start flags
-                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "OpenDatabase" ])
+                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "ReadLocalStorage", "OpenDatabase" ])
         , Test.test "bad flags are a boot error, not placeholder values" <|
             \() ->
                 start (Json.Encode.object [ ( "scheme", Json.Encode.string "Light" ), ( "seed", Json.Encode.string "too short" ) ])
@@ -52,7 +52,7 @@ suite =
             \() ->
                 start flags
                     |> toElm "DatabaseOpenOk" [ ( "db", db ) ]
-                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "OpenDatabase", "ReadDatabase" ])
+                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "ReadLocalStorage", "OpenDatabase", "ReadDatabase" ])
         , Test.test "a fresh database gets new device keys and a link button" <|
             \() ->
                 loaded
@@ -97,10 +97,38 @@ ollama =
             withModels
                 |> ProgramTest.ensureViewHas [ Selector.tag "option", Selector.text "qwen4:35b-a3b-nvfp4" ]
                 |> ProgramTest.expectViewHasNot [ Selector.tag "option", Selector.text "embeddinggemma" ]
+    , Test.test "a picked model is saved" <|
+        \() ->
+            withSaved Nothing
+                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask qwen4 anything." ]
+                |> ProgramTest.simulateDomEvent (Query.find [ Selector.tag "select" ]) ( "input", Json.Encode.object [ ( "target", Json.Encode.object [ ( "value", Json.Encode.string "gemma4" ) ] ) ] )
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gemma4 anything." ]
+                |> expectStored [ ( "ollapp.model", Just "gemma4" ) ]
+    , Test.test "the saved model is selected again" <|
+        \() ->
+            withSaved (Just "gemma4")
+                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gemma4 anything." ]
+                |> expectStored []
+    , Test.test "a saved model the server no longer has is forgotten" <|
+        \() ->
+            withSaved (Just "llama3")
+                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask qwen4 anything." ]
+                |> expectStored [ ( "ollapp.model", Nothing ) ]
+    , Test.test "the saved model outlives a server that can't be reached" <|
+        \() ->
+            withSaved (Just "gemma4")
+                |> ProgramTest.simulateHttpResponse "GET" "/api/tags" Http.NetworkError_
+                |> ProgramTest.clickButton "Retry"
+                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gemma4 anything." ]
+                |> expectStored []
     , Test.test "an unreachable server can be retried" <|
         \() ->
             start flags
-                |> ProgramTest.clickLink "Ollama" "/ollama"
+                |> ProgramTest.clickLink "Ollama" "/chat"
                 |> ProgramTest.simulateHttpResponse "GET" "/api/tags" Http.NetworkError_
                 |> ProgramTest.ensureViewHas [ Selector.text "Couldn't reach Ollama. Is it running?" ]
                 |> ProgramTest.clickButton "Retry"
@@ -124,12 +152,12 @@ ollama =
                         )
                     )
                     (List.filterMap identity
-                        >> Expect.equal [ { tag = "Start", url = "/api/chat", think = True, asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message" ] } ]
+                        >> Expect.equal [ { tag = "Start", url = "/api/chat", think = True, asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
                     )
     , Test.test "a cloud model gets neither the WhatsApp tools nor the system prompt" <|
         \() ->
             start flags
-                |> ProgramTest.clickLink "Ollama" "/ollama"
+                |> ProgramTest.clickLink "Ollama" "/chat"
                 |> ProgramTest.simulateHttpOk "GET" "/api/tags" """{"models":[{"name":"gpt-oss:120b-cloud","remote_host":"https://ollama.com:443","size":384,"capabilities":["completion","tools"]}]}"""
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
@@ -258,8 +286,31 @@ triage =
 withModels : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 withModels =
     start flags
-        |> ProgramTest.clickLink "Ollama" "/ollama"
+        |> ProgramTest.clickLink "Ollama" "/chat"
         |> ProgramTest.simulateHttpOk "GET" "/api/tags" tags
+
+
+{-| On the Ollama page, with this model saved and the list still to come.
+-}
+withSaved : Maybe String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+withSaved name =
+    start flags
+        |> toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string "ollapp.model" ), ( "value", Maybe.withDefault Json.Encode.null (Maybe.map Json.Encode.string name) ) ]
+        |> ProgramTest.clickLink "Ollama" "/chat"
+
+
+twoModels : String
+twoModels =
+    """{"models":[{"name":"qwen4","size":1,"capabilities":["completion"]},{"name":"gemma4","size":1,"capabilities":["completion"]}]}"""
+
+
+{-| What went to localStorage: a key without a value is deleted.
+-}
+expectStored : List ( String, Maybe String ) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> Expect.Expectation
+expectStored expected =
+    ProgramTest.expectOutgoingPortValues "interopFromElm"
+        (message "WriteLocalStorage" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "value" (Json.Decode.nullable Json.Decode.string))))
+        (List.filterMap identity >> Expect.equal expected)
 
 
 tags : String

@@ -32,6 +32,7 @@ import Process
 import QRCode
 import Route
 import Scenario
+import Set
 import Svg.Attributes
 import Task
 import Theme
@@ -147,11 +148,12 @@ type Outcome
 {-| The Ollama page: a chat with a model on the local server. `attached` waits
 for the next prompt; `files` are those that went with earlier ones, each `at`
 its prompt's place in the history, and the model knows them by their number in
-this list. `sent` counts the requests sent, to give each reply's stream its
+this list. `saved` is the model picked last, by name, also in earlier visits. `sent` counts the requests sent, to give each reply's stream its
 own id.
 -}
 type alias OllamaChat =
     { models : OllamaModels
+    , saved : Maybe String
     , history : List Ollama.Chat.Message
     , prompt : String
     , attached : List Tools.Attached
@@ -177,8 +179,9 @@ type OllamaModels
 `AbortController`), then arriving. Events for any other stream id are from
 streams this page already finished with. A message the model wants to send
 waits for the user's word, a voice message for its sound before that, and a
-file it wants to open for the file, with the calls that came after it. `id`
-tells a recording from one that was stopped.
+file it wants to open for the file, with the calls that came after it. A group
+waits for the user's word, and then for WhatsApp to create it. `id` tells a
+recording from one that was stopped.
 -}
 type Turn
     = Idle
@@ -187,6 +190,8 @@ type Turn
     | Confirming { message : Tools.Message, rest : List Ollama.Chat.Call }
     | Recording { id : Int, jid : String, name : String, text : String, rest : List Ollama.Chat.Call }
     | Opening { entry : Chat.Entry, stage : Stage, rest : List Ollama.Chat.Call }
+    | Gathering { group : Tools.NewGroup, rest : List Ollama.Chat.Call }
+    | Creating { group : Tools.NewGroup, rest : List Ollama.Chat.Call }
 
 
 {-| What a file still needs before a model can take it in: to get here, to be
@@ -211,11 +216,16 @@ type Mode
 {-| The WhatsApp client and the JS resources it runs on: the IndexedDB
 database it persists to and the `WebSocket` it talks over. Both are the JS
 instances themselves, kept opaque and handed back to TypeScript.
+
+The client is behind a function because Elm's debugger walks the whole model on
+every message, except functions: with all the chats in it, that froze the page
+while a reply streamed in.
+
 -}
 type WhatsApp
     = OpeningDatabase Client.Server Bytes.Bytes
     | ReadingDatabase Client.Server Bytes.Bytes Json.Decode.Value
-    | Ready { db : Json.Decode.Value, client : Client.Client, socket : Socket }
+    | Ready { db : Json.Decode.Value, client : () -> Client.Client, socket : Socket }
     | Unavailable String
 
 
@@ -445,6 +455,7 @@ init server flagsJson url () =
             ( Running app
             , Batch
                 [ SendToJs (InteropDefinitions.ReadLocalStorage themeStorageKey)
+                , SendToJs (InteropDefinitions.ReadLocalStorage modelStorageKey)
                 , SendToJs (InteropDefinitions.OpenDatabase { name = "ollapp.whatsapp" })
                 , listing
                 ]
@@ -480,6 +491,11 @@ themeStorageKey =
     "ollapp.theme"
 
 
+modelStorageKey : String
+modelStorageKey =
+    "ollapp.model"
+
+
 initApp : Client.Server -> InteropDefinitions.Flags -> Url.Url -> App
 initApp server flags url =
     { route = Route.fromUrl url
@@ -502,6 +518,7 @@ initApp server flags url =
     , edits = 0
     , ollama =
         { models = NotListed
+        , saved = Nothing
         , history = []
         , prompt = ""
         , attached = []
@@ -680,6 +697,9 @@ updateApp msg app =
                 chat =
                     app.ollama
 
+                isSaved model =
+                    Just model.name == chat.saved
+
                 models =
                     case result of
                         Ok all ->
@@ -688,7 +708,7 @@ updateApp msg app =
                                 first :: rest ->
                                     Listed
                                         { all = first :: rest
-                                        , selected = first
+                                        , selected = first :: rest |> List.filter isSaved |> List.head |> Maybe.withDefault first
                                         , speaker = all |> List.filter (\model -> List.member Ollama.Models.Speech model.capabilities && not model.remote) |> List.head
                                         }
 
@@ -698,7 +718,13 @@ updateApp msg app =
                         Err error ->
                             Unreachable error
             in
-            ( { app | ollama = { chat | models = models } }, NoEffect )
+            if chat.saved /= Nothing && Result.map (List.any isSaved) result == Ok False then
+                ( { app | ollama = { chat | models = models, saved = Nothing } }
+                , SendToJs (InteropDefinitions.WriteLocalStorage { key = modelStorageKey, value = Nothing })
+                )
+
+            else
+                ( { app | ollama = { chat | models = models } }, NoEffect )
 
         ClickedRetryModels ->
             let
@@ -716,7 +742,9 @@ updateApp msg app =
                 ( Listed listed, Idle ) ->
                     case List.filter (\model -> model.name == name) listed.all of
                         model :: _ ->
-                            ( { app | ollama = { chat | models = Listed { listed | selected = model } } }, NoEffect )
+                            ( { app | ollama = { chat | models = Listed { listed | selected = model }, saved = Just name } }
+                            , SendToJs (InteropDefinitions.WriteLocalStorage { key = modelStorageKey, value = Just name })
+                            )
 
                         [] ->
                             ( app, NoEffect )
@@ -818,22 +846,28 @@ updateApp msg app =
                 Recording { rest } ->
                     ( stopped ("send_message" :: List.map .name rest) app, NoEffect )
 
+                Creating { rest } ->
+                    ( app |> settled "create_group" (Err "Stopped before WhatsApp answered: the group may have been created.") |> stopped (List.map .name rest), NoEffect )
+
                 _ ->
                     ( app, NoEffect )
 
         ApprovedMessage ->
             case ( app.ollama.turn, app.whatsapp ) of
                 ( Confirming { message, rest }, Ready ready ) ->
-                    if Client.status ready.client == Client.Online then
+                    if Client.status (ready.client ()) == Client.Online then
                         let
                             ( sent, effect ) =
                                 step (deliver message) ready app
                         in
                         sent
-                            |> settled
+                            |> settled (Tools.proposer message.content)
                                 (Ok
                                     (case message.content of
                                         Tools.Written _ ->
+                                            "Sent to " ++ message.name ++ "."
+
+                                        Tools.Asked _ ->
                                             "Sent to " ++ message.name ++ "."
 
                                         _ ->
@@ -845,15 +879,26 @@ updateApp msg app =
                             |> Tuple.mapSecond (\next -> Batch [ effect, next, MeasureTranscript ])
 
                     else
-                        app |> settled (Err "Not sent: WhatsApp isn't connected.") |> work rest
+                        app |> settled (Tools.proposer message.content) (Err "Not sent: WhatsApp isn't connected.") |> work rest
+
+                ( Gathering { group, rest }, Ready ready ) ->
+                    if Client.status (ready.client ()) == Client.Online then
+                        turned (Creating { group = group, rest = rest }) app
+                            |> step (Client.createGroup { subject = group.name, members = group.members }) ready
+
+                    else
+                        app |> settled "create_group" (Err "Not created: WhatsApp isn't connected.") |> work rest
 
                 _ ->
                     ( app, NoEffect )
 
         DeclinedMessage ->
             case app.ollama.turn of
-                Confirming { rest } ->
-                    app |> settled (Err "Not sent: declined.") |> work rest
+                Confirming { message, rest } ->
+                    app |> settled (Tools.proposer message.content) (Err "Not sent: declined.") |> work rest
+
+                Gathering { rest } ->
+                    app |> settled "create_group" (Err "Not created: declined.") |> work rest
 
                 _ ->
                     ( app, NoEffect )
@@ -880,6 +925,13 @@ updateApp msg app =
                   }
                 , NoEffect
                 )
+
+            else if key == modelStorageKey then
+                let
+                    chat =
+                        app.ollama
+                in
+                ( { app | ollama = { chat | saved = value } }, NoEffect )
 
             else
                 ( app, NoEffect )
@@ -909,7 +961,7 @@ updateApp msg app =
                 ReadingDatabase server seed db ->
                     case Client.load server seed (Dict.fromList (List.map (\e -> ( e.key, e.value )) entries)) of
                         Ok ( client, outs ) ->
-                            run outs { db = db, client = client, socket = NoSocket } app
+                            run outs { db = db, client = \() -> client, socket = NoSocket } app
 
                         Err reason ->
                             ( { app | whatsapp = Unavailable reason }, NoEffect )
@@ -966,7 +1018,7 @@ updateApp msg app =
                                 Nothing
 
                         ( next, effect ) =
-                            step (Client.received data >> attend ready.client reading) ready app
+                            step (Client.received data >> attend (ready.client ()) reading) ready app |> gathered
                     in
                     if shownCount next == shownCount app then
                         ( next, effect )
@@ -980,7 +1032,7 @@ updateApp msg app =
         GotToElm (InteropDefinitions.SocketClosed reason) ->
             case app.whatsapp of
                 Ready ready ->
-                    step (Client.closed reason) { ready | socket = NoSocket } app
+                    step (Client.closed reason) { ready | socket = NoSocket } app |> gathered
 
                 _ ->
                     ( app, NoEffect )
@@ -1049,7 +1101,7 @@ updateApp msg app =
                         { app
                             | search =
                                 -- A search that led to a new chat is over; one among the chats stays.
-                                if Dict.member jid (Client.chats ready.client) then
+                                if Dict.member jid (Client.chats (ready.client ())) then
                                     app.search
 
                                 else
@@ -1141,7 +1193,7 @@ updateApp msg app =
                     let
                         send input said next =
                             -- Offline, the client would drop it: it stays in the composer.
-                            if String.trim said == "" || Client.status ready.client /= Client.Online then
+                            if String.trim said == "" || Client.status (ready.client ()) /= Client.Online then
                                 ( app, NoEffect )
 
                             else
@@ -1176,7 +1228,7 @@ updateApp msg app =
         ClickedEdit id ->
             case ( app.whatsapp, app.chat ) of
                 ( Ready { client }, Just chat ) ->
-                    case Chat.messages chat (Client.chats client) |> List.filter (\e -> e.id == id) of
+                    case Chat.messages chat (Client.chats (client ())) |> List.filter (\e -> e.id == id) of
                         entry :: _ ->
                             ( { app | mode = Editing { id = id, text = entry.text } }, Batch [ Focus "draft", MeasureTranscript ] )
 
@@ -1346,7 +1398,7 @@ updateApp msg app =
         TimerElapsed which ->
             case app.whatsapp of
                 Ready ready ->
-                    step (Client.elapsed which) ready app
+                    step (Client.elapsed which) ready app |> gathered
 
                 _ ->
                     ( app, NoEffect )
@@ -1365,7 +1417,7 @@ updateApp msg app =
             , SendToJs
                 (InteropDefinitions.WriteLocalStorage
                     { key = themeStorageKey
-                    , value = Theme.toString preference
+                    , value = Just (Theme.toString preference)
                     }
                 )
             )
@@ -1534,7 +1586,7 @@ work calls app =
                 whatsapp =
                     case app.whatsapp of
                         Ready { client } ->
-                            Ok client
+                            Ok (client ())
 
                         Unavailable reason ->
                             Err ("WhatsApp is unavailable: " ++ reason)
@@ -1561,13 +1613,16 @@ work calls app =
                 Tools.Proposed message ->
                     ( turned (Confirming { message = message, rest = rest }) app, NoEffect )
 
+                Tools.Grouped group ->
+                    ( turned (Gathering { group = group, rest = rest }) app, NoEffect )
+
                 Tools.Dictated { jid, name, text } ->
                     let
                         id =
                             app.ollama.sent
 
                         refused reason =
-                            app |> settled (Err ("Not sent: " ++ reason)) |> work rest
+                            app |> settled "send_message" (Err ("Not sent: " ++ reason)) |> work rest
                     in
                     case ( speaker app.ollama.models, Ollama.Speech.input text ) of
                         ( Just model, Ok input ) ->
@@ -1672,6 +1727,9 @@ deliver { jid, content } client =
                 Tools.Spoken { audio, voice } ->
                     [ Client.sendMedia { chat = jid, name = "", mimetype = "audio/ogg; codecs=opus", content = audio, caption = Nothing, voice = Just voice } ]
 
+                Tools.Asked { question, options, multiple } ->
+                    [ Client.sendPoll { chat = jid, question = question, options = options, multiple = multiple } ]
+
                 Tools.Enclosed { files, text } ->
                     case ( List.partition (\file -> Media.kindOf file.mimetype == Message.Audio) files, text ) of
                         ( ( audios, first :: others ), Just _ ) ->
@@ -1693,7 +1751,7 @@ unspoken id reason app =
     case app.ollama.turn of
         Recording recording ->
             if recording.id == id then
-                app |> settled (Err ("Not sent, it couldn't be recorded: " ++ reason)) |> work recording.rest
+                app |> settled "send_message" (Err ("Not sent, it couldn't be recorded: " ++ reason)) |> work recording.rest
 
             else
                 ( app, NoEffect )
@@ -1711,13 +1769,64 @@ stopped calls app =
         |> turned Idle
 
 
+{-| Goes on once WhatsApp created the group the model asked for, or didn't.
+-}
+gathered : ( App, Effect ) -> ( App, Effect )
+gathered ( app, effect ) =
+    case ( app.ollama.turn, app.whatsapp ) of
+        ( Creating { group, rest }, Ready { client } ) ->
+            let
+                done result =
+                    app |> settled "create_group" result |> work rest |> Tuple.mapSecond (\next -> Batch [ effect, next, MeasureTranscript ])
+            in
+            case Client.creation (client ()) of
+                Just Client.Requested ->
+                    ( app, effect )
+
+                Just (Client.Created { refused }) ->
+                    let
+                        ( left, added ) =
+                            List.partition (\member -> List.any (\address -> List.member address [ member.jid, member.phone ]) (List.map Name.user refused)) group.members
+
+                        names =
+                            List.map .name >> String.join ", "
+                    in
+                    done
+                        (Ok
+                            ("Created the group "
+                                ++ group.name
+                                ++ (if List.isEmpty added then
+                                        "."
+
+                                    else
+                                        " with " ++ names added ++ "."
+                                   )
+                                ++ (if List.isEmpty left then
+                                        ""
+
+                                    else
+                                        " WhatsApp didn't let you add " ++ names left ++ ": they may only join by invitation."
+                                   )
+                            )
+                        )
+
+                Just (Client.Rejected reason) ->
+                    done (Err ("Not created: " ++ reason))
+
+                Nothing ->
+                    done (Err "The connection was lost before WhatsApp answered: the group may have been created.")
+
+        _ ->
+            ( app, effect )
+
+
 {-| Goes on with the file being opened once it is here, or can't be had.
 -}
 downloaded : App -> ( App, Effect )
 downloaded app =
     case ( app.ollama.turn, app.whatsapp ) of
         ( Opening ({ entry, rest } as opening), Ready { client } ) ->
-            case ( opening.stage, Client.attachment entry client ) of
+            case ( opening.stage, Client.attachment entry (client ()) ) of
                 ( Downloading, Just { media, content } ) ->
                     case content of
                         Media.Ready file ->
@@ -1831,11 +1940,12 @@ returned result app =
     { app | ollama = { chat | history = chat.history ++ [ Ollama.Chat.ToolResult result ] } }
 
 
-{-| What became of the message that waited for the user's word.
+{-| What became of the message that waited for the user's word, for the tool
+that wrote it.
 -}
-settled : Result String String -> App -> App
-settled result =
-    returned { name = "send_message", content = Tools.report result, images = [] }
+settled : String -> Result String String -> App -> App
+settled tool result =
+    returned { name = tool, content = Tools.report result, images = [] }
 
 
 {-| Whether the selected model gets the WhatsApp tools: it has to know how to
@@ -1992,7 +2102,7 @@ shownCount : App -> Int
 shownCount app =
     case ( app.whatsapp, app.chat ) of
         ( Ready { client }, Just jid ) ->
-            Dict.get jid (Client.chats client) |> Maybe.map Dict.size |> Maybe.withDefault 0
+            Dict.get jid (Client.chats (client ())) |> Maybe.map Dict.size |> Maybe.withDefault 0
 
         _ ->
             0
@@ -2000,13 +2110,13 @@ shownCount app =
 
 {-| Feeds an input to the client and carries out what it asks for.
 -}
-step : (Client.Client -> ( Client.Client, List Client.Out )) -> { db : Json.Decode.Value, client : Client.Client, socket : Socket } -> App -> ( App, Effect )
+step : (Client.Client -> ( Client.Client, List Client.Out )) -> { db : Json.Decode.Value, client : () -> Client.Client, socket : Socket } -> App -> ( App, Effect )
 step input ready app =
     let
         ( client, outs ) =
-            input ready.client
+            input (ready.client ())
     in
-    run outs { ready | client = client } app
+    run outs { ready | client = \() -> client } app
 
 
 {-| Then, with a chat open, reads what arrived in it straight away, and once
@@ -2040,7 +2150,7 @@ open socket is dropped: the client only sends once it is open), writes go to
 the database. Frames sent in a row travel as one `SendSocket`, and all writes
 as one `WriteDatabase`, so their order can't change on the way to TypeScript.
 -}
-run : List Client.Out -> { db : Json.Decode.Value, client : Client.Client, socket : Socket } -> App -> ( App, Effect )
+run : List Client.Out -> { db : Json.Decode.Value, client : () -> Client.Client, socket : Socket } -> App -> ( App, Effect )
 run outs ready app =
     let
         carryOut out ( r, messages, entries ) =
@@ -2122,7 +2232,7 @@ subscriptions model =
                     Ready { client } ->
                         -- Only the timer the client needs, so messages only
                         -- happen when something is due.
-                        case Client.timer client of
+                        case Client.timer (client ()) of
                             Just { every, timer } ->
                                 Time.every every (\_ -> TimerElapsed timer)
 
@@ -2270,7 +2380,7 @@ viewRail app =
             [ link Route.Home "Chats" Phosphor.chatsCircle
             , case app.whatsapp of
                 Ready { client } ->
-                    Html.Lazy.lazy viewUnread client
+                    Html.Lazy.lazy viewUnread (client ())
 
                 _ ->
                     text ""
@@ -2282,7 +2392,7 @@ viewRail app =
             , viewThemePicker app.theme
             , case app.whatsapp of
                 Ready { client } ->
-                    viewProfile client app.name
+                    viewProfile (client ()) app.name
 
                 _ ->
                     text ""
@@ -2375,7 +2485,7 @@ viewProfile client name =
         Just account ->
             let
                 shown =
-                    Maybe.withDefault (Name.address account.jid) account.name
+                    Maybe.withDefault (Name.address client account.jid) account.name
 
                 ( status, dot ) =
                     case Client.status client of
@@ -2434,7 +2544,7 @@ viewPage app =
             ]
 
         Route.Ollama ->
-            viewOllama app.ollama app.edges
+            viewOllama app.whatsapp app.ollama app.edges
 
         Route.Decide ->
             viewDecide app.decide
@@ -2488,7 +2598,11 @@ viewWhatsApp app =
                 |> Empty.toHtml []
             ]
 
-        Ready { client } ->
+        Ready ready ->
+            let
+                client =
+                    ready.client ()
+            in
             case Client.linkedTo client of
                 Just _ ->
                     Html.Lazy.lazy6 viewChats client app.search app.filter app.chat app.drafts app.clock
@@ -2665,16 +2779,21 @@ viewChats client search filter open_ drafts clock =
 
         shown =
             (List.sortBy (\chat -> negate (Maybe.withDefault 0 chat.settings.pinned)) pinned ++ rest)
-                |> List.filter (\chat -> found chat.summary.jid chat.name)
+                |> List.filter (\chat -> found (Sync.person chat.summary.jid sync) chat.name)
+
+        people byJid =
+            Dict.keys byJid |> List.map (\jid -> Sync.person jid sync) |> Set.fromList
 
         others =
             if query == "" then
                 []
 
             else
-                Dict.keys sync.contacts
+                -- A contact may be there by LID and by number, and so may their chat.
+                Set.diff (people sync.contacts) (people (Client.chats client))
+                    |> Set.toList
                     |> List.filterMap (\jid -> Sync.contact jid sync |> Maybe.map (Tuple.pair jid))
-                    |> List.filter (\( jid, name ) -> found jid name && not (Dict.member jid (Client.chats client)))
+                    |> List.filter (\( jid, name ) -> found jid name)
                     |> List.sortBy (Tuple.second >> String.toLower)
                     |> List.take 50
 
@@ -2760,7 +2879,7 @@ viewChats client search filter open_ drafts clock =
 
                     else
                         heading "Contacts"
-                            :: List.map (\( jid, name ) -> startRow jid name (Name.address jid) (avatar jid name |> Avatar.toHtml [ class "size-9!" ])) others
+                            :: List.map (\( jid, name ) -> startRow jid name (Name.address client jid) (avatar jid name |> Avatar.toHtml [ class "size-9!" ])) others
                    )
                 ++ List.map
                     (\phone ->
@@ -2825,7 +2944,7 @@ viewSummary client clock current draft { summary, name, settings } =
                 text ""
 
         author =
-            if Jid.isGroup summary.jid && not last.fromMe && last.kind == Chat.Said then
+            if Jid.isGroup summary.jid && not last.fromMe && last.kind /= Chat.Info then
                 Name.author client last ++ ": "
 
             else
@@ -2858,7 +2977,7 @@ viewSummary client clock current draft { summary, name, settings } =
                                 [ span [ class "text-primary" ] [ text "Draft:" ], span [ class "truncate" ] [ text unsent ] ]
 
                             ( Nothing, _ ) ->
-                                [ if last.fromMe && last.kind == Chat.Said && last.revision /= Chat.Deleted then
+                                [ if last.fromMe && last.kind /= Chat.Info && last.revision /= Chat.Deleted then
                                     span [ attribute "aria-hidden" "true" ] [ Tuple.second (ticks last.status) ]
 
                                   else
@@ -2894,7 +3013,7 @@ viewSummary client clock current draft { summary, name, settings } =
 
 
 {-| What a message amounts to on one line: its text, or its file's caption or
-name after an icon.
+name, or a poll's question, after an icon.
 -}
 gist : Client.Client -> Chat.Entry -> ( Maybe Phosphor.Icon, String )
 gist client entry =
@@ -2921,10 +3040,18 @@ gist client entry =
                         Message.Sticker ->
                             ( Phosphor.sticker, "Sticker" )
             in
-            ( Just glyph, caption entry media |> orElse media.name |> Maybe.withDefault label )
+            ( Just glyph, caption entry media |> Maybe.map (Name.mentions client) |> orElse media.name |> Maybe.withDefault label )
 
         ( _, Nothing ) ->
-            ( Nothing, entry.text )
+            case entry.kind of
+                Chat.Poll _ _ ->
+                    ( Just Phosphor.chartBarHorizontal, Name.mentions client entry.text )
+
+                Chat.Info ->
+                    ( Nothing, Name.notice client entry.text )
+
+                Chat.Said ->
+                    ( Nothing, Name.mentions client entry.text )
 
 
 viewGist : ( Maybe Phosphor.Icon, String ) -> Html msg
@@ -2982,7 +3109,7 @@ viewChatBar client jid detailed clock =
 
                 ( Just group, _ ) ->
                     p [ class "truncate text-xs text-muted-foreground" ]
-                        [ text (String.join ", " (List.map (Name.member (Name.people client jid)) group.participants)) ]
+                        [ text (String.join ", " (List.map (Name.member client) group.participants)) ]
 
                 ( Nothing, Just Presence.Available ) ->
                     p [ class "text-xs text-muted-foreground" ] [ text "online" ]
@@ -3050,9 +3177,6 @@ viewTranscript client jid limit edges clock =
         textOf id =
             entries |> List.filter (\entry -> entry.id == id) |> List.head |> Maybe.map (gist client >> Tuple.second)
 
-        nameOf =
-            Name.people client jid
-
         rows previous entry =
             let
                 newDay =
@@ -3061,7 +3185,7 @@ viewTranscript client jid limit edges clock =
                 opens =
                     case previous of
                         Just before ->
-                            newDay || before.kind /= Chat.Said || before.timer /= Nothing || before.sender /= entry.sender || before.fromMe /= entry.fromMe || entry.timestamp - before.timestamp > 300
+                            newDay || before.kind == Chat.Info || before.timer /= Nothing || before.sender /= entry.sender || before.fromMe /= entry.fromMe || entry.timestamp - before.timestamp > 300
 
                         Nothing ->
                             True
@@ -3072,7 +3196,7 @@ viewTranscript client jid limit edges clock =
              else
                 []
             )
-                ++ [ viewEntry client clock nameOf textOf opens entry ]
+                ++ [ viewEntry client clock textOf opens entry ]
     in
     MessageScroller.new
         |> MessageScroller.id transcript
@@ -3117,8 +3241,8 @@ one it quotes (its text, or ours when the reply didn't carry it), its file,
 what it says, how far ours got, the reactions to it and, on hover, what we can
 do with it.
 -}
-viewEntry : Client.Client -> When.Clock -> (String -> String) -> (String -> Maybe String) -> Bool -> Chat.Entry -> MessageScroller.Item Msg
-viewEntry client clock nameOf textOf opens entry =
+viewEntry : Client.Client -> When.Clock -> (String -> Maybe String) -> Bool -> Chat.Entry -> MessageScroller.Item Msg
+viewEntry client clock textOf opens entry =
     let
         key =
             "message-" ++ entry.id
@@ -3171,11 +3295,11 @@ viewEntry client clock nameOf textOf opens entry =
                         div [ class "my-0.5 rounded-md border-l-3 border-primary bg-foreground/5 px-2 py-1 text-xs" ]
                             [ case quote.sender of
                                 Just sender ->
-                                    p [ class "truncate font-medium text-primary" ] [ text (nameOf sender) ]
+                                    p [ class "truncate font-medium text-primary" ] [ text (Name.person client sender) ]
 
                                 Nothing ->
                                     text ""
-                            , p [ class "line-clamp-2 break-words text-foreground/70" ] [ text (quote.text |> orElse (textOf quote.id) |> Maybe.withDefault "…") ]
+                            , p [ class "line-clamp-2 break-words text-foreground/70" ] [ text (quote.text |> Maybe.map (Name.mentions client) |> orElse (textOf quote.id) |> Maybe.withDefault "…") ]
                             ]
 
                     Nothing ->
@@ -3190,7 +3314,7 @@ viewEntry client clock nameOf textOf opens entry =
                         [ span [ class "text-foreground/60 italic" ] [ text entry.text ] ]
 
                       else
-                        linked said
+                        linked (Name.mentions client said)
                      )
                         ++ [ span [ class "relative top-0.5 float-right ml-2 flex h-4 items-center gap-1 text-[10px] text-foreground/60 tabular-nums select-none" ]
                                 [ if Sync.starred entry (Client.appState client) then
@@ -3212,6 +3336,12 @@ viewEntry client clock nameOf textOf opens entry =
                                 ]
                            ]
                     )
+                , case ( entry.kind, deleted ) of
+                    ( Chat.Poll poll votes, False ) ->
+                        viewVotes client poll votes
+
+                    _ ->
+                        text ""
                 , if List.isEmpty counts then
                     text ""
 
@@ -3242,12 +3372,12 @@ viewEntry client clock nameOf textOf opens entry =
     in
     case ( entry.kind, entry.timer ) of
         ( Chat.Info, _ ) ->
-            viewNote key entry.text
+            viewNote key (Name.notice client entry.text)
 
         ( _, Just _ ) ->
             viewNote key entry.text
 
-        ( Chat.Said, Nothing ) ->
+        ( _, Nothing ) ->
             MessageScroller.item key
                 [ class "group/row flex items-start gap-1.5"
                 , classList [ ( "justify-end", entry.fromMe ), ( "pt-2", opens ), ( "pt-0.5", not opens ) ]
@@ -3268,6 +3398,56 @@ viewEntry client clock nameOf textOf opens entry =
                  else
                     [ bubble, actions ]
                 )
+
+
+{-| The answers of a poll with who picked each.
+-}
+viewVotes : Client.Client -> Message.Poll -> Dict.Dict String Chat.Vote -> Html msg
+viewVotes client poll votes =
+    let
+        tally option =
+            let
+                voters =
+                    Name.voters client votes option
+
+                count =
+                    List.length voters
+            in
+            [ Progress.new (100 * toFloat count / toFloat (max 1 (Dict.size votes)))
+                |> Progress.label [ text (String.join ", " voters) ]
+                |> Progress.formatValue (always (String.fromInt count))
+                |> Progress.toHtml [ class "gap-x-2! gap-y-0.5! [&>span:first-child]:min-w-0 [&>span:first-child]:flex-1 [&>span]:text-xs! [&>span]:text-foreground/60! [&>span]:font-normal! [&_[data-slot=progress-track]]:bg-foreground/10!" ]
+            ]
+    in
+    viewOptions tally poll
+
+
+{-| The answers of a poll, each with what goes `under` it, and how many to
+pick.
+-}
+viewOptions : (String -> List (Html msg)) -> { a | options : List String, multiple : Bool } -> Html msg
+viewOptions under { options, multiple } =
+    let
+        ( hint, glyph ) =
+            if multiple then
+                ( "Select one or more", Phosphor.square )
+
+            else
+                ( "Select one", Phosphor.circle )
+    in
+    div [ class "grid min-w-48 gap-1 pb-1" ]
+        [ p [ class "text-xs text-foreground/60" ] [ text hint ]
+        , ul [ attribute "aria-label" "Options", class "grid gap-1" ]
+            (List.map
+                (\option ->
+                    li [ class "flex items-start gap-1.5" ]
+                        [ glyphOf Phosphor.Regular "mt-0.5 size-3.5 shrink-0 text-foreground/60" glyph
+                        , div [ class "min-w-0 flex-1 break-words" ] (text option :: under option)
+                        ]
+                )
+                options
+            )
+        ]
 
 
 {-| What we can do with a message; it shows on hover, and when one of its
@@ -3313,11 +3493,20 @@ viewActions client entry =
                             )
                             [ icon Phosphor.dotsThreeVertical ]
                         |> DropdownMenu.content
-                            [ DropdownMenu.item [ onClick (ClickedEdit entry.id) ] [ icon Phosphor.pencilSimple, text "Edit" ]
-                            , DropdownMenu.separator
-                            , DropdownMenu.item [ onClick (ClickedDelete entry.id) ] [ icon Phosphor.trash, text "Delete for everyone" ]
-                                |> DropdownMenu.destructive
-                            ]
+                            ((case entry.kind of
+                                Chat.Poll _ _ ->
+                                    -- WhatsApp has no edits for polls.
+                                    []
+
+                                _ ->
+                                    [ DropdownMenu.item [ onClick (ClickedEdit entry.id) ] [ icon Phosphor.pencilSimple, text "Edit" ]
+                                    , DropdownMenu.separator
+                                    ]
+                             )
+                                ++ [ DropdownMenu.item [ onClick (ClickedDelete entry.id) ] [ icon Phosphor.trash, text "Delete for everyone" ]
+                                        |> DropdownMenu.destructive
+                                   ]
+                            )
                         |> DropdownMenu.alignEnd
                         |> DropdownMenu.toHtml [ class "w-44" ]
                     ]
@@ -3667,13 +3856,10 @@ viewDetails client jid clock =
             Client.chats client
 
         entries =
-            Chat.messages jid chats |> List.filter (\entry -> entry.kind == Chat.Said && entry.timer == Nothing)
+            Chat.messages jid chats |> List.filter (\entry -> entry.kind /= Chat.Info && entry.timer == Nothing)
 
         name =
             Name.chat client jid (Name.push jid chats)
-
-        nameOf =
-            Name.people client jid
 
         fact label content =
             div [ class "flex justify-between gap-3 py-0.5" ]
@@ -3737,7 +3923,7 @@ viewDetails client jid clock =
                 [ avatar jid name |> Avatar.large |> Avatar.toHtml []
                 , div [ class "grid min-w-0 grid-cols-1 leading-tight" ]
                     [ span [ class "truncate text-sm font-medium" ] [ text name ]
-                    , span [ class "truncate text-xs text-muted-foreground select-all" ] [ text (Name.address jid) ]
+                    , span [ class "truncate text-xs text-muted-foreground select-all" ] [ text (Name.address client jid) ]
                     ]
                 ]
              , div [ class "grid px-3 pb-3 text-xs" ]
@@ -3793,7 +3979,7 @@ viewDetails client jid clock =
                     (Client.groupInfo jid client
                         |> Maybe.map .participants
                         |> Maybe.withDefault []
-                        |> List.map (\member -> ( Name.member nameOf member, member ))
+                        |> List.map (\member -> ( Name.member client member, member ))
                         |> List.sortBy
                             (\( label, { role } ) ->
                                 -- admins first, bare numbers last
@@ -3802,7 +3988,7 @@ viewDetails client jid clock =
 
                                   else
                                     0
-                                , if String.startsWith "+" label then
+                                , if String.all (\char -> Char.isDigit char || char == '+') label then
                                     1
 
                                   else
@@ -3925,8 +4111,8 @@ boolString bool =
 -- VIEW: OLLAMA
 
 
-viewOllama : OllamaChat -> Edges -> List (Html Msg)
-viewOllama chat edges =
+viewOllama : WhatsApp -> OllamaChat -> Edges -> List (Html Msg)
+viewOllama whatsapp chat edges =
     case chat.models of
         NotListed ->
             []
@@ -3958,11 +4144,11 @@ viewOllama chat edges =
             ]
 
         Listed models ->
-            [ viewConversation chat models edges ]
+            [ viewConversation whatsapp chat models edges ]
 
 
-viewConversation : OllamaChat -> { a | all : List Ollama.Models.Model, selected : Ollama.Models.Model } -> Edges -> Html Msg
-viewConversation chat models edges =
+viewConversation : WhatsApp -> OllamaChat -> { a | all : List Ollama.Models.Model, selected : Ollama.Models.Model } -> Edges -> Html Msg
+viewConversation whatsapp chat models edges =
     let
         model =
             models.selected
@@ -3997,10 +4183,16 @@ viewConversation chat models edges =
                     [ viewAnswer True partial ]
 
                 Confirming { message } ->
-                    [ viewProposal message ]
+                    [ viewProposal whatsapp message ]
 
                 Recording _ ->
                     [ viewBusy "Recording the voice message…" ]
+
+                Gathering { group } ->
+                    [ viewNewGroup group ]
+
+                Creating _ ->
+                    [ viewBusy "Creating the group…" ]
 
                 Opening { stage } ->
                     [ viewBusy
@@ -4183,6 +4375,9 @@ viewConversation chat models edges =
                         Recording _ ->
                             stop
 
+                        Creating _ ->
+                            stop
+
                         _ ->
                             InputGroup.button
                                 |> Button.icon (icon Phosphor.arrowUp)
@@ -4288,8 +4483,8 @@ viewOllamaMessage files message =
 
 {-| A message the model wrote for somebody, to send or not.
 -}
-viewProposal : Tools.Message -> Html Msg
-viewProposal message =
+viewProposal : WhatsApp -> Tools.Message -> Html Msg
+viewProposal whatsapp message =
     let
         words said =
             p [ id "proposal", class "ml-auto max-h-60 w-fit max-w-full scrollbar-thin overflow-y-auto rounded-lg rounded-tr-none bg-bubble-own px-2.5 py-1.5 leading-5 break-words whitespace-pre-wrap" ] [ text said ]
@@ -4303,7 +4498,12 @@ viewProposal message =
                     "Everybody in the group will get it"
 
                  else
-                    Name.address message.jid
+                    case whatsapp of
+                        Ready { client } ->
+                            Name.address (client ()) message.jid
+
+                        _ ->
+                            Jid.readable message.jid
                 )
             ]
         |> Card.content [ class "grid gap-2" ]
@@ -4314,6 +4514,11 @@ viewProposal message =
                 Tools.Spoken { text, audio } ->
                     [ Html.Lazy.lazy2 viewPlayer "audio/ogg" audio
                     , p [ class "text-xs break-words whitespace-pre-wrap text-muted-foreground" ] [ Html.text ("“" ++ text ++ "”") ]
+                    ]
+
+                Tools.Asked poll ->
+                    [ div [ id "proposal", class "ml-auto grid max-h-60 w-fit max-w-full scrollbar-thin gap-1 overflow-y-auto rounded-lg rounded-tr-none bg-bubble-own px-2.5 py-1.5 leading-5" ]
+                        [ p [ class "break-words whitespace-pre-wrap" ] [ text poll.question ], viewOptions (always []) poll ]
                     ]
 
                 Tools.Enclosed enclosed ->
@@ -4334,6 +4539,46 @@ viewProposal message =
                 |> Button.toHtml [ onClick ApprovedMessage ]
             , Button.new
                 |> Button.text "Don't send"
+                |> Button.outline
+                |> Button.small
+                |> Button.toHtml [ onClick DeclinedMessage ]
+            ]
+        |> Card.toHtml [ class "w-full max-w-md" ]
+
+
+{-| A group the model wants to create, with who will be in it.
+-}
+viewNewGroup : Tools.NewGroup -> Html Msg
+viewNewGroup group =
+    Card.new
+        |> Card.small
+        |> Card.title [ text ("Create the group " ++ group.name ++ "?") ]
+        |> Card.description [ text "WhatsApp will tell everybody in it that you added them" ]
+        |> Card.content []
+            [ ul [ id "proposal", attribute "aria-label" "Members", class "grid max-h-60 scrollbar-thin gap-1.5 overflow-y-auto" ]
+                (List.map
+                    (\{ jid, phone, name } ->
+                        li [ class "flex items-center gap-2" ]
+                            [ avatar jid name |> Avatar.small |> Avatar.toHtml []
+                            , span [ class "min-w-0 truncate" ] [ text name ]
+                            , if name == Jid.readable phone then
+                                text ""
+
+                              else
+                                span [ class "ml-auto shrink-0 text-xs text-muted-foreground tabular-nums" ] [ text (Jid.readable phone) ]
+                            ]
+                    )
+                    group.members
+                )
+            ]
+        |> Card.footer [ class "gap-2" ]
+            [ Button.new
+                |> Button.text "Create group"
+                |> Button.startIcon (icon Phosphor.usersThree)
+                |> Button.small
+                |> Button.toHtml [ onClick ApprovedMessage ]
+            , Button.new
+                |> Button.text "Don't create"
                 |> Button.outline
                 |> Button.small
                 |> Button.toHtml [ onClick DeclinedMessage ]

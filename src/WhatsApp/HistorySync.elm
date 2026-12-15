@@ -1,6 +1,6 @@
 module WhatsApp.HistorySync exposing
     ( Queue, Job, Current(..), empty, wanted
-    , Item, items, batch
+    , Item, Chunk, read, batch
     )
 
 {-| History sync: after linking, the phone sends our chats in chunks, each
@@ -12,7 +12,7 @@ Chunks are handled one at a time, in the order they arrive, and a chunk's
 messages are imported a batch at a time, so the page stays responsive.
 
 @docs Queue, Job, Current, empty, wanted
-@docs Item, items, batch
+@docs Item, Chunk, read, batch
 
 -}
 
@@ -51,12 +51,13 @@ empty =
 
 
 {-| Whether a chunk holds conversations to import: the initial bootstrap,
-recent and on-demand chunks. The full history is not asked for, and push
-names, status posts and non-blocking data have nowhere to go here.
+recent and on-demand chunks, or what people call themselves. The full history
+is not asked for, and status posts and non-blocking data have nowhere to go
+here.
 -}
 wanted : Message.History -> Bool
 wanted history =
-    List.member history.sync [ initialBootstrap, recent, onDemand ]
+    List.member history.sync [ initialBootstrap, recent, pushNames, onDemand ]
 
 
 initialBootstrap : Int
@@ -74,6 +75,11 @@ recent =
     3
 
 
+pushNames : Int
+pushNames =
+    4
+
+
 onDemand : Int
 onDemand =
     6
@@ -85,13 +91,20 @@ type alias Item =
     { entry : Chat.Entry, media : Maybe Message.MediaMessage }
 
 
+{-| What a chunk brings: messages, the phone numbers of LIDs, and what people
+call themselves and groups are called, by JID.
+-}
+type alias Chunk =
+    { items : List Item, numbers : List ( String, String ), names : List ( String, String ) }
+
+
 {-| Inflates and decodes a chunk and reads its conversations: each message
 with a chat, an id and something to show becomes an entry. `me` is our JID,
 the sender of our own messages. Incoming messages are named after the
 sender's push name, or in a direct chat, the name the chat has on the phone.
 -}
-items : String -> Bytes.Bytes -> Result String (List Item)
-items me compressed =
+read : String -> Bytes.Bytes -> Result String Chunk
+read me compressed =
     case Flate.inflateZlib compressed of
         Nothing ->
             Err "the history chunk does not inflate"
@@ -103,10 +116,17 @@ items me compressed =
 
                 Just sync ->
                     if List.member sync.sync [ initialBootstrap, full, recent, onDemand ] then
-                        Ok (List.concatMap (conversationItems me) (List.reverse sync.conversations))
+                        Ok
+                            { items = List.concatMap (conversationItems me) (List.reverse sync.conversations)
+                            , numbers = sync.numbers ++ List.concatMap conversationNumbers sync.conversations
+                            , names = List.filterMap groupName sync.conversations
+                            }
+
+                    else if sync.sync == pushNames then
+                        Ok { items = [], numbers = sync.numbers, names = sync.names }
 
                     else
-                        Ok []
+                        Ok { items = [], numbers = [], names = [] }
 
 
 {-| The next batch to import (robotina stores 500 messages at a time) and
@@ -115,6 +135,22 @@ what is left.
 batch : List Item -> ( List Item, List Item )
 batch remaining =
     ( List.take 500 remaining, List.drop 500 remaining )
+
+
+conversationNumbers : Conversation -> List ( String, String )
+conversationNumbers conversation =
+    List.filterMap (Maybe.andThen (Jid.numbered conversation.id)) [ conversation.phone, conversation.lid ]
+
+
+{-| The other names come with the messages.
+-}
+groupName : Conversation -> Maybe ( String, String )
+groupName conversation =
+    if Jid.isGroup conversation.id then
+        Maybe.map (Tuple.pair conversation.id) conversation.name
+
+    else
+        Nothing
 
 
 conversationItems : String -> Conversation -> List Item
@@ -196,11 +232,11 @@ conversationItems me conversation =
 
 
 type alias HistorySync =
-    { sync : Int, conversations : List Conversation }
+    { sync : Int, conversations : List Conversation, numbers : List ( String, String ), names : List ( String, String ) }
 
 
 type alias Conversation =
-    { id : String, messages : List WebMessage, name : Maybe String }
+    { id : String, messages : List WebMessage, name : Maybe String, phone : Maybe String, lid : Maybe String }
 
 
 {-| A `WebMessageInfo`: its key, content (decoded when used) and timestamp.
@@ -221,22 +257,40 @@ quadratic) and reversed where they are read.
 -}
 historySync : Decode.Decoder HistorySync
 historySync =
-    Decode.message { sync = 0, conversations = [] }
+    let
+        mapping =
+            Decode.message { phone = "", lid = "" }
+                [ Decode.optional 1 Decode.string (\v r -> { r | phone = v })
+                , Decode.optional 2 Decode.string (\v r -> { r | lid = v })
+                ]
+                |> Decode.map (\r -> Jid.numbered r.lid r.phone)
+
+        pushName =
+            Decode.message ( "", "" )
+                [ Decode.optional 1 Decode.string (\v -> Tuple.mapFirst (always v))
+                , Decode.optional 2 Decode.string (\v -> Tuple.mapSecond (always v))
+                ]
+    in
+    Decode.message { sync = 0, conversations = [], numbers = [], names = [] }
         [ Decode.optional 1 Decode.int32 (\v r -> { r | sync = v })
         , Decode.repeated 2 conversationDecoder (\_ -> []) (\v r -> { r | conversations = v ++ r.conversations })
+        , Decode.repeated 7 pushName (\_ -> []) (\v r -> { r | names = v ++ r.names })
+        , Decode.repeated 15 mapping (\_ -> []) (\v r -> { r | numbers = List.filterMap identity v ++ r.numbers })
         ]
 
 
 conversationDecoder : Decode.Decoder Conversation
 conversationDecoder =
-    Decode.message { id = "", messages = [], name = Nothing, displayName = Nothing, username = Nothing }
+    Decode.message { id = "", messages = [], name = Nothing, displayName = Nothing, username = Nothing, phone = Nothing, lid = Nothing }
         [ Decode.optional 1 Decode.string (\v r -> { r | id = v })
         , Decode.repeated 2 historySyncMsg (\_ -> []) (\v r -> { r | messages = v ++ r.messages })
         , Decode.optional 13 (Decode.map nonEmpty Decode.string) (\v r -> { r | name = v })
         , Decode.optional 38 (Decode.map nonEmpty Decode.string) (\v r -> { r | displayName = v })
+        , Decode.optional 39 (Decode.map nonEmpty Decode.string) (\v r -> { r | phone = v })
+        , Decode.optional 42 (Decode.map nonEmpty Decode.string) (\v r -> { r | lid = v })
         , Decode.optional 43 (Decode.map nonEmpty Decode.string) (\v r -> { r | username = v })
         ]
-        |> Decode.map (\r -> { id = r.id, messages = r.messages, name = orElse r.displayName (orElse r.name r.username) })
+        |> Decode.map (\r -> { id = r.id, messages = r.messages, name = orElse r.displayName (orElse r.name r.username), phone = r.phone, lid = r.lid })
 
 
 {-| A `HistorySyncMsg`: the `WebMessageInfo` in field 1.

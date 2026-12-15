@@ -1,6 +1,6 @@
 module WhatsApp.Messages exposing
     ( Store, Me, load, preKey, addPreKeys, clear, address
-    , Received, receive, text
+    , Received, receive, numbers, text
     , Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
     , membersQuery, recipients, encryptGroup, rekey
     , peer
@@ -11,7 +11,7 @@ encrypting what we send, as pure steps. The client chains them with its
 queries.
 
 @docs Store, Me, load, preKey, addPreKeys, clear, address
-@docs Received, receive, text
+@docs Received, receive, numbers, text
 @docs Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
 @docs membersQuery, recipients, encryptGroup, rekey
 @docs peer
@@ -199,7 +199,7 @@ address jid =
 
 {-| What a `<message>` stanza amounts to: the entry to show (if it says
 something) and its media, or the change it makes to an earlier one (a
-reaction, an edit, a revoke), a history-sync chunk and the app-state keys our
+reaction, an edit, a revoke, a vote), a history-sync chunk and the app-state keys our
 own phone shared in it, whether any part decrypted, the receipt to send, and
 the changed keys.
 -}
@@ -286,7 +286,7 @@ receive me node drbg store =
                                                 Nothing
                                     }
                                 )
-                    , change = change me r chat message.body
+                    , change = change me node r chat message.body
                     , media =
                         case message.body of
                             Message.Media m ->
@@ -352,6 +352,27 @@ route me node from =
 
         Nothing ->
             Nothing
+
+
+{-| The LIDs a `<message>` names with their phone numbers: its author, and
+whom one of our own went to.
+-}
+numbers : BinaryNode.Node -> List ( String, String )
+numbers node =
+    let
+        attr name =
+            BinaryNode.attr name node
+
+        pairs jid names =
+            List.filterMap (\name -> Maybe.map2 Jid.numbered jid (attr name) |> Maybe.andThen identity) names
+    in
+    case attr "participant" of
+        Just author ->
+            pairs (Just author) [ "participant_pn", "participant_lid" ]
+
+        Nothing ->
+            pairs (attr "from") [ "sender_pn", "sender_lid" ]
+                ++ pairs (attr "recipient") [ "peer_recipient_pn", "peer_recipient_lid" ]
 
 
 sameUser : String -> String -> Bool
@@ -496,7 +517,7 @@ withMessage addr plaintext parts =
 
 {-| What to show for a message body; `Nothing` for what isn't shown (protocol
 messages, sender key handovers) and for what changes an earlier message
-(reactions, edits, revokes).
+(reactions, edits, revokes, votes).
 -}
 text : Message.Body -> Maybe String
 text body =
@@ -520,6 +541,9 @@ text body =
             Nothing
 
         Message.Revoke _ ->
+            Nothing
+
+        Message.Vote _ ->
             Nothing
 
         Message.Unsupported ->
@@ -550,20 +574,34 @@ duration seconds =
         unit 1 "second"
 
 
-{-| What a reaction, edit or revoke does to the message its key names in
+{-| What a reaction, edit, revoke or vote does to the message its key names in
 `chat`, by the stanza's author.
 -}
-change : Me -> Route -> String -> Message.Body -> Maybe Change.Change
-change me r chat body =
+change : Me -> BinaryNode.Node -> Route -> String -> Message.Body -> Maybe Change.Change
+change me node r chat body =
     let
-        by =
-            (if r.fromMe then
-                me.account.jid
+        user jid =
+            Jid.parse jid |> Maybe.map Jid.user |> Maybe.withDefault jid
 
-             else
-                r.author
-            )
-                |> (\jid -> Jid.parse jid |> Maybe.map Jid.user |> Maybe.withDefault jid)
+        by =
+            user
+                (if r.fromMe then
+                    me.account.jid
+
+                 else
+                    r.author
+                )
+
+        mine =
+            List.filterMap (Maybe.map user) [ Just me.account.jid, me.account.lid ]
+
+        -- The author by number and by LID: the stanza names them both ways.
+        names =
+            if r.fromMe then
+                mine
+
+            else
+                by :: List.filterMap (\name -> BinaryNode.attr name node |> Maybe.map user) [ "participant_pn", "participant_lid", "sender_pn", "sender_lid" ]
 
         on key action =
             Just { chat = chat, id = key.id, by = by, fromMe = r.fromMe, action = action }
@@ -577,6 +615,11 @@ change me r chat body =
 
         Message.Revoke key ->
             on key Change.Revoke
+
+        Message.Vote vote ->
+            on vote.key (Change.Vote { name = BinaryNode.attr "notify" node, creators = mine, voters = names, payload = vote.payload, iv = vote.iv })
+                -- One vote each, and contacts are known by number.
+                |> Maybe.map (\voted -> { voted | by = List.filter (String.endsWith ("@" ++ Jid.server)) names |> List.head |> Maybe.withDefault by })
 
         _ ->
             Nothing
@@ -851,7 +894,7 @@ encrypt me outgoing targets drbg store =
     { stanza =
         { tag = "message"
         , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ) ] ++ outgoing.message.attrs
-        , content = BinaryNode.Nodes ({ tag = "participants", attrs = [], content = BinaryNode.Nodes fanned.nodes } :: fanned.identity)
+        , content = BinaryNode.Nodes ({ tag = "participants", attrs = [], content = BinaryNode.Nodes fanned.nodes } :: fanned.identity ++ meta outgoing)
         }
     , store = fanned.store
     , drbg = fanned.drbg
@@ -929,12 +972,24 @@ encryptGroup me addressing outgoing targets drbg store =
                             [ { tag = "participants", attrs = [], content = BinaryNode.Nodes fanned.nodes } ]
                        )
                     ++ fanned.identity
+                    ++ meta outgoing
                 )
         }
     , store = { final | mine = Dict.insert group advanced final.mine, holders = Dict.insert group holders final.holders }
     , drbg = fanned.drbg
     , saves = fanned.saves ++ [ saveMine group advanced, saveHolders group holders ]
     }
+
+
+{-| What the server has to know about a message it can't read.
+-}
+meta : Outgoing -> List BinaryNode.Node
+meta outgoing =
+    if List.isEmpty outgoing.message.meta then
+        []
+
+    else
+        [ { tag = "meta", attrs = outgoing.message.meta, content = BinaryNode.Empty } ]
 
 
 {-| Forgets our sender key for a group and who holds it: someone left, so

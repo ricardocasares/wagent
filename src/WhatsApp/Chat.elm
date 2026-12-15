@@ -1,5 +1,5 @@
 module WhatsApp.Chat exposing
-    ( Chats, Entry, Kind(..), Status(..), Summary, Quote, Revision(..)
+    ( Chats, Entry, Kind(..), Vote, Status(..), Summary, Quote, Revision(..)
     , empty, insert, remove, summaries, messages, timer
     , key, encode, decoder, statusToString
     , get, advance, unread
@@ -7,16 +7,18 @@ module WhatsApp.Chat exposing
 
 {-| The messages this device has seen, by chat.
 
-@docs Chats, Entry, Kind, Status, Summary, Quote, Revision
+@docs Chats, Entry, Kind, Vote, Status, Summary, Quote, Revision
 @docs empty, insert, remove, summaries, messages, timer
 @docs key, encode, decoder, statusToString
 @docs get, advance, unread
 
 -}
 
+import Base64
 import Dict
 import Json.Decode as Decode
 import Json.Encode as Encode
+import WhatsApp.Message as Message
 
 
 type alias Chats =
@@ -46,12 +48,20 @@ type alias Entry =
     }
 
 
-{-| Something someone said, or a line about the chat itself (a group's
+{-| Something someone said, a poll (the entry's text is its question) with the
+votes so far by voter's user JID, or a line about the chat itself (a group's
 subject changed, someone joined).
 -}
 type Kind
     = Said
+    | Poll Message.Poll (Dict.Dict String Vote)
     | Info
+
+
+{-| The voter's push name, and the options they picked.
+-}
+type alias Vote =
+    { name : Maybe String, options : List String }
 
 
 {-| How far a message got, as WhatsApp counts it. Ours go `Pending` (not yet
@@ -236,6 +246,9 @@ encode entry =
                     Said ->
                         []
 
+                    Poll poll votes ->
+                        [ ( "kind", Encode.string "poll" ), ( "poll", encodePoll poll ), ( "votes", Encode.dict identity encodeVote votes ) ]
+
                     Info ->
                         [ ( "kind", Encode.string "info" ) ]
                )
@@ -260,6 +273,40 @@ encode entry =
         )
 
 
+encodePoll : Message.Poll -> Encode.Value
+encodePoll poll =
+    Encode.object
+        [ ( "options", Encode.list Encode.string poll.options )
+        , ( "multiple", Encode.bool poll.multiple )
+        , ( "secret", Encode.string (Base64.fromBytes poll.secret) )
+        ]
+
+
+pollDecoder : Decode.Decoder Message.Poll
+pollDecoder =
+    Decode.map3 Message.Poll
+        (Decode.field "options" (Decode.list Decode.string))
+        (Decode.field "multiple" Decode.bool)
+        (Decode.field "secret" Decode.string
+            |> Decode.andThen (Base64.toBytes >> Maybe.map Decode.succeed >> Maybe.withDefault (Decode.fail "a poll's secret isn't base64"))
+        )
+
+
+encodeVote : Vote -> Encode.Value
+encodeVote vote =
+    Encode.object
+        (( "options", Encode.list Encode.string vote.options )
+            :: (vote.name |> Maybe.map (\n -> [ ( "name", Encode.string n ) ]) |> Maybe.withDefault [])
+        )
+
+
+voteDecoder : Decode.Decoder Vote
+voteDecoder =
+    Decode.map2 Vote
+        (Decode.maybe (Decode.field "name" Decode.string))
+        (Decode.field "options" (Decode.list Decode.string))
+
+
 encodeQuote : Quote -> Encode.Value
 encodeQuote quote =
     Encode.object
@@ -273,7 +320,8 @@ encodeQuote quote =
 
 {-| Entries stored before kinds were kept are things said; before statuses
 were kept, ours count as sent and theirs as read; before replies, reactions
-and edits existed, plain originals.
+and edits existed, plain originals; and polls from before votes were, polls
+without any.
 -}
 decoder : Decode.Decoder Entry
 decoder =
@@ -292,6 +340,11 @@ decoder =
                         case kind of
                             Nothing ->
                                 Decode.succeed Said
+
+                            Just "poll" ->
+                                Decode.map2 Poll
+                                    (Decode.field "poll" pollDecoder)
+                                    (Decode.oneOf [ Decode.field "votes" (Decode.dict voteDecoder), Decode.succeed Dict.empty ])
 
                             Just "info" ->
                                 Decode.succeed Info

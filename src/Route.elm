@@ -25,7 +25,7 @@ parser =
     Parser.oneOf
         [ Parser.map Home Parser.top
         , Parser.map About (Parser.s "about")
-        , Parser.map Ollama (Parser.s "ollama")
+        , Parser.map Ollama (Parser.s "chat")
         , Parser.map Decide (Parser.s "decide")
         ]
 
@@ -45,7 +45,7 @@ toPath route =
             "/about"
 
         Ollama ->
-            "/ollama"
+            "/chat"
 
         Decide ->
             "/decide"

@@ -64,6 +64,26 @@ suite =
             \() ->
                 Json.Decode.decodeValue Chat.decoder (Chat.encode { entry | kind = Chat.Info })
                     |> Expect.equal (Ok { entry | kind = Chat.Info })
+        , Test.test "a poll stored before votes were kept has none" <|
+            \() ->
+                case Json.Decode.decodeString Chat.decoder """{"chat":"1@s.whatsapp.net","id":"A","sender":"2@s.whatsapp.net","fromMe":true,"timestamp":1,"text":"Dinner?","status":"Sent","kind":"poll","poll":{"options":["a","b"],"multiple":false,"secret":"Cgs="}}""" |> Result.map .kind of
+                    Ok (Chat.Poll _ votes) ->
+                        Expect.equal Dict.empty votes
+
+                    other ->
+                        Expect.fail (Debug.toString other)
+        , Test.test "a poll round-trips with its answers, secret and votes" <|
+            \() ->
+                let
+                    votes =
+                        Dict.fromList [ ( "1@s.whatsapp.net", { name = Just "Ana", options = [ "Yes" ] } ), ( "2@lid", { name = Nothing, options = [ "Yes", "No" ] } ) ]
+                in
+                case Json.Decode.decodeValue Chat.decoder (Chat.encode { entry | kind = Chat.Poll { options = [ "Yes", "No" ], multiple = True, secret = Hex.toBytes "0a0b" } votes }) |> Result.map .kind of
+                    Ok (Chat.Poll poll counted) ->
+                        ( ( poll.options, poll.multiple ), Hex.fromBytes poll.secret, counted ) |> Expect.equal ( ( [ "Yes", "No" ], True ), "0a0b", votes )
+
+                    other ->
+                        Expect.fail (Debug.toString other)
         , Test.test "an entry stored without a status counts as sent (ours) or read (theirs)" <|
             \() ->
                 [ False, True ]

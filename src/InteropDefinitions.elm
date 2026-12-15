@@ -29,7 +29,7 @@ interop =
 
 type FromElm
     = ReadLocalStorage String
-    | WriteLocalStorage { key : String, value : String }
+    | WriteLocalStorage { key : String, value : Maybe String } -- `Nothing` deletes it
     | OpenSocket { url : String }
     | SendSocket { socket : Json.Decode.Value, frames : List Bytes.Bytes }
     | CloseSocket Json.Decode.Value
@@ -84,7 +84,7 @@ fromElm =
         |> TsEncode.variantTagged "WriteLocalStorage"
             (TsEncode.object
                 [ TsEncode.required "key" .key TsEncode.string
-                , TsEncode.required "value" .value TsEncode.string
+                , TsEncode.required "value" .value (TsEncode.maybe TsEncode.string)
                 ]
             )
         |> TsEncode.variantTagged "OpenSocket"

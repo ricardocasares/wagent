@@ -4,6 +4,8 @@ module FakeWhatsApp exposing
     , addMember
     , anaJid
     , bobJid
+    , carlaJid
+    , carlaLid
     , config
     , connect
     , contactForgets
@@ -28,6 +30,7 @@ module FakeWhatsApp exposing
     , leaves
     , media
     , memberSends
+    , memberSendsMessage
     , messages
     , new
     , phoneChanges
@@ -35,6 +38,7 @@ module FakeWhatsApp exposing
     , phoneJid
     , phoneSendsHistory
     , phoneSharesKey
+    , polls
     , preKeys
     , published
     , receive
@@ -44,6 +48,7 @@ module FakeWhatsApp exposing
     , renameGroup
     , rotateKey
     , scanQr
+    , sends
     , serverCountsPreKeys
     , servesSnapshots
     , syncRequests
@@ -147,6 +152,7 @@ type alias Party =
     , failures : Dict.Dict String Int
     , outbox : Dict.Dict String String
     , got : List Message.Message
+    , plain : List Bytes.Bytes
     }
 
 
@@ -205,7 +211,7 @@ new =
                 , nextId = 1
                 , bundle = Nothing
                 , oneTime = []
-                , parties = Dict.fromList [ ( anaJid, party 21 "Ana" ), ( ownerJid, party 22 "Me" ), ( ownerLid, party 22 "Me" ), ( bobJid, party 23 "Bob" ) ]
+                , parties = Dict.fromList [ ( anaJid, party 21 "Ana" ), ( ownerJid, party 22 "Me" ), ( ownerLid, party 22 "Me" ), ( bobJid, party 23 "Bob" ), ( carlaLid, party 24 "Carla" ) ]
                 , group = { subject = "Weekend plans", members = [ anaJid, bobJid, ownerJid ] }
                 , clock = 1765700000
                 , refuse = False
@@ -232,7 +238,7 @@ party n name =
     in
     case Creds.generate drbg0 |> Maybe.andThen (\( c, d ) -> Creds.keyPair d |> Maybe.map (\( k, d2 ) -> ( c, k, d2 ))) of
         Just ( c, k, d ) ->
-            { name = name, creds = c, preKey = k, session = Nothing, drbg = d, inbox = [], senderKey = Nothing, clientKey = Nothing, keys = False, failures = Dict.empty, outbox = Dict.empty, got = [] }
+            { name = name, creds = c, preKey = k, session = Nothing, drbg = d, inbox = [], senderKey = Nothing, clientKey = Nothing, keys = False, failures = Dict.empty, outbox = Dict.empty, got = [], plain = [] }
 
         Nothing ->
             Debug.todo "party keys"
@@ -560,6 +566,30 @@ respond node ((Server model) as server) =
 
         ( "iq", Just "w:sync:app:state", _ ) ->
             appStateQuery node server
+
+        ( "iq", Just "w:g2", Just "create" ) ->
+            if model.refuse then
+                -- never answers
+                ( Server { model | refuse = False }, [] )
+
+            else
+                createGroup id node server
+
+        ( "iq", Just "w:g2", Just "participating" ) ->
+            -- of the groups in `history`, we are still in one
+            result
+                [ { tag = "groups"
+                  , attrs = []
+                  , content =
+                        nodes
+                            [ { tag = "group"
+                              , attrs = [ ( "id", "120363000000000000" ), ( "subject", "Family 2.0" ), ( "creator", anaJid ) ]
+                              , content = nodes [ { tag = "participant", attrs = [ ( "jid", anaJid ) ], content = BinaryNode.Empty } ]
+                              }
+                            ]
+                  }
+                ]
+                server
 
         ( "iq", Just "w:g2", _ ) ->
             sendNode
@@ -1048,7 +1078,7 @@ delivered node (Server model) =
                                     Ok d ->
                                         case Message.unpad d.plaintext |> Maybe.andThen Message.decode of
                                             Just decoded ->
-                                                ( Dict.insert jid (took messageId decoded.destination decoded { p | session = Just d.session, drbg = d.drbg }) acc, lost )
+                                                ( Dict.insert jid (took messageId decoded.destination decoded { p | session = Just d.session, drbg = d.drbg, plain = d.plaintext :: p.plain }) acc, lost )
 
                                             Nothing ->
                                                 ( acc, lost )
@@ -1098,7 +1128,7 @@ delivered node (Server model) =
                                         Ok ( plaintext, next ) ->
                                             case Message.unpad plaintext |> Maybe.andThen Message.decode of
                                                 Just decoded ->
-                                                    Dict.insert member (took messageId (Just groupJid) decoded { p | clientKey = Just next }) acc
+                                                    Dict.insert member (took messageId (Just groupJid) decoded { p | clientKey = Just next, plain = plaintext :: p.plain }) acc
 
                                                 Nothing ->
                                                     acc
@@ -1170,7 +1200,14 @@ the key itself for our client the first time (over their 1:1 session, a
 delivers them.
 -}
 memberSends : String -> String -> Server -> ( Server, List Output )
-memberSends member said ((Server model) as server) =
+memberSends member said =
+    memberSendsMessage member (Message.text said)
+
+
+{-| A member sends the group any encoded `Message`.
+-}
+memberSendsMessage : String -> Bytes.Bytes -> Server -> ( Server, List Output )
+memberSendsMessage member plaintext ((Server model) as server) =
     case Dict.get member model.parties of
         Just p ->
             let
@@ -1190,7 +1227,7 @@ memberSends member said ((Server model) as server) =
                     Drbg.bytes 1 drbg1
 
                 ( ciphertext, advanced, drbg3 ) =
-                    SenderKey.encrypt (Message.pad (firstByte random) (Message.text said)) drbg2 key
+                    SenderKey.encrypt (Message.pad (firstByte random) plaintext) drbg2 key
 
                 sealed =
                     case handover of
@@ -1268,6 +1305,79 @@ sealFor jid p plaintext model =
                 , { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext }
                 )
             )
+
+
+{-| Our client creates a group: it gets the group, then a notification about
+it. Strangers (who aren't in `parties`) only join by invitation, a name of
+more than 100 characters is not acceptable, and a LID without its phone number
+is a bad request.
+-}
+createGroup : String -> BinaryNode.Node -> Server -> ( Server, List Output )
+createGroup id node (Server model) =
+    let
+        create =
+            BinaryNode.child "create" node
+
+        subject =
+            create |> Maybe.andThen (BinaryNode.attr "subject") |> Maybe.withDefault ""
+
+        clock =
+            model.clock + 60
+
+        wanted =
+            create |> Maybe.map (BinaryNode.children "participant") |> Maybe.withDefault []
+
+        numberless =
+            List.any (\p -> (BinaryNode.attr "jid" p |> Maybe.map (String.endsWith "@lid")) == Just True && BinaryNode.attr "phone_number" p == Nothing) wanted
+
+        refusal code text =
+            together [ answer "error" [ { tag = "error", attrs = [ ( "code", code ), ( "text", text ) ], content = BinaryNode.Empty } ] ] (Server model)
+
+        member attrs =
+            let
+                jid =
+                    Dict.fromList attrs |> Dict.get "jid" |> Maybe.withDefault ""
+            in
+            { tag = "participant"
+            , attrs =
+                attrs
+                    ++ (if jid == ownerJid then
+                            [ ( "type", "superadmin" ) ]
+
+                        else if Dict.member jid model.parties then
+                            []
+
+                        else
+                            [ ( "error", "403" ) ]
+                       )
+            , content = BinaryNode.Empty
+            }
+
+        group =
+            { tag = "group"
+            , attrs = [ ( "id", "120363000000000002" ), ( "subject", subject ), ( "creator", ownerJid ), ( "creation", String.fromInt clock ), ( "addressing_mode", "pn" ) ]
+            , content = nodes (List.map member ([ ( "jid", ownerJid ) ] :: List.map .attrs wanted))
+            }
+
+        answer kind children =
+            \_ -> { tag = "iq", attrs = [ ( "from", "@g.us" ), ( "type", kind ), ( "id", id ) ], content = nodes children }
+    in
+    if numberless then
+        refusal "400" "bad-request"
+
+    else if BinaryNode.attr "to" node /= Just "@g.us" || String.length subject > 100 then
+        refusal "406" "not-acceptable"
+
+    else
+        together
+            [ answer "result" [ group ]
+            , \notification ->
+                { tag = "notification"
+                , attrs = [ ( "from", "120363000000000002@g.us" ), ( "id", notification ), ( "participant", ownerJid ), ( "t", String.fromInt clock ), ( "type", "w:gp2" ) ]
+                , content = nodes [ { tag = "create", attrs = [ ( "type", "new" ) ], content = nodes [ group ] } ]
+                }
+            ]
+            (Server { model | clock = clock })
 
 
 {-| Ana, the group's admin, renames it.
@@ -1567,6 +1677,43 @@ media jid (Server model) =
             )
 
 
+{-| The polls someone got from our client, oldest first. `selectable` is how
+many options they can pick, 0 for any number; `secret` is in base64.
+-}
+polls : String -> Server -> List { question : String, options : List String, selectable : Int, secret : Maybe String }
+polls jid (Server model) =
+    let
+        option =
+            Protobuf.Decode.message "" [ Protobuf.Decode.optional 1 Protobuf.Decode.string always ]
+
+        poll =
+            Protobuf.Decode.message { question = "", options = [], selectable = -1, secret = Nothing }
+                [ Protobuf.Decode.optional 2 Protobuf.Decode.string (\v p -> { p | question = v })
+                , Protobuf.Decode.repeated 3 option .options (\v p -> { p | options = v })
+                , Protobuf.Decode.optional 4 Protobuf.Decode.uint32 (\v p -> { p | selectable = v })
+                ]
+
+        context =
+            Protobuf.Decode.message Nothing [ Protobuf.Decode.optional 3 (Protobuf.Decode.map (Base64.fromBytes >> Just) Protobuf.Decode.bytes) always ]
+
+        content =
+            Protobuf.Decode.message { poll = Nothing, secret = Nothing }
+                [ Protobuf.Decode.optional 35 context (\v m -> { m | secret = v })
+                , Protobuf.Decode.optional 49 poll (\v m -> { m | poll = Just v })
+                , Protobuf.Decode.optional 64 poll (\v m -> { m | poll = Just v })
+                ]
+    in
+    Dict.get jid model.parties
+        |> Maybe.map .plain
+        |> Maybe.withDefault []
+        |> List.reverse
+        |> List.filterMap
+            (Message.unpad
+                >> Maybe.andThen (Protobuf.Decode.decode content)
+                >> Maybe.andThen (\m -> Maybe.map (\p -> { p | secret = m.secret }) m.poll)
+            )
+
+
 {-| The CDN lets every file expire.
 -}
 forgetMedia : Server -> Server
@@ -1709,6 +1856,18 @@ the one it writes with.
 appKey : { id : Bytes.Bytes, data : Bytes.Bytes }
 appKey =
     { id = bytes [ 1, 2, 3 ], data = bytes (List.range 0x30 0x4F) }
+
+
+{-| Carla writes from her LID; her phone number is `carlaJid`.
+-}
+carlaLid : String
+carlaLid =
+    "55501@lid"
+
+
+carlaJid : String
+carlaJid =
+    "4915550003@s.whatsapp.net"
 
 
 ownerLid : String

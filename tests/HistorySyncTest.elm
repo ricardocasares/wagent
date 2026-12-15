@@ -17,8 +17,8 @@ suite =
     Test.describe "WhatsApp.HistorySync"
         [ Test.test "reads robotina's bootstrap chunk: Bob's chat and his message" <|
             \() ->
-                HistorySync.items "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
-                    |> Result.map (List.map (\item -> ( item.entry, item.media )))
+                HistorySync.read "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
+                    |> Result.map (.items >> List.map (\item -> ( item.entry, item.media )))
                     |> Expect.equal
                         (Ok
                             [ ( { chat = "5511999998888@s.whatsapp.net"
@@ -39,17 +39,27 @@ suite =
                               )
                             ]
                         )
+        , Test.test "reads the phone number of a chat's LID" <|
+            \() ->
+                HistorySync.read "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
+                    |> Result.map .numbers
+                    |> Expect.equal (Ok [ ( "98765432109876@lid", "5511999998888@s.whatsapp.net" ) ])
+        , Test.test "reads what people call themselves from a PUSH_NAME chunk" <|
+            \() ->
+                HistorySync.read "15551234567:7@s.whatsapp.net" (Hex.toBytes pushNameChunkZlib)
+                    |> Result.map (.names >> List.sort)
+                    |> Expect.equal (Ok [ ( "5511999998888@s.whatsapp.net", "Bob" ), ( "98765432109876@lid", "R2D2" ) ])
         , Test.test "an empty chunk has nothing to import" <|
             \() ->
-                HistorySync.items "me@s.whatsapp.net" (Hex.toBytes "789c030000000001")
-                    |> Expect.equal (Ok [])
+                HistorySync.read "me@s.whatsapp.net" (Hex.toBytes "789c030000000001")
+                    |> Expect.equal (Ok { items = [], numbers = [], names = [] })
         , Test.test "a chunk that inflates to something else fails" <|
             \() ->
-                HistorySync.items "me@s.whatsapp.net" (Hex.toBytes "789c63070000080008")
+                HistorySync.read "me@s.whatsapp.net" (Hex.toBytes "789c63070000080008")
                     |> Expect.equal (Err "the history chunk is not a HistorySync")
         , Test.test "a chunk that doesn't inflate fails" <|
             \() ->
-                HistorySync.items "me@s.whatsapp.net" (Hex.toBytes "0102030405")
+                HistorySync.read "me@s.whatsapp.net" (Hex.toBytes "0102030405")
                     |> Expect.equal (Err "the history chunk does not inflate")
         , Test.test "chunks import 500 messages at a time" <|
             \() ->
@@ -68,3 +78,11 @@ message, "history message 51" at 1700000051.
 bootstrapChunkZlib : String
 bootstrapChunkZlib =
     "789c139acbc825636a6a68680902161616160ec57ae5198925c58905057a79a92542d15ce15c5af8d50830487118bb3a193819181b0b89700965641697e417552ae4a6161727a6a72a981a4a6c7e747e159b02f32c462ee7fcbc92c4e41205534301460db0b0016316b3537ed22526214b0b733353136323430310cb2127334583d180070081192dd3"
+
+
+{-| A `PUSH_NAME` chunk (`syncType` 4) with two `pushnames`, encoded by hand
+and compressed with Python's zlib.
+-}
+pushNameChunkZlib : String
+pushNameChunkZlib =
+    "789ce360b152e69231353534b404010b207028d62bcf482c294e2c28d0cb4b2d116276ca4fb292e212b2b4303733353136323400b11c7232538458828c5c8c0018691023"

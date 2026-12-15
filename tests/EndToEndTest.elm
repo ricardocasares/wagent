@@ -12,6 +12,7 @@ import Browser.Dom
 import Browser.Events
 import Bytes
 import Bytes.Encode
+import Crypto
 import Dict
 import Expect
 import FakeWhatsApp
@@ -344,6 +345,29 @@ suite =
                         , \run -> Dict.keys run.world.db |> List.filter (String.startsWith "message:120363000000000000@g.us:") |> List.length |> Expect.equal 520
                         , reload >> openChat "Bob" >> expectView [ Selector.text "are you coming?" ]
                         ]
+        , Test.test "a group from the history goes by the phone's name for it, then by its subject" <|
+            \() ->
+                let
+                    imported =
+                        linked |> phoneSendsHistory history
+
+                    -- stored before the names in the history were kept
+                    older =
+                        let
+                            world =
+                                imported.world
+                        in
+                        { imported | world = { world | db = Dict.filter (\key _ -> not (String.startsWith "name:" key)) world.db } }
+
+                    group name run =
+                        ProgramTest.expectView (Query.find [ Selector.id "chats" ] >> Query.has [ Selector.exactText name ]) run.test
+                in
+                Expect.all
+                    [ \() -> imported |> group "Family"
+                    , \() -> older |> reload |> group "Family 2.0"
+                    , \() -> older |> reload |> reload |> Expect.all [ group "Family 2.0", metadataQueries >> Expect.equal [ "@g.us" ] ]
+                    ]
+                    ()
         , Test.test "links with a pairing code typed on the phone instead of a QR" <|
             \() ->
                 fresh
@@ -568,6 +592,264 @@ tools =
                     |> clickButton "Send message"
                     |> errors
                     |> Expect.equal [ "Not sent: WhatsApp isn't connected." ]
+        , Test.test "a poll the model writes is shown with its options, and waits for our approval" <|
+            \() ->
+                polled
+                    |> Expect.all
+                        [ expectView [ Selector.text "Send this to Ana?" ]
+                        , expectView [ Selector.id "proposal", Selector.containing [ Selector.text "Dinner?" ], Selector.containing [ Selector.text "Pizza" ], Selector.containing [ Selector.text "Sushi" ], Selector.containing [ Selector.text "Select one" ] ]
+                        , anaPolls >> Expect.equal []
+                        , clickButton "Don't send" >> Expect.all [ anaPolls >> Expect.equal [], errors >> Expect.equal [ "Not sent: declined." ], expectView [ Selector.text "Not sent: declined." ] ]
+                        ]
+        , Test.test "an approved poll reaches the contact, stays in the chat, and the model hears so" <|
+            \() ->
+                polled
+                    |> clickButton "Send message"
+                    |> Expect.all
+                        [ anaPolls >> Expect.equal [ ( "Dinner?", [ "Pizza", "Sushi" ], 1 ) ]
+                        , secrets >> List.map (Base64.toBytes >> Maybe.map Bytes.width) >> Expect.equal [ Just 32 ]
+                        , sentNodes "message" [ ( "type", "poll" ) ] >> List.map (childNodes >> List.filter (.tag >> (==) "meta") >> List.map .attrs) >> Expect.equal [ [ [ ( "polltype", "creation" ) ] ] ]
+                        , lookups >> Expect.equal [ Ok """{"result":"Sent to Ana."}""" ]
+                        , expectView [ Selector.text "Sent to Ana." ]
+                        , follow "Chats" "/" >> openChat "Ana" >> Expect.all [ expectInMessage "Dinner?" [ Selector.text "Pizza" ], expectInMessage "Dinner?" [ Selector.text "Select one" ] ]
+                        , reload >> openChat "Ana" >> expectInMessage "Dinner?" [ Selector.text "Sushi" ]
+                        ]
+        , Test.test "votes show in the chat with who cast them; a new vote replaces the last, an empty one takes it back" <|
+            \() ->
+                let
+                    sent =
+                        polled |> clickButton "Send message" |> follow "Chats" "/" |> openChat "Ana"
+
+                    votes options run =
+                        run |> fromServer (FakeWhatsApp.contactSendsMessage (ballot FakeWhatsApp.anaJid FakeWhatsApp.anaJid options run))
+                in
+                sent
+                    |> Expect.all
+                        [ tallies >> Expect.equal [ ( "Pizza", [], "0" ), ( "Sushi", [], "0" ) ]
+                        , votes [ "Sushi" ] >> tallies >> Expect.equal [ ( "Pizza", [], "0" ), ( "Sushi", [ "Ana" ], "1" ) ]
+                        , votes [ "Sushi" ] >> votes [ "Pizza" ] >> tallies >> Expect.equal [ ( "Pizza", [ "Ana" ], "1" ), ( "Sushi", [], "0" ) ]
+                        , votes [ "Sushi" ] >> votes [] >> tallies >> Expect.equal [ ( "Pizza", [], "0" ), ( "Sushi", [], "0" ) ]
+                        , votes [ "Sushi" ] >> reload >> openChat "Ana" >> tallies >> Expect.equal [ ( "Pizza", [], "0" ), ( "Sushi", [ "Ana" ], "1" ) ]
+                        , votes [ "Sushi" ] >> expectInMessage "Dinner?" [ Selector.attribute (Html.Attributes.attribute "aria-valuetext" "1"), Selector.containing [ Selector.text "Ana" ] ]
+                        ]
+        , Test.test "a vote sealed under the voter's LID counts too, and one of somebody else's doesn't" <|
+            \() ->
+                let
+                    sent =
+                        polled |> clickButton "Send message"
+                in
+                [ "111@lid", FakeWhatsApp.bobJid ]
+                    |> List.map (\voter -> sent |> fromServer (FakeWhatsApp.sends FakeWhatsApp.anaJid [ ( "notify", "Ana" ), ( "sender_lid", "111@lid" ) ] (ballot voter FakeWhatsApp.anaJid [ "Sushi" ] sent)) |> tallies)
+                    |> Expect.equal [ [ ( "Pizza", [], "0" ), ( "Sushi", [ "Ana" ], "1" ) ], [ ( "Pizza", [], "0" ), ( "Sushi", [], "0" ) ] ]
+        , Test.test "a group's votes add up per option" <|
+            \() ->
+                let
+                    sent =
+                        linked
+                            |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hi")
+                            |> asking "?"
+                            |> calls "1" "send_poll" ("""{"chat":\"""" ++ FakeWhatsApp.groupJid ++ """","question":"Which days?","options":["Sat","Sun"],"multiple":true}""")
+                            |> clickButton "Send message"
+
+                    votes member options run =
+                        run |> fromServer (FakeWhatsApp.memberSendsMessage member (ballot member FakeWhatsApp.groupJid options run))
+                in
+                sent
+                    |> votes FakeWhatsApp.anaJid [ "Sat", "Sun" ]
+                    |> votes FakeWhatsApp.bobJid [ "Sun" ]
+                    |> tallies
+                    |> Expect.equal [ ( "Sat", [ "Ana" ], "1" ), ( "Sun", [ "Ana", "Bob" ], "2" ) ]
+        , Test.test "a poll with several answers goes to a whole group" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hi")
+                    |> asking "?"
+                    |> calls "1" "send_poll" ("""{"chat":\"""" ++ FakeWhatsApp.groupJid ++ """","question":"Which days?","options":["Sat","Sun"],"multiple":true}""")
+                    |> clickButton "Send message"
+                    |> (\run -> List.map (\jid -> FakeWhatsApp.polls jid run.world.server |> List.map (\p -> ( p.question, p.options, p.selectable ))) [ FakeWhatsApp.anaJid, FakeWhatsApp.bobJid ])
+                    |> Expect.equal [ [ ( "Which days?", [ "Sat", "Sun" ], 0 ) ], [ ( "Which days?", [ "Sat", "Sun" ], 0 ) ] ]
+        , Test.test "a device that couldn't read a poll gets the same one again" <|
+            \() ->
+                let
+                    sent =
+                        polled |> clickButton "Send message"
+                in
+                sent
+                    |> serverDoes (FakeWhatsApp.contactRetries { id = firstId sent, count = 1, keys = True })
+                    |> Expect.all
+                        [ anaPolls >> Expect.equal (List.repeat 2 ( "Dinner?", [ "Pizza", "Sushi" ], 1 ))
+                        , secrets >> Expect.equal (secrets sent ++ secrets sent)
+                        ]
+        , Test.test "the model reads a poll back with its options" <|
+            \() ->
+                polled
+                    |> clickButton "Send message"
+                    |> calls "2" "read_messages" """{"chat":"Ana","limit":1}"""
+                    |> asked
+                    |> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "messages" (Json.Decode.index 0 (Json.Decode.map2 Tuple.pair (Json.Decode.field "poll" Json.Decode.string) (Json.Decode.field "options" Json.Decode.string)))) >> Result.toMaybe)
+                    |> Expect.equal [ ( "Dinner?", "Pizza, Sushi" ) ]
+        , Test.test "the model sees a poll's votes, and whose they are" <|
+            \() ->
+                let
+                    sent =
+                        polled |> clickButton "Send message"
+
+                    option =
+                        Json.Decode.map3 (\name count voters -> ( name, count, voters ))
+                            (Json.Decode.field "option" Json.Decode.string)
+                            (Json.Decode.field "count" Json.Decode.int)
+                            (Json.Decode.field "voters" (Json.Decode.list Json.Decode.string))
+                in
+                sent
+                    |> fromServer (FakeWhatsApp.contactSendsMessage (ballot FakeWhatsApp.anaJid FakeWhatsApp.anaJid [ "Sushi" ] sent))
+                    |> calls "2" "read_messages" """{"chat":"Ana","limit":1}"""
+                    |> asked
+                    |> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.at [ "messages" ] (Json.Decode.index 0 (Json.Decode.field "votes" (Json.Decode.list option)))) >> Result.toMaybe)
+                    |> Expect.equal [ [ ( "Pizza", 0, [] ), ( "Sushi", 1, [ "Ana" ] ) ] ]
+        , Test.test "a poll that can't be sent gets an error to act on" <|
+            \() ->
+                [ """{"question":"Q?","options":["a","b"]}"""
+                , """{"chat":"Ana","options":["a","b"]}"""
+                , """{"chat":"Ana","question":"Q?"}"""
+                , """{"chat":"Ana","question":"Q?","options":["a"," "]}"""
+                , """{"chat":"Ana","question":"Q?","options":["1","2","3","4","5","6","7","8","9","10","11","12","13"]}"""
+                , """{"chat":"Ana","question":"Q?","options":["a","b","a "]}"""
+                ]
+                    |> List.map (\arguments -> linked |> contactSends "hola!" |> asking "?" |> calls "1" "send_poll" arguments |> errors)
+                    |> Expect.equal
+                        [ [ "A poll needs chat: who it is for." ]
+                        , [ "A poll needs a question." ]
+                        , [ "A poll needs from 2 to 12 options." ]
+                        , [ "A poll needs from 2 to 12 options." ]
+                        , [ "A poll needs from 2 to 12 options." ]
+                        , [ "The options of a poll have to be different." ]
+                        ]
+        , Test.test "a group the model prepares shows who will be in it, and waits for our approval" <|
+            \() ->
+                grouped [ "Ana", "+1 555 000 9999" ]
+                    |> Expect.all
+                        [ expectView [ Selector.text "Create the group Colegio?" ]
+                        , expectView [ Selector.id "proposal", Selector.containing [ Selector.text "Ana" ], Selector.containing [ Selector.text "+4915550001" ], Selector.containing [ Selector.text "+15550009999" ] ]
+                        , creations >> Expect.equal []
+                        , clickButton "Don't create" >> Expect.all [ creations >> Expect.equal [], errors >> Expect.equal [ "Not created: declined." ] ]
+                        ]
+        , Test.test "an approved group is created, its chat appears, and the model can write in it" <|
+            \() ->
+                grouped [ "Ana", "ana", "+1 555 123 4567" ]
+                    |> clickButton "Create group"
+                    |> Expect.all
+                        [ creations >> Expect.equal [ ( "Colegio", [ FakeWhatsApp.anaJid ] ) ]
+                        , lookups >> Expect.equal [ Ok """{"result":"Created the group Colegio with Ana."}""" ]
+                        , expectView [ Selector.text "Created the group Colegio with Ana." ]
+                        , follow "Chats" "/" >> expectView [ Selector.text "You created the group “Colegio”" ]
+                        , calls "2" "send_message" """{"chat":"Colegio","text":"hi all"}""" >> expectView [ Selector.text "Send this to Colegio?" ]
+                        ]
+        , Test.test "somebody who writes from a LID joins with their phone number" <|
+            \() ->
+                let
+                    group run =
+                        run |> asking "Make a group" |> calls "1" "create_group" """{"name":"Colegio","members":["Carla","+49 1555 0003"]}"""
+
+                    known =
+                        linked |> fromServer (carlaSends [ ( "sender_pn", FakeWhatsApp.carlaJid ) ])
+                in
+                Expect.all
+                    [ \() ->
+                        known
+                            |> group
+                            |> Expect.all
+                                [ expectView [ Selector.id "proposal", Selector.containing [ Selector.text "+4915550003" ] ]
+                                , clickButton "Create group" >> lookups >> Expect.equal [ Ok """{"result":"Created the group Colegio with Carla."}""" ]
+                                ]
+                    , \() -> known |> reload |> group |> clickButton "Create group" |> creations |> Expect.equal [ ( "Colegio", [ FakeWhatsApp.carlaLid ] ) ]
+                    , \() ->
+                        linked
+                            |> fromServer (carlaSends [])
+                            |> group
+                            |> errors
+                            |> Expect.equal [ "WhatsApp needs Carla's phone number to add them, and it isn't known here yet: it comes with the next message they send. The user can also give it, with its country code." ]
+                    ]
+                    ()
+        , Test.test "contacts synced before their numbers were kept are read again, once" <|
+            \() ->
+                let
+                    named =
+                        synced |> fromServer (FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid (AppState.SaveContact { name = "Ana López", firstName = Nothing }))
+
+                    contacts run =
+                        FakeWhatsApp.syncRequests run.world.server
+                            |> List.reverse
+                            |> List.concat
+                            |> List.filter (List.member ( "name", "critical_unblock_low" ))
+                            |> List.head
+                            |> Maybe.map (List.drop 1)
+
+                    older run =
+                        let
+                            world =
+                                run.world
+                        in
+                        { run | world = { world | db = Dict.remove "contact-numbers" world.db } }
+                in
+                [ named |> reload, named |> older |> reload, named |> older |> reload |> reload ]
+                    |> List.map contacts
+                    |> Expect.equal
+                        [ Just [ ( "version", "1" ), ( "return_snapshot", "false" ) ]
+                        , Just [ ( "version", "0" ), ( "return_snapshot", "true" ) ]
+                        , Just [ ( "version", "1" ), ( "return_snapshot", "false" ) ]
+                        ]
+        , Test.test "the model hears who WhatsApp didn't add" <|
+            \() ->
+                grouped [ "Ana", "+1 555 000 9999" ]
+                    |> clickButton "Create group"
+                    |> lookups
+                    |> Expect.equal [ Ok """{"result":"Created the group Colegio with Ana. WhatsApp didn't let you add +15550009999: they may only join by invitation."}""" ]
+        , Test.test "the model hears when WhatsApp refuses a group, or never answers" <|
+            \() ->
+                let
+                    waiting =
+                        grouped [ "Ana" ] |> serverDoes FakeWhatsApp.refuseNext |> clickButton "Create group"
+                in
+                Expect.all
+                    [ \() -> ready |> calls "1" "create_group" ("{\"name\":\"" ++ String.repeat 101 "x" ++ "\",\"members\":[\"Ana\"]}") |> clickButton "Create group" |> errors |> Expect.equal [ "Not created: group metadata: error 406 not-acceptable" ]
+                    , \() -> waiting |> expectView [ Selector.text "Creating the group…" ]
+                    , \() -> waiting |> toElm "SocketClosed" [ ( "code", Json.Encode.int 1006 ), ( "reason", Json.Encode.string "" ) ] |> errors |> Expect.equal [ "The connection was lost before WhatsApp answered: the group may have been created." ]
+                    , \() -> waiting |> clickButton "Stop" |> prompts "again" |> errors |> Expect.equal [ "Stopped before WhatsApp answered: the group may have been created." ]
+                    ]
+                    ()
+        , Test.test "a group that can't be created gets an error to act on" <|
+            \() ->
+                [ """{"members":["Ana"]}"""
+                , """{"name":"Colegio"}"""
+                , """{"name":"Colegio","members":["Zoë"]}"""
+                , """{"name":"Colegio","members":["Ana","Weekend plans"]}"""
+                , """{"name":"Colegio","members":["+15551234567"]}"""
+                ]
+                    |> List.map (\arguments -> ready |> calls "1" "create_group" arguments |> errors)
+                    |> Expect.equal
+                        [ [ "A group needs a name." ]
+                        , [ "A group needs members." ]
+                        , [ "There is no chat called Zoë. Use list_chats to see their names." ]
+                        , [ "Weekend plans is a group: only people can be members." ]
+                        , [ "A group needs members besides the user." ]
+                        ]
+        , Test.test "who wrote to us is listed without groups, by what they last wrote even if we wrote after" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hey"
+                    |> startChat "15550009999@s.whatsapp.net"
+                    |> say "anyone?"
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hi")
+                    |> asking "?"
+                    |> calls "1" "list_chats" """{"senders":true}"""
+                    |> Expect.all
+                        [ asked
+                            >> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "chats" (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "chat" Json.Decode.string) (Json.Decode.at [ "last", "text" ] Json.Decode.string)))) >> Result.toMaybe)
+                            >> Expect.equal [ [ ( "Ana", "hola!" ) ] ]
+                        , expectView [ Selector.text "Looked at who wrote to you" ]
+                        ]
         , Test.test "each of several messages needs its own approval" <|
             \() ->
                 linked
@@ -1091,6 +1373,118 @@ proposed =
         |> calls "1" "send_message" """{"chat":"Ana","text":"on my way"}"""
 
 
+{-| Ana wrote, and so did Bob in a group.
+-}
+ready : Run
+ready =
+    linked
+        |> contactSends "hola!"
+        |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hi")
+        |> asking "Make a group"
+
+
+grouped : List String -> Run
+grouped members =
+    ready |> calls "1" "create_group" (Json.Encode.encode 0 (Json.Encode.object [ ( "name", Json.Encode.string "Colegio" ), ( "members", Json.Encode.list Json.Encode.string members ) ]))
+
+
+carlaSends : List ( String, String ) -> FakeWhatsApp.Server -> ( FakeWhatsApp.Server, List FakeWhatsApp.Output )
+carlaSends numbers =
+    FakeWhatsApp.sends FakeWhatsApp.carlaLid (( "notify", "Carla" ) :: numbers) (Message.text "hola")
+
+
+{-| The groups our client asked for: their name and members.
+-}
+creations : Run -> List ( String, List String )
+creations run =
+    sentNodes "iq" [ ( "xmlns", "w:g2" ) ] run
+        |> List.filterMap (BinaryNode.child "create")
+        |> List.map (\node -> ( BinaryNode.attr "subject" node |> Maybe.withDefault "", BinaryNode.children "participant" node |> List.filterMap (BinaryNode.attr "jid") ))
+
+
+{-| Ana wrote, and the model has a poll for her.
+-}
+polled : Run
+polled =
+    linked
+        |> contactSends "hola!"
+        |> asking "Ask Ana what she wants for dinner"
+        |> calls "1" "send_poll" """{"chat":"Ana","question":"Dinner?","options":["Pizza","Sushi"]}"""
+
+
+anaPolls : Run -> List ( String, List String, Int )
+anaPolls run =
+    FakeWhatsApp.polls FakeWhatsApp.anaJid run.world.server |> List.map (\p -> ( p.question, p.options, p.selectable ))
+
+
+{-| A vote in the only poll Ana got, sealed as `voter` would.
+-}
+ballot : String -> String -> List String -> Run -> Bytes.Bytes
+ballot voter chat options run =
+    let
+        utf8 =
+            Bytes.Encode.string >> Bytes.Encode.encode
+
+        id =
+            firstId run
+
+        secret =
+            secrets run |> List.head |> Maybe.andThen Base64.toBytes |> Maybe.withDefault (utf8 "")
+
+        iv =
+            utf8 "twelve bytes"
+    in
+    Crypto.aesGcmEncrypt
+        { key = Crypto.hkdf { salt = utf8 "", info = utf8 (id ++ "15551234567@s.whatsapp.net" ++ voter ++ "Poll Vote"), length = 32 } secret
+        , iv = iv
+        , aad = utf8 (id ++ "\u{0000}" ++ voter)
+        }
+        (Protobuf.Encode.encode (Protobuf.Encode.message (List.map (\option -> ( 1, Protobuf.Encode.bytes (Crypto.sha256 (utf8 option)) )) options)))
+        |> Maybe.map
+            (\payload ->
+                Protobuf.Encode.encode
+                    (Protobuf.Encode.message
+                        [ ( 50
+                          , Protobuf.Encode.message
+                                [ ( 1, Protobuf.Encode.message [ ( 1, Protobuf.Encode.string chat ), ( 3, Protobuf.Encode.string id ) ] )
+                                , ( 2, Protobuf.Encode.message [ ( 1, Protobuf.Encode.bytes payload ), ( 2, Protobuf.Encode.bytes iv ) ] )
+                                ]
+                          )
+                        ]
+                    )
+            )
+        |> Maybe.withDefault (utf8 "")
+
+
+{-| The options of the stored poll, with the names and number of who picked each.
+-}
+tallies : Run -> List ( String, List String, String )
+tallies run =
+    storedEntries run
+        |> List.concatMap
+            (\entry ->
+                case entry.kind of
+                    Chat.Poll poll votes ->
+                        List.map
+                            (\option ->
+                                let
+                                    voters =
+                                        Dict.values votes |> List.filter (.options >> List.member option) |> List.filterMap .name
+                                in
+                                ( option, voters, String.fromInt (List.length voters) )
+                            )
+                            poll.options
+
+                    _ ->
+                        []
+            )
+
+
+secrets : Run -> List String
+secrets run =
+    FakeWhatsApp.polls FakeWhatsApp.anaJid run.world.server |> List.filterMap .secret
+
+
 {-| On the Ollama page, with a local and a cloud model, the prompt sent.
 -}
 asking : String -> Run -> Run
@@ -1106,7 +1500,7 @@ askingAmong models prompt run =
     { run
         | test =
             run.test
-                |> ProgramTest.clickLink "Ollama" "/ollama"
+                |> ProgramTest.clickLink "Ollama" "/chat"
                 |> ProgramTest.update (Main.GotOllamaModels (Ok models))
     }
         |> prompts prompt
@@ -1281,7 +1675,7 @@ chatting =
                         linked
                             |> contactSends "one"
                             |> openChat "Ana"
-                            |> follow "Ollama" "/ollama"
+                            |> follow "Ollama" "/chat"
                             |> contactSends "two"
                 in
                 away
@@ -1308,6 +1702,52 @@ chatting =
                     |> Expect.all
                         [ \run -> ProgramTest.expectView (Query.find [ Selector.id "chats" ] >> Query.hasNot [ Selector.text "hola!" ]) run.test
                         , openChat "Zoë Marsh" >> say "hi Zoë" >> expectInMessage "hi Zoë" []
+                        ]
+        , Test.test "somebody who writes from a LID goes by the name we saved their number under, everywhere" <|
+            \() ->
+                let
+                    saved =
+                        linked
+                            |> fromServer (carlaSends [ ( "sender_pn", FakeWhatsApp.carlaJid ) ])
+                            |> fromServer FakeWhatsApp.phoneSharesKey
+                            |> fromServer (FakeWhatsApp.phoneChanges FakeWhatsApp.carlaJid (AppState.SaveContact { name = "Carla Ruiz", firstName = Nothing }))
+
+                    hasNot text run =
+                        ProgramTest.expectViewHasNot [ Selector.containing [ Selector.text text ] ] run.test
+                in
+                Expect.all
+                    [ \() -> saved |> expectView [ Selector.id "chats", Selector.containing [ Selector.text "Carla Ruiz" ] ]
+                    , \() -> saved |> searchFor "carla" |> hasNot "Contacts"
+                    , \() -> saved |> searchFor "15550003" |> expectView [ Selector.id "chats", Selector.containing [ Selector.text "Carla Ruiz" ] ]
+                    , \() ->
+                        saved
+                            |> openChat "Carla Ruiz"
+                            |> clickButton "Chat details"
+                            |> Expect.all [ expectView [ Selector.text "+4915550003" ], hasNot "55501" ]
+                    , \() ->
+                        saved
+                            |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "ask @55501, not @777")
+                            |> openChat "Weekend plans"
+                            |> Expect.all [ expectView [ Selector.text "ask @Carla Ruiz, not @777" ], hasNot "@55501" ]
+                    , \() ->
+                        saved
+                            |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hi")
+                            |> fromServer (FakeWhatsApp.addMember FakeWhatsApp.carlaLid)
+                            |> openChat "Weekend plans"
+                            |> expectView [ Selector.text "Ana added Carla Ruiz" ]
+                    , \() -> saved |> asking "?" |> calls "1" "send_message" """{"chat":"Carla Ruiz","text":"hi"}""" |> expectView [ Selector.text "Send this to Carla Ruiz?" ]
+                    , \() -> saved |> asking "?" |> calls "1" "read_messages" """{"chat":"+4915550003"}""" |> texts |> Expect.equal (Ok [ "hola" ])
+                    ]
+                    ()
+        , Test.test "a notice from before we knew somebody's name shows it once we do" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.bobJid "hi")
+                    |> fromServer (FakeWhatsApp.addMember FakeWhatsApp.carlaLid)
+                    |> fromServer (carlaSends [])
+                    |> Expect.all
+                        [ openChat "Weekend plans" >> expectView [ Selector.text "Ana added Carla" ]
+                        , reload >> openChat "Weekend plans" >> expectView [ Selector.text "Ana added Carla" ]
                         ]
         , Test.test "a search with no matches says so" <|
             \() -> synced |> searchFor "nobody" |> expectView [ Selector.text "Nothing matches “nobody”" ]

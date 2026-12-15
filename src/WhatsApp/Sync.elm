@@ -4,6 +4,7 @@ module WhatsApp.Sync exposing
     , Jobs, Fetching, idle, Round, start, query, Outcome, receive, merge
     , Sent, publish, published
     , contact, settings, starred, last
+    , learn, number, person, address, named, called
     )
 
 {-| What app-state sync keeps on this device, and the client's side of it:
@@ -17,6 +18,7 @@ this module turns replies into state, chats and storage writes.
 @docs Jobs, Fetching, idle, Round, start, query, Outcome, receive, merge
 @docs Sent, publish, published
 @docs contact, settings, starred, last
+@docs learn, number, person, address, named, called
 
 -}
 
@@ -35,7 +37,10 @@ import WhatsApp.Message as Message
 
 {-| `keys` are the app-state keys by id (base64), `own` the one we write
 with (the newest the phone shared). `states` are by collection name,
-`contacts` and `chats` by JID, `starred` holds `chat:id` message keys.
+`contacts` and `chats` by JID, `starred` holds `chat:id` message keys,
+`numbers` the phone numbers' JIDs by LID, `lids` the other way around, and
+`names` what people call themselves by the user JID they did it from, and what
+groups were called when the phone sent their history.
 -}
 type alias Sync =
     { keys : Dict.Dict String Bytes.Bytes
@@ -45,6 +50,9 @@ type alias Sync =
     , chats : Dict.Dict String Settings
     , starred : Set.Set String
     , pushName : Maybe String
+    , numbers : Dict.Dict String String
+    , lids : Dict.Dict String String
+    , names : Dict.Dict String String
     }
 
 
@@ -79,7 +87,7 @@ type alias Saves =
 
 empty : Sync
 empty =
-    { keys = Dict.empty, own = Nothing, states = Dict.empty, contacts = Dict.empty, chats = Dict.empty, starred = Set.empty, pushName = Nothing }
+    { keys = Dict.empty, own = Nothing, states = Dict.empty, contacts = Dict.empty, chats = Dict.empty, starred = Set.empty, pushName = Nothing, numbers = Dict.empty, lids = Dict.empty, names = Dict.empty }
 
 
 plain : Settings
@@ -93,10 +101,20 @@ plain =
 
 {-| What IndexedDB holds: `app-state-key:<id>` (base64 key data),
 `app-state-own` (the id we write with), `app-state:<collection>`,
-`contact:<jid>`, `chat:<jid>`, `star:<chat>:<id>` and `push-name`.
+`contact:<jid>`, `chat:<jid>`, `star:<chat>:<id>`, `push-name`,
+`number:<lid>` and `name:<jid>`. `contact-numbers` says that the contacts were read for their
+numbers: without it, their collection is forgotten to be read again.
 -}
 load : Dict.Dict String String -> Sync
 load entries =
+    let
+        forgetful sync =
+            if Dict.member "contact-numbers" entries then
+                sync
+
+            else
+                { sync | states = Dict.remove (AppState.name AppState.CriticalUnblockLow) sync.states }
+    in
     Dict.foldl
         (\k value sync ->
             let
@@ -134,10 +152,19 @@ load entries =
                         { sync | pushName = Just value }
 
                     else
-                        sync
+                        case ( after "number:", after "name:" ) of
+                            ( Just lid, _ ) ->
+                                { sync | numbers = Dict.insert lid value sync.numbers, lids = Dict.insert value lid sync.lids }
+
+                            ( _, Just jid ) ->
+                                { sync | names = Dict.insert jid value sync.names }
+
+                            _ ->
+                                sync
         )
         empty
         entries
+        |> forgetful
 
 
 {-| Every storage key this sync wrote, to forget them.
@@ -150,7 +177,9 @@ stored sync =
         , List.map ((++) "contact:") (Dict.keys sync.contacts)
         , List.map ((++) "chat:") (Dict.keys sync.chats)
         , List.map ((++) "star:") (Set.toList sync.starred)
-        , [ "app-state-own", "push-name" ]
+        , List.map ((++) "number:") (Dict.keys sync.numbers)
+        , List.map ((++) "name:") (Dict.keys sync.names)
+        , [ "app-state-own", "push-name", "contact-numbers" ]
         ]
 
 
@@ -311,7 +340,7 @@ receive round downloaded reply chats sync =
                                         applied =
                                             List.foldl apply { sync = { current | states = Dict.insert (AppState.name p.collection) decoded.state current.states }, chats = outcome.chats, saves = [] } decoded.mutations
                                     in
-                                    ( { outcome | sync = applied.sync, chats = applied.chats, saves = outcome.saves ++ saveState p.collection decoded.state :: applied.saves }
+                                    ( { outcome | sync = applied.sync, chats = applied.chats, saves = outcome.saves ++ saveState p.collection decoded.state :: contactsRead p.collection ++ applied.saves }
                                     , if served.more then
                                         again ++ [ { p | snapshot = False } ]
 
@@ -358,6 +387,15 @@ receive round downloaded reply chats sync =
 
         Err _ ->
             nothing
+
+
+contactsRead : AppState.Collection -> Saves
+contactsRead c =
+    if c == AppState.CriticalUnblockLow then
+        [ ( "contact-numbers", Just "1" ) ]
+
+    else
+        []
 
 
 {-| Both rounds' collections in one (the first's attempts win).
@@ -541,10 +579,13 @@ apply m applied =
                 let
                     saved =
                         { name = c.name, firstName = c.firstName }
+
+                    ( numbered, saves ) =
+                        learn (Maybe.map2 Jid.numbered c.lid c.pn |> Maybe.andThen identity |> Maybe.map List.singleton |> Maybe.withDefault []) sync
                 in
                 { applied
-                    | sync = { sync | contacts = List.foldl (\jid -> Dict.insert jid saved) sync.contacts jids }
-                    , saves = applied.saves ++ List.map (\jid -> ( "contact:" ++ jid, Just (Json.Encode.encode 0 (encodeContact saved)) )) jids
+                    | sync = { numbered | contacts = List.foldl (\jid -> Dict.insert jid saved) sync.contacts jids }
+                    , saves = applied.saves ++ saves ++ List.map (\jid -> ( "contact:" ++ jid, Just (Json.Encode.encode 0 (encodeContact saved)) )) jids
                 }
 
             else
@@ -552,6 +593,13 @@ apply m applied =
                     | sync = { sync | contacts = List.foldl Dict.remove sync.contacts jids }
                     , saves = applied.saves ++ List.map (\jid -> ( "contact:" ++ jid, Nothing )) jids
                 }
+
+        AppState.LidMapping { lid, pn } ->
+            let
+                ( numbered, saves ) =
+                    learn (List.filterMap identity [ Jid.numbered lid pn ]) sync
+            in
+            { applied | sync = numbered, saves = applied.saves ++ saves }
 
         AppState.PushName pushName ->
             { applied | sync = { sync | pushName = Just pushName }, saves = applied.saves ++ [ ( "push-name", Just pushName ) ] }
@@ -577,12 +625,102 @@ unique =
 -- READING
 
 
-{-| The name the address book gives a JID: the full name, else the first
-name.
+{-| The name the address book gives somebody, by their LID or their number:
+the full name, else the first name.
 -}
 contact : String -> Sync -> Maybe String
 contact jid sync =
-    Dict.get jid sync.contacts |> Maybe.andThen (\c -> orElse c.firstName c.name)
+    known sync.contacts jid sync |> Maybe.andThen (\c -> orElse c.firstName c.name)
+
+
+{-| What somebody is called: as the address book has them, else as they call
+themselves.
+-}
+called : String -> Sync -> Maybe String
+called jid sync =
+    contact jid sync |> orElse (known sync.names jid sync)
+
+
+{-| What a dictionary by user JID has for an account, which may be in it
+under its LID or its number.
+-}
+known : Dict.Dict String a -> String -> Sync -> Maybe a
+known dict jid sync =
+    let
+        user =
+            userOf jid
+    in
+    [ Just user, Dict.get user sync.numbers, Dict.get user sync.lids ]
+        |> List.filterMap (Maybe.andThen (\key -> Dict.get key dict))
+        |> List.head
+
+
+{-| Keeps what people call themselves, and what the phone calls groups.
+-}
+named : List ( String, String ) -> Sync -> ( Sync, Saves )
+named pairs sync =
+    let
+        new =
+            pairs
+                |> List.map (Tuple.mapFirst userOf)
+                |> List.filter (\( jid, name ) -> name /= "" && Dict.get jid sync.names /= Just name)
+    in
+    ( { sync | names = List.foldl (\( jid, name ) -> Dict.insert jid name) sync.names new }
+    , List.map (\( jid, name ) -> ( "name:" ++ jid, Just name )) new
+    )
+
+
+{-| Keeps the phone numbers of these LIDs.
+-}
+learn : List ( String, String ) -> Sync -> ( Sync, Saves )
+learn pairs sync =
+    let
+        new =
+            List.filter (\( lid, phone ) -> Dict.get lid sync.numbers /= Just phone) pairs
+    in
+    ( { sync
+        | numbers = List.foldl (\( lid, phone ) -> Dict.insert lid phone) sync.numbers new
+        , lids = List.foldl (\( lid, phone ) -> Dict.insert phone lid) sync.lids new
+      }
+    , List.map (\( lid, phone ) -> ( "number:" ++ lid, Just phone )) new
+    )
+
+
+{-| The phone number's JID of an account, which may already be one.
+-}
+number : String -> Sync -> Maybe String
+number jid sync =
+    case Jid.parse jid of
+        Just parsed ->
+            if parsed.server == Jid.server then
+                Just (Jid.user parsed)
+
+            else
+                Dict.get (Jid.user parsed) sync.numbers
+
+        Nothing ->
+            Nothing
+
+
+{-| The one JID to tell an account by, whichever of its two it goes by here:
+its number's when we know it.
+-}
+person : String -> Sync -> String
+person jid sync =
+    number jid sync |> Maybe.withDefault (userOf jid)
+
+
+{-| An account or group as people read it: a phone number as one, when it has
+one we know, else the user part of its JID.
+-}
+address : String -> Sync -> String
+address jid sync =
+    Jid.readable (person jid sync)
+
+
+userOf : String -> String
+userOf jid =
+    Jid.parse jid |> Maybe.map Jid.user |> Maybe.withDefault jid
 
 
 settings : String -> Sync -> Settings
