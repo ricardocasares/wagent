@@ -26,6 +26,7 @@ import Json.Decode
 import Json.Encode
 import Set
 import WhatsApp.BinaryNode as BinaryNode
+import WhatsApp.Change as Change
 import WhatsApp.Chat as Chat
 import WhatsApp.Creds as Creds
 import WhatsApp.Device as Device
@@ -195,11 +196,13 @@ address jid =
 
 
 {-| What a `<message>` stanza amounts to: the entry to show (if it says
-something), whether any part decrypted, the receipt to send, and the
-changed keys.
+something) or the change it makes to an earlier one (a reaction, an edit, a
+revoke), whether any part decrypted, the receipt to send, and the changed
+keys.
 -}
 type alias Received =
     { entry : Maybe Chat.Entry
+    , change : Maybe Change.Change
     , decrypted : Bool
     , receipt : Maybe BinaryNode.Node
     , store : Store
@@ -219,7 +222,7 @@ receive me node drbg store =
             BinaryNode.attr name node
 
         nothing =
-            { entry = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
+            { entry = Nothing, change = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
     in
     case ( attr "id", attr "from", Maybe.andThen (route me node) (attr "from") ) of
         ( Just id, Just _, Just r ) ->
@@ -232,16 +235,19 @@ receive me node drbg store =
             in
             case parts.message of
                 Just message ->
+                    let
+                        chat =
+                            if r.fromMe then
+                                Maybe.withDefault r.chat message.destination
+
+                            else
+                                r.chat
+                    in
                     { entry =
                         text message.body
                             |> Maybe.map
                                 (\t ->
-                                    { chat =
-                                        if r.fromMe then
-                                            Maybe.withDefault r.chat message.destination
-
-                                        else
-                                            r.chat
+                                    { chat = chat
                                     , id = id
                                     , sender = r.author
                                     , name =
@@ -260,8 +266,21 @@ receive me node drbg store =
 
                                         else
                                             Chat.Delivered
+                                    , quote =
+                                        message.context.quote
+                                            |> Maybe.map (\q -> { id = q.id, sender = q.participant, text = Maybe.andThen text q.message })
+                                    , reactions = Dict.empty
+                                    , revision = Chat.Original
+                                    , timer =
+                                        case message.body of
+                                            Message.Disappearing seconds ->
+                                                Just seconds
+
+                                            _ ->
+                                                Nothing
                                     }
                                 )
+                    , change = change me r chat message.body
                     , decrypted = True
                     , receipt = Just (receipt id r node)
                     , store = parts.store
@@ -451,7 +470,8 @@ withMessage addr plaintext parts =
 
 
 {-| What to show for a message body; `Nothing` for what isn't shown (protocol
-messages, sender key handovers).
+messages, sender key handovers) and for what changes an earlier message
+(reactions, edits, revokes).
 -}
 text : Message.Body -> Maybe String
 text body =
@@ -462,10 +482,78 @@ text body =
         Message.Media { kind, caption } ->
             Just ("[" ++ kind ++ "]" ++ (caption |> Maybe.map ((++) " ") |> Maybe.withDefault ""))
 
-        Message.Reaction emoji ->
-            Just ("Reacted " ++ emoji)
+        Message.Disappearing 0 ->
+            Just "Disappearing messages turned off"
+
+        Message.Disappearing seconds ->
+            Just ("Disappearing messages turned on: " ++ duration seconds)
+
+        Message.Reaction _ ->
+            Nothing
+
+        Message.Edit _ ->
+            Nothing
+
+        Message.Revoke _ ->
+            Nothing
 
         Message.Unsupported ->
+            Nothing
+
+
+duration : Int -> String
+duration seconds =
+    let
+        unit size name =
+            String.fromInt (seconds // size)
+                ++ " "
+                ++ name
+                ++ (if seconds // size == 1 then
+                        ""
+
+                    else
+                        "s"
+                   )
+    in
+    if modBy 86400 seconds == 0 then
+        unit 86400 "day"
+
+    else if modBy 3600 seconds == 0 then
+        unit 3600 "hour"
+
+    else
+        unit 1 "second"
+
+
+{-| What a reaction, edit or revoke does to the message its key names in
+`chat`, by the stanza's author.
+-}
+change : Me -> Route -> String -> Message.Body -> Maybe Change.Change
+change me r chat body =
+    let
+        by =
+            (if r.fromMe then
+                me.account.jid
+
+             else
+                r.author
+            )
+                |> (\jid -> Jid.parse jid |> Maybe.map Jid.user |> Maybe.withDefault jid)
+
+        on key action =
+            Just { chat = chat, id = key.id, by = by, fromMe = r.fromMe, action = action }
+    in
+    case body of
+        Message.Reaction reaction ->
+            on reaction.key (Change.React reaction.text)
+
+        Message.Edit edit ->
+            on edit.key (Change.Edit edit.text)
+
+        Message.Revoke key ->
+            on key Change.Revoke
+
+        _ ->
             Nothing
 
 
@@ -506,10 +594,10 @@ receipt id r node =
 -- SENDING
 
 
-{-| A text on its way to a chat.
+{-| A message on its way to a chat: a text, a reaction, an edit, …
 -}
 type alias Outgoing =
-    { chat : String, id : String, text : String }
+    { chat : String, id : String, message : Message.Encoded }
 
 
 {-| Asks which devices the chat's user and we ourselves have.
@@ -703,7 +791,7 @@ start me fetched drbg store =
         fetched
 
 
-{-| The `<message>` stanza for a text, encrypted for every device we have a
+{-| The `<message>` stanza for a message, encrypted for every device we have a
 session with. Our own devices get it as a `deviceSentMessage` naming the
 chat. A first message to a device carries our account-signed identity.
 -}
@@ -711,7 +799,7 @@ encrypt : Me -> Outgoing -> List String -> Drbg.Drbg -> Store -> { stanza : Bina
 encrypt me outgoing targets drbg store =
     let
         message =
-            Message.text outgoing.text
+            outgoing.message.bytes
 
         own jid =
             sameUser jid me.account.jid || Maybe.withDefault False (Maybe.map (sameUser jid) me.account.lid)
@@ -725,13 +813,14 @@ encrypt me outgoing targets drbg store =
                     else
                         message
                 )
+                outgoing.message.enc
                 targets
                 drbg
                 store
     in
     { stanza =
         { tag = "message"
-        , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ), ( "type", "text" ) ]
+        , attrs = [ ( "id", outgoing.id ), ( "to", outgoing.chat ) ] ++ outgoing.message.attrs
         , content = BinaryNode.Nodes ({ tag = "participants", attrs = [], content = BinaryNode.Nodes fanned.nodes } :: fanned.identity)
         }
     , store = fanned.store
@@ -786,10 +875,10 @@ encryptGroup me addressing outgoing targets drbg store =
             Drbg.bytes 1 drbg1
 
         ( ciphertext, advanced, drbg3 ) =
-            SenderKey.encrypt (Message.pad (firstByte random) (Message.text outgoing.text)) drbg2 key
+            SenderKey.encrypt (Message.pad (firstByte random) outgoing.message.bytes) drbg2 key
 
         fanned =
-            fanOut me (always handover) (recipients outgoing targets store) drbg3 store
+            fanOut me (always handover) [] (recipients outgoing targets store) drbg3 store
 
         holders =
             Set.union (Set.fromList fanned.sent) (Dict.get group store.holders |> Maybe.withDefault Set.empty)
@@ -799,10 +888,10 @@ encryptGroup me addressing outgoing targets drbg store =
     in
     { stanza =
         { tag = "message"
-        , attrs = [ ( "addressing_mode", Group.mode addressing ), ( "id", outgoing.id ), ( "to", group ), ( "type", "text" ) ]
+        , attrs = [ ( "addressing_mode", Group.mode addressing ), ( "id", outgoing.id ), ( "to", group ) ] ++ outgoing.message.attrs
         , content =
             BinaryNode.Nodes
-                ({ tag = "enc", attrs = [ ( "v", "2" ), ( "type", "skmsg" ) ], content = BinaryNode.Data ciphertext }
+                ({ tag = "enc", attrs = [ ( "v", "2" ), ( "type", "skmsg" ) ] ++ outgoing.message.enc, content = BinaryNode.Data ciphertext }
                     :: (if List.isEmpty fanned.nodes then
                             []
 
@@ -828,12 +917,12 @@ rekey group store =
     )
 
 
-{-| Pads and encrypts a payload for each device we have a session with: the
-`<to>` nodes, the devices they are for, and our `<device-identity>` when one
+{-| Pads and encrypts a payload for each device we have a session with (its
+`<enc>` carrying `encAttrs` too): the `<to>` nodes, the devices they are for, and our `<device-identity>` when one
 of them starts a session (`pkmsg`).
 -}
-fanOut : Me -> (String -> Bytes.Bytes) -> List String -> Drbg.Drbg -> Store -> { nodes : List BinaryNode.Node, sent : List String, identity : List BinaryNode.Node, store : Store, drbg : Drbg.Drbg, saves : Saves }
-fanOut me payload targets drbg store =
+fanOut : Me -> (String -> Bytes.Bytes) -> List ( String, String ) -> List String -> Drbg.Drbg -> Store -> { nodes : List BinaryNode.Node, sent : List String, identity : List BinaryNode.Node, store : Store, drbg : Drbg.Drbg, saves : Saves }
+fanOut me payload encAttrs targets drbg store =
     let
         ( participants, final ) =
             List.foldl
@@ -858,7 +947,7 @@ fanOut me payload targets drbg store =
                                 accStore =
                                     acc.store
                             in
-                            ( nodes ++ [ ( jid, kind, { tag = "to", attrs = [ ( "jid", jid ) ], content = BinaryNode.Nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext } ] } ) ]
+                            ( nodes ++ [ ( jid, kind, { tag = "to", attrs = [ ( "jid", jid ) ], content = BinaryNode.Nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ] ++ encAttrs, content = BinaryNode.Data ciphertext } ] } ) ]
                             , { store = { accStore | sessions = Dict.insert addr updated accStore.sessions }
                               , drbg = nextDrbg
                               , saves = acc.saves ++ [ saveSession addr updated ]

@@ -315,7 +315,7 @@ resending =
 
 entry : Chat.Entry
 entry =
-    { chat = bob, id = "A", sender = bob, name = Nothing, fromMe = False, timestamp = 1, text = "hi", kind = Chat.Said, status = Chat.Delivered }
+    { chat = bob, id = "A", sender = bob, name = Nothing, fromMe = False, timestamp = 1, text = "hi", kind = Chat.Said, status = Chat.Delivered, quote = Nothing, reactions = Dict.empty, revision = Chat.Original, timer = Nothing }
 
 
 incoming : String -> String -> String -> Chat.Entry

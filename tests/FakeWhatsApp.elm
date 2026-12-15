@@ -12,12 +12,14 @@ module FakeWhatsApp exposing
     , contactRemovesDevice
     , contactRetries
     , contactSends
+    , contactSendsMessage
     , contactSendsUnreadable
     , disconnect
     , groupJid
     , inbox
     , leaves
     , memberSends
+    , messages
     , new
     , phoneJid
     , preKeys
@@ -84,7 +86,7 @@ for copies on the phone and group messages). In the group they have a sender
 key of their own, and our client's once it handed it over. When they can't
 decrypt a message they send a retry receipt (with their keys if `keys`);
 `failures` counts them by message id. `outbox` holds what they wrote by id,
-to send again when asked.
+to send again when asked. `got` is every message they decrypted, newest first.
 -}
 type alias Party =
     { name : String
@@ -98,6 +100,7 @@ type alias Party =
     , keys : Bool
     , failures : Dict.Dict String Int
     , outbox : Dict.Dict String String
+    , got : List Message.Message
     }
 
 
@@ -174,7 +177,7 @@ party n name =
     in
     case Creds.generate drbg0 |> Maybe.andThen (\( c, d ) -> Creds.keyPair d |> Maybe.map (\( k, d2 ) -> ( c, k, d2 ))) of
         Just ( c, k, d ) ->
-            { name = name, creds = c, preKey = k, session = Nothing, drbg = d, inbox = [], senderKey = Nothing, clientKey = Nothing, keys = False, failures = Dict.empty, outbox = Dict.empty }
+            { name = name, creds = c, preKey = k, session = Nothing, drbg = d, inbox = [], senderKey = Nothing, clientKey = Nothing, keys = False, failures = Dict.empty, outbox = Dict.empty, got = [] }
 
         Nothing ->
             Debug.todo "party keys"
@@ -208,6 +211,13 @@ the chat is set on copies of our own messages.
 inbox : String -> Server -> List ( Maybe String, String )
 inbox jid (Server model) =
     Dict.get jid model.parties |> Maybe.map (.inbox >> List.reverse >> List.map (\m -> ( m.chat, m.text ))) |> Maybe.withDefault []
+
+
+{-| Every message someone decrypted from our client, oldest first.
+-}
+messages : String -> Server -> List Message.Message
+messages jid (Server model) =
+    Dict.get jid model.parties |> Maybe.map (.got >> List.reverse) |> Maybe.withDefault []
 
 
 {-| Where the client should connect, trusting this server's root key.
@@ -551,7 +561,14 @@ respond node ((Server model) as server) =
 uploaded bundle the first time, a `msg` after that.
 -}
 contactSends : String -> Server -> ( Server, List Output )
-contactSends said ((Server model) as server) =
+contactSends said =
+    contactSendsMessage (Message.text said)
+
+
+{-| Ana sends any encoded `Message`: a reaction, an edit, a reply, …
+-}
+contactSendsMessage : Bytes.Bytes -> Server -> ( Server, List Output )
+contactSendsMessage said ((Server model) as server) =
     case ( Dict.get anaJid model.parties, model.bundle ) of
         ( Just ana, Just clientBundle ) ->
             let
@@ -570,7 +587,7 @@ contactSends said ((Server model) as server) =
                             Drbg.bytes 1 drbg
 
                         ( encrypted, next ) =
-                            Signal.encrypt ana.creds (Message.pad (firstByte random) (Message.text said)) session
+                            Signal.encrypt ana.creds (Message.pad (firstByte random) said) session
 
                         ( kind, ciphertext ) =
                             case encrypted of
@@ -1029,8 +1046,11 @@ delivered node (Server model) =
 hands over, and what it says (`chat` set on copies and group messages).
 -}
 took : String -> Maybe String -> Message.Message -> Party -> Party
-took messageId chat decoded p =
+took messageId chat decoded p0 =
     let
+        p =
+            { p0 | got = decoded :: p0.got }
+
         keyed =
             case decoded.distribution of
                 Just d ->
