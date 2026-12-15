@@ -31,6 +31,7 @@ import Test
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 import Test.Http
+import WhatsApp.AppState as AppState
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
@@ -342,6 +343,7 @@ suite =
         , retries
         , keys
         , content
+        , appState
         ]
 
 
@@ -761,6 +763,157 @@ content =
         ]
 
 
+appState : Test.Test
+appState =
+    Test.describe "App-state sync"
+        [ Test.test "once the phone shares its key, contact names, pins, unread marks and mutes arrive" <|
+            \() ->
+                let
+                    write modification before =
+                        FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid modification before |> Tuple.first
+
+                    server =
+                        FakeWhatsApp.new
+                            |> write (AppState.SaveContact { name = "Ana López", firstName = Just "Ana" })
+                            |> write (AppState.PinChat True)
+                            |> write (AppState.MarkChatRead { read = False, last = [] })
+                            |> write (AppState.PinChat False)
+                            |> write (AppState.PinChat True)
+                            |> write (AppState.MuteChat { muted = True, until = Nothing })
+                in
+                start Dict.empty server (FakeWhatsApp.config server)
+                    |> clickButton "Link WhatsApp"
+                    |> scanQr
+                    |> contactSends "hola!"
+                    |> fromServer FakeWhatsApp.phoneSharesKey
+                    |> Expect.all
+                        [ expectView [ Selector.text "Ana López" ]
+                        , expectView [ labelled "Pinned" ]
+                        , expectView [ labelled "Unread" ]
+                        , expectView [ labelled "Muted" ]
+                        , \run ->
+                            -- four regular_low patches, two per reply: a second round
+                            FakeWhatsApp.syncRequests run.world.server
+                                |> Expect.equal
+                                    [ List.map (\c -> [ ( "name", c ), ( "version", "0" ), ( "return_snapshot", "true" ) ]) [ "critical_block", "critical_unblock_low", "regular_high", "regular_low", "regular" ]
+                                    , [ [ ( "name", "regular_low" ), ( "version", "2" ), ( "return_snapshot", "false" ) ] ]
+                                    ]
+                        ]
+        , Test.test "a snapshot on the media CDN is downloaded and applied in the same sync" <|
+            \() ->
+                let
+                    write modification before =
+                        FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid modification before |> Tuple.first
+
+                    server =
+                        FakeWhatsApp.new
+                            |> write (AppState.SaveContact { name = "Ana López", firstName = Just "Ana" })
+                            |> write (AppState.PinChat True)
+                            |> write (AppState.MuteChat { muted = True, until = Nothing })
+                            |> FakeWhatsApp.servesSnapshots
+                in
+                start Dict.empty server (FakeWhatsApp.config server)
+                    |> clickButton "Link WhatsApp"
+                    |> scanQr
+                    |> contactSends "hola!"
+                    |> fromServer FakeWhatsApp.phoneSharesKey
+                    |> Expect.all
+                        [ expectView [ Selector.text "Ana López" ]
+                        , expectView [ labelled "Pinned" ]
+                        , expectView [ labelled "Muted" ]
+                        , \run ->
+                            -- one sync: regular_low comes as a snapshot, nothing is asked again
+                            FakeWhatsApp.syncRequests run.world.server
+                                |> Expect.equal [ List.map (\c -> [ ( "name", c ), ( "version", "0" ), ( "return_snapshot", "true" ) ]) [ "critical_block", "critical_unblock_low", "regular_high", "regular_low", "regular" ] ]
+                        , reload >> expectView [ Selector.text "Ana López" ]
+                        ]
+        , Test.test "the phone's peer message gets a peer_msg receipt" <|
+            \() ->
+                synced
+                    |> (\run ->
+                            FakeWhatsApp.received run.world.server
+                                |> List.filter (\node -> node.tag == "receipt" && Maybe.map (String.startsWith "PHONE") (BinaryNode.attr "id" node) == Just True)
+                                |> List.map (\node -> ( BinaryNode.attr "type" node, BinaryNode.attr "recipient" node ))
+                                |> Expect.equal [ ( Just "peer_msg", Nothing ) ]
+                       )
+        , Test.test "the phone pinning a chat puts it on top" <|
+            \() ->
+                let
+                    first name run =
+                        ProgramTest.expectView (Query.find [ Selector.id "chats" ] >> Query.findAll [ Selector.tag "li" ] >> Query.first >> Query.has [ Selector.text name ]) run.test
+
+                    twoChats =
+                        synced
+                            |> startChat "15550009999@s.whatsapp.net"
+                            |> say "hi there"
+                in
+                Expect.all
+                    [ \_ -> twoChats |> first "15550009999"
+                    , \_ -> twoChats |> fromServer (FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid (AppState.PinChat True)) |> first "Ana"
+                    ]
+                    ()
+        , Test.test "the phone archiving a chat hides it behind the Archived toggle" <|
+            \() ->
+                synced
+                    |> fromServer (FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid (AppState.ArchiveChat { archived = True, last = [] }))
+                    |> Expect.all
+                        [ \run -> ProgramTest.expectViewHasNot [ Selector.text "hola!" ] run.test
+                        , clickButton "Archived (1)" >> expectView [ Selector.text "hola!" ]
+                        ]
+        , Test.test "pinning in the app publishes a patch the server verifies" <|
+            \() ->
+                synced
+                    |> openChat "Ana"
+                    |> clickButton "Pin"
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.published run.world.server |> Expect.equal [ ( "regular_low", AppState.Pin { jid = FakeWhatsApp.anaJid, pinned = True } ) ]
+                        , expectView [ labelled "Pinned" ]
+                        , expectView [ Selector.text "Unpin" ]
+                        ]
+        , Test.test "a pin made in the app is still there after a reload, which syncs from the stored version" <|
+            \() ->
+                synced
+                    |> openChat "Ana"
+                    |> clickButton "Pin"
+                    |> reload
+                    |> Expect.all
+                        [ expectView [ labelled "Pinned" ]
+                        , \run ->
+                            FakeWhatsApp.syncRequests run.world.server
+                                |> List.reverse
+                                |> List.head
+                                |> Maybe.map (List.member [ ( "name", "regular_low" ), ( "version", "1" ), ( "return_snapshot", "false" ) ])
+                                |> Expect.equal (Just True)
+                        ]
+        , Test.test "a patch whose MAC does not verify is rejected, retried from a snapshot, then given up" <|
+            \() ->
+                synced
+                    |> fromServer (FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid (AppState.PinChat True))
+                    |> fromServer (FakeWhatsApp.phoneChangesTampered FakeWhatsApp.anaJid (AppState.ArchiveChat { archived = True, last = [] }))
+                    |> Expect.all
+                        [ expectView [ Selector.text "hola!" ]
+                        , expectView [ labelled "Pinned" ]
+                        , \run ->
+                            FakeWhatsApp.syncRequests run.world.server
+                                |> List.reverse
+                                |> List.take 2
+                                |> Expect.equal
+                                    [ [ [ ( "name", "regular_low" ), ( "version", "1" ), ( "return_snapshot", "true" ) ] ]
+                                    , [ [ ( "name", "regular_low" ), ( "version", "1" ), ( "return_snapshot", "false" ) ] ]
+                                    ]
+                        ]
+        , Test.test "a key the phone has not shared is asked for, and what waited for it applies" <|
+            \() ->
+                synced
+                    |> fromServer (\server -> ( FakeWhatsApp.rotateKey server, [] ))
+                    |> fromServer (FakeWhatsApp.phoneChanges FakeWhatsApp.anaJid (AppState.SaveContact { name = "Ana Nueva", firstName = Nothing }))
+                    |> Expect.all
+                        [ expectView [ Selector.text "Ana Nueva" ]
+                        , \run -> FakeWhatsApp.keyRequests run.world.server |> Expect.equal [ [ "BAUG" ] ]
+                        ]
+        ]
+
+
 
 -- THE WORLD
 
@@ -902,6 +1055,15 @@ flags =
 untrustedRoot : Bytes.Bytes
 untrustedRoot =
     Base64.toBytesUnsafe "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+
+{-| Linked, Ana wrote, and the phone shared the app-state key.
+-}
+synced : Run
+synced =
+    linked
+        |> contactSends "hola!"
+        |> fromServer FakeWhatsApp.phoneSharesKey
 
 
 
@@ -1153,7 +1315,7 @@ contactSends text run =
         |> pump
 
 
-{-| The server sends something of its own accord.
+{-| The server (or the phone through it) does something.
 -}
 fromServer : (FakeWhatsApp.Server -> ( FakeWhatsApp.Server, List FakeWhatsApp.Output )) -> Run -> Run
 fromServer act run =

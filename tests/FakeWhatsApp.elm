@@ -21,21 +21,29 @@ module FakeWhatsApp exposing
     , groupJid
     , http
     , inbox
+    , keyRequests
     , leaves
     , media
     , memberSends
     , messages
     , new
+    , phoneChanges
+    , phoneChangesTampered
     , phoneJid
     , phoneSendsHistory
+    , phoneSharesKey
     , preKeys
+    , published
     , receive
     , received
     , refuseNext
     , removeMember
     , renameGroup
+    , rotateKey
     , scanQr
     , serverCountsPreKeys
+    , servesSnapshots
+    , syncRequests
     )
 
 {-| A WhatsApp chat server (and the phone that links to it) small enough to
@@ -43,11 +51,13 @@ test against: the Noise responder with its own certificate chain, QR linking,
 login, the iq queries a fresh device makes, and people with real Signal
 sessions: Ana and Bob, contacts, and the account's phone. The three of them
 and our client are a group, whose members write with sender keys of their
-own. Pure, like the client. A media CDN answers HTTP (`http`): uploads
-authorised by the `media_conn` it hands out, and downloads of what was
-uploaded.
+own. The phone also keeps the account's app-state collections, shares their
+key, and the server serves them. Pure, like the client. A media CDN answers
+HTTP (`http`): uploads authorised by the `media_conn` it hands out, and
+downloads of what was uploaded.
 -}
 
+import Base64
 import Bytes
 import Bytes.Decode
 import Bytes.Encode
@@ -59,6 +69,7 @@ import Flate
 import Protobuf.Decode
 import Protobuf.Encode
 import Protobuf.Types.Int64
+import WhatsApp.AppState as AppState
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Client as Client
 import WhatsApp.Creds as Creds
@@ -89,6 +100,12 @@ type alias Model =
     , clock : Int
     , refuse : Bool
     , cdn : Dict.Dict String Bytes.Bytes
+    , appKeys : List { id : Bytes.Bytes, data : Bytes.Bytes }
+    , collections : Dict.Dict String Collection
+    , published : List ( String, AppState.Action )
+    , syncRequests : List (List (List ( String, String )))
+    , keyRequests : List (List String)
+    , snapshots : Bool
     }
 
 
@@ -171,11 +188,17 @@ new =
                 , nextId = 1
                 , bundle = Nothing
                 , oneTime = []
-                , parties = Dict.fromList [ ( anaJid, party 21 "Ana" ), ( ownerJid, party 22 "Me" ), ( bobJid, party 23 "Bob" ) ]
+                , parties = Dict.fromList [ ( anaJid, party 21 "Ana" ), ( ownerJid, party 22 "Me" ), ( ownerLid, party 22 "Me" ), ( bobJid, party 23 "Bob" ) ]
                 , group = { subject = "Weekend plans", members = [ anaJid, bobJid, ownerJid ] }
                 , clock = 1765700000
                 , refuse = False
                 , cdn = Dict.empty
+                , appKeys = [ appKey ]
+                , collections = Dict.empty
+                , published = []
+                , syncRequests = []
+                , keyRequests = []
+                , snapshots = False
                 }
 
         _ ->
@@ -510,7 +533,14 @@ respond node ((Server model) as server) =
                 server
 
         ( "message", _, _ ) ->
-            deliverToParties node server
+            if BinaryNode.attr "category" node == Just "peer" then
+                peerMessage node server
+
+            else
+                deliverToParties node server
+
+        ( "iq", Just "w:sync:app:state", _ ) ->
+            appStateQuery node server
 
         ( "iq", Just "w:g2", _ ) ->
             sendNode
@@ -1630,6 +1660,472 @@ scanQr { identity, advSecret } ((Server model) as server) =
             }
         )
         (Server { model | drbg = drbg })
+
+
+
+-- APP STATE
+
+
+{-| A collection as the server keeps it: its state and every patch so far,
+oldest first, with versions.
+-}
+type alias Collection =
+    { state : AppState.State, patches : List AppState.Patch }
+
+
+{-| The account's app-state keys, as the phone holds them: the first one is
+the one it writes with.
+-}
+appKey : { id : Bytes.Bytes, data : Bytes.Bytes }
+appKey =
+    { id = bytes [ 1, 2, 3 ], data = bytes (List.range 0x30 0x4F) }
+
+
+ownerLid : String
+ownerLid =
+    "98765@lid"
+
+
+collectionOf : AppState.Collection -> Model -> Collection
+collectionOf c model =
+    Dict.get (AppState.name c) model.collections |> Maybe.withDefault { state = AppState.empty, patches = [] }
+
+
+keyring : Model -> Dict.Dict String AppState.Keys
+keyring model =
+    Dict.fromList (List.map (\k -> ( Base64.fromBytes k.id, AppState.expand k.data )) model.appKeys)
+
+
+{-| The phone changes a chat (or saves a contact): a new patch, under its
+current key, that the server announces with a `server_sync` notification.
+-}
+phoneChanges : String -> AppState.Modification -> Server -> ( Server, List Output )
+phoneChanges jid modification =
+    phoneWrites True jid modification
+
+
+{-| The same, but the patch MAC is garbage.
+-}
+phoneChangesTampered : String -> AppState.Modification -> Server -> ( Server, List Output )
+phoneChangesTampered jid modification =
+    phoneWrites False jid modification
+
+
+phoneWrites : Bool -> String -> AppState.Modification -> Server -> ( Server, List Output )
+phoneWrites intact jid modification ((Server model) as server) =
+    let
+        input =
+            AppState.patchFor jid modification ((model.clock + 30) * 1000)
+
+        current =
+            collectionOf input.collection model
+
+        ( iv, drbg ) =
+            Drbg.bytes 16 model.drbg
+    in
+    case List.head model.appKeys |> Maybe.andThen (\k -> AppState.encodePatch input { id = k.id, keys = AppState.expand k.data } current.state iv) of
+        Just encoded ->
+            let
+                patch =
+                    encoded.patch
+            in
+            sendNode
+                (\id ->
+                    { tag = "notification"
+                    , attrs = [ ( "from", "s.whatsapp.net" ), ( "type", "server_sync" ), ( "id", id ) ]
+                    , content = nodes [ { tag = "collection", attrs = [ ( "name", AppState.name input.collection ), ( "version", String.fromInt encoded.state.version ) ], content = BinaryNode.Empty } ]
+                    }
+                )
+                (Server
+                    { model
+                        | drbg = drbg
+                        , clock = model.clock + 30
+                        , collections =
+                            Dict.insert (AppState.name input.collection)
+                                { state = encoded.state
+                                , patches =
+                                    current.patches
+                                        ++ [ if intact then
+                                                patch
+
+                                             else
+                                                { patch | patchMac = bytes (List.repeat 32 0) }
+                                           ]
+                                }
+                                model.collections
+                    }
+                )
+
+        Nothing ->
+            ( server, [] )
+
+
+{-| The phone starts writing with a new key, without sharing it yet.
+-}
+rotateKey : Server -> Server
+rotateKey (Server model) =
+    Server { model | appKeys = { id = bytes [ 4, 5, 6 ], data = bytes (List.range 0x50 0x6F) } :: model.appKeys }
+
+
+{-| The phone shares its current app-state key with our device.
+-}
+phoneSharesKey : Server -> ( Server, List Output )
+phoneSharesKey ((Server model) as server) =
+    phoneSends (keyShare (List.take 1 model.appKeys)) server
+
+
+keyShare : List { id : Bytes.Bytes, data : Bytes.Bytes } -> Bytes.Bytes
+keyShare keys =
+    message
+        [ ( 12
+          , Protobuf.Encode.message
+                [ ( 2, Protobuf.Encode.int32 6 )
+                , ( 7
+                  , Protobuf.Encode.message
+                        [ ( 1
+                          , Protobuf.Encode.list
+                                (\k -> Protobuf.Encode.message [ ( 1, Protobuf.Encode.message [ ( 1, field k.id ) ] ), ( 2, Protobuf.Encode.message [ ( 1, field k.data ) ] ) ])
+                                keys
+                          )
+                        ]
+                  )
+                ]
+          )
+        ]
+
+
+{-| A peer message from the account's phone to our device (it starts its
+session without a one-time pre-key: Ana may have used the uploaded one).
+-}
+phoneSends : Bytes.Bytes -> Server -> ( Server, List Output )
+phoneSends plaintext ((Server model) as server) =
+    case ( Dict.get ownerJid model.parties, model.bundle ) of
+        ( Just phone, Just clientBundle ) ->
+            let
+                started =
+                    case phone.session of
+                        Just session ->
+                            Just ( session, phone.drbg )
+
+                        Nothing ->
+                            Signal.initiate phone.creds { clientBundle | preKey = Nothing } phone.drbg Nothing |> Result.toMaybe
+            in
+            case started of
+                Just ( session, drbg ) ->
+                    let
+                        ( random, drbg2 ) =
+                            Drbg.bytes 1 drbg
+
+                        ( encrypted, next ) =
+                            Signal.encrypt phone.creds (Message.pad (firstByte random) plaintext) session
+
+                        ( kind, ciphertext ) =
+                            case encrypted of
+                                Signal.Pkmsg b ->
+                                    ( "pkmsg", b )
+
+                                Signal.Msg b ->
+                                    ( "msg", b )
+
+                        clock =
+                            model.clock + 1
+                    in
+                    sendNode
+                        (\id ->
+                            { tag = "message"
+                            , attrs = [ ( "from", ownerJid ), ( "id", "PHONE" ++ id ), ( "t", String.fromInt clock ), ( "type", "text" ), ( "category", "peer" ) ]
+                            , content = nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext } ]
+                            }
+                        )
+                        (Server { model | clock = clock, parties = Dict.insert ownerJid { phone | session = Just next, drbg = drbg2 } model.parties })
+
+                Nothing ->
+                    ( server, [] )
+
+        _ ->
+            ( server, [] )
+
+
+{-| A peer message from our device to the phone (on the session under our
+LID): the phone answers a key request by sharing the keys it has.
+-}
+peerMessage : BinaryNode.Node -> Server -> ( Server, List Output )
+peerMessage node (Server model) =
+    let
+        enc =
+            BinaryNode.child "enc" node
+
+        decrypted =
+            case ( Dict.get ownerLid model.parties, Maybe.andThen (BinaryNode.attr "type") enc, Maybe.map .content enc ) of
+                ( Just p, Just kind, Just (BinaryNode.Data ciphertext) ) ->
+                    Signal.decrypt p.creds
+                        (\id ->
+                            if id == 1 then
+                                Just p.preKey
+
+                            else
+                                Nothing
+                        )
+                        (if kind == "pkmsg" then
+                            Signal.Pkmsg ciphertext
+
+                         else
+                            Signal.Msg ciphertext
+                        )
+                        p.drbg
+                        p.session
+                        |> Result.toMaybe
+                        |> Maybe.map (\d -> ( { p | session = Just d.session, drbg = d.drbg }, Message.unpad d.plaintext |> Maybe.andThen keyRequestOf |> Maybe.withDefault [] ))
+
+                _ ->
+                    Nothing
+
+        acked =
+            sendNode (\_ -> { tag = "ack", attrs = [ ( "class", "message" ), ( "id", BinaryNode.attr "id" node |> Maybe.withDefault "" ), ( "from", ownerJid ) ], content = BinaryNode.Empty })
+    in
+    case decrypted of
+        Just ( p, ids ) ->
+            let
+                requested =
+                    List.map Base64.fromBytes ids
+
+                ( afterAck, ackOut ) =
+                    acked (Server { model | parties = Dict.insert ownerLid p model.parties, keyRequests = requested :: model.keyRequests })
+
+                ( shared, shareOut ) =
+                    phoneSends (keyShare (List.filter (\k -> List.member (Base64.fromBytes k.id) requested) model.appKeys)) afterAck
+            in
+            ( shared, ackOut ++ shareOut )
+
+        Nothing ->
+            acked (Server model)
+
+
+keyRequestOf : Bytes.Bytes -> Maybe (List Bytes.Bytes)
+keyRequestOf =
+    let
+        keyId =
+            Protobuf.Decode.message Nothing [ Protobuf.Decode.optional 1 (Protobuf.Decode.map Just Protobuf.Decode.bytes) always ]
+
+        request =
+            Protobuf.Decode.message [] [ Protobuf.Decode.repeated 1 keyId identity always ] |> Protobuf.Decode.map (List.filterMap identity)
+
+        protocol =
+            Protobuf.Decode.message [] [ Protobuf.Decode.optional 8 request always ]
+    in
+    Protobuf.Decode.decode (Protobuf.Decode.message [] [ Protobuf.Decode.optional 12 protocol always ])
+
+
+{-| A `w:sync:app:state` query: a patch of ours to accept, or collections
+to serve. Unless `servesSnapshots`, a snapshot is never served: who asks
+for one gets every patch from version 0, two patches per reply (with
+`has_more_patches`).
+-}
+appStateQuery : BinaryNode.Node -> Server -> ( Server, List Output )
+appStateQuery node (Server model) =
+    let
+        id =
+            Maybe.withDefault "" (BinaryNode.attr "id" node)
+
+        requested =
+            BinaryNode.child "sync" node |> Maybe.map (BinaryNode.children "collection") |> Maybe.withDefault []
+
+        reply content =
+            { tag = "iq", attrs = [ ( "from", "s.whatsapp.net" ), ( "type", "result" ), ( "id", id ) ], content = nodes content }
+
+        refuse code =
+            { tag = "iq", attrs = [ ( "from", "s.whatsapp.net" ), ( "type", "error" ), ( "id", id ) ], content = nodes [ { tag = "error", attrs = [ ( "code", code ) ], content = BinaryNode.Empty } ] }
+
+        logged =
+            { model | syncRequests = List.map .attrs requested :: model.syncRequests }
+    in
+    case requested of
+        [ only ] ->
+            case ( BinaryNode.attr "name" only |> Maybe.andThen AppState.collection, BinaryNode.child "patch" only |> Maybe.map .content ) of
+                ( Just c, Just (BinaryNode.Data patchBytes) ) ->
+                    let
+                        current =
+                            collectionOf c logged
+                    in
+                    case AppState.patchFromBytes patchBytes of
+                        Just patch ->
+                            if BinaryNode.attr "version" only /= Just (String.fromInt current.state.version) then
+                                sendNode (\_ -> refuse "409") (Server logged)
+
+                            else
+                                case AppState.decodePatches c [ ( patch, patch.mutations ) ] current.state (keyring logged) 0 of
+                                    Ok decoded ->
+                                        sendNode (\_ -> reply [ { tag = "sync", attrs = [], content = nodes [ { tag = "collection", attrs = [ ( "name", AppState.name c ), ( "version", String.fromInt decoded.state.version ) ], content = BinaryNode.Empty } ] } ])
+                                            (Server
+                                                { logged
+                                                    | collections = Dict.insert (AppState.name c) { state = decoded.state, patches = current.patches ++ [ { patch | version = Just decoded.state.version } ] } logged.collections
+                                                    , published = List.reverse (List.map (\m -> ( AppState.name c, m.action )) decoded.mutations) ++ logged.published
+                                                }
+                                            )
+
+                                    Err _ ->
+                                        sendNode (\_ -> refuse "400") (Server logged)
+
+                        Nothing ->
+                            sendNode (\_ -> refuse "400") (Server logged)
+
+                _ ->
+                    serveCollections requested reply (Server logged)
+
+        _ ->
+            serveCollections requested reply (Server logged)
+
+
+serveCollections : List BinaryNode.Node -> (List BinaryNode.Node -> BinaryNode.Node) -> Server -> ( Server, List Output )
+serveCollections requested reply server =
+    let
+        serve request ( (Server model) as acc, served ) =
+            case BinaryNode.attr "name" request |> Maybe.andThen AppState.collection of
+                Just c ->
+                    let
+                        current =
+                            collectionOf c model
+
+                        snapshot =
+                            BinaryNode.attr "return_snapshot" request == Just "true"
+
+                        since =
+                            if snapshot then
+                                0
+
+                            else
+                                BinaryNode.attr "version" request |> Maybe.andThen String.toInt |> Maybe.withDefault 0
+
+                        newer =
+                            List.filter (\p -> Maybe.withDefault 0 p.version > since) current.patches
+
+                        page =
+                            List.take 2 newer
+                    in
+                    if model.snapshots && snapshot && not (List.isEmpty current.patches) then
+                        let
+                            ( uploaded, reference ) =
+                                upload MediaCrypto.AppState (snapshotOf c current model) acc
+                        in
+                        ( uploaded
+                        , served
+                            ++ [ { tag = "collection"
+                                 , attrs = [ ( "name", AppState.name c ), ( "version", String.fromInt current.state.version ), ( "has_more_patches", "false" ) ]
+                                 , content =
+                                    nodes
+                                        [ { tag = "snapshot"
+                                          , attrs = []
+                                          , content =
+                                                BinaryNode.Data
+                                                    (message
+                                                        [ ( 1, field reference.key )
+                                                        , ( 2, Protobuf.Encode.string (Maybe.withDefault "" reference.path) )
+                                                        , ( 4, Protobuf.Encode.uint64 (Protobuf.Types.Int64.fromInts 0 (Maybe.withDefault 0 reference.length)) )
+                                                        , ( 5, field (Maybe.withDefault empty reference.sha256) )
+                                                        , ( 6, field (Maybe.withDefault empty reference.encSha256) )
+                                                        ]
+                                                    )
+                                          }
+                                        ]
+                                 }
+                               ]
+                        )
+
+                    else
+                        ( acc
+                        , served
+                            ++ [ { tag = "collection"
+                                 , attrs =
+                                    [ ( "name", AppState.name c )
+                                    , ( "version", List.reverse page |> List.head |> Maybe.andThen .version |> Maybe.withDefault current.state.version |> String.fromInt )
+                                    , ( "has_more_patches"
+                                      , if List.length newer > 2 then
+                                            "true"
+
+                                        else
+                                            "false"
+                                      )
+                                    ]
+                                 , content =
+                                    if List.isEmpty page then
+                                        nodes []
+
+                                    else
+                                        nodes [ { tag = "patches", attrs = [], content = nodes (List.map (\p -> { tag = "patch", attrs = [], content = BinaryNode.Data (AppState.patchToBytes p) }) page) } ]
+                                 }
+                               ]
+                        )
+
+                Nothing ->
+                    ( acc, served ++ [ { tag = "collection", attrs = BinaryNode.attr "name" request |> Maybe.map (\n -> [ ( "name", n ) ]) |> Maybe.withDefault [], content = nodes [ { tag = "error", attrs = [ ( "code", "404" ), ( "text", "unknown collection" ) ], content = BinaryNode.Empty } ] } ] )
+
+        ( after, collections ) =
+            List.foldl serve ( server, [] ) requested
+    in
+    sendNode (\_ -> reply [ { tag = "sync", attrs = [], content = nodes collections } ]) after
+
+
+{-| A collection as a `SyncdSnapshot` at its current version: its live
+records (the last set of each index) and the MAC of its LT-hash, under the
+phone's key.
+-}
+snapshotOf : AppState.Collection -> Collection -> Model -> Bytes.Bytes
+snapshotOf c current model =
+    let
+        live =
+            List.foldl
+                (\( operation, record ) d ->
+                    case operation of
+                        AppState.Set ->
+                            Dict.insert (Base64.fromBytes record.index) record d
+
+                        AppState.Remove ->
+                            Dict.remove (Base64.fromBytes record.index) d
+                )
+                Dict.empty
+                (List.concatMap .mutations current.patches)
+
+        key =
+            List.head model.appKeys |> Maybe.withDefault appKey
+
+        wrapped b =
+            Protobuf.Encode.message [ ( 1, field b ) ]
+    in
+    message
+        [ ( 1, Protobuf.Encode.message [ ( 1, Protobuf.Encode.uint64 (Protobuf.Types.Int64.fromInts 0 current.state.version) ) ] )
+        , ( 2, Protobuf.Encode.list (\r -> Protobuf.Encode.message [ ( 1, wrapped r.index ), ( 2, wrapped r.value ), ( 3, wrapped r.keyId ) ]) (Dict.values live) )
+        , ( 3, field (AppState.snapshotMac current.state.hash current.state.version c (AppState.expand key.data).snapshot) )
+        , ( 4, wrapped key.id )
+        ]
+
+
+{-| From now on, who asks for a snapshot gets one, on the media CDN.
+-}
+servesSnapshots : Server -> Server
+servesSnapshots (Server model) =
+    Server { model | snapshots = True }
+
+
+{-| The patches our client published and the server accepted, as
+`(collection, action)`, oldest first.
+-}
+published : Server -> List ( String, AppState.Action )
+published (Server model) =
+    List.reverse model.published
+
+
+{-| The `<collection>` attributes of every sync query, oldest first.
+-}
+syncRequests : Server -> List (List (List ( String, String )))
+syncRequests (Server model) =
+    List.reverse model.syncRequests
+
+
+{-| The key ids (base64) of every key request the phone got, oldest first.
+-}
+keyRequests : Server -> List (List String)
+keyRequests (Server model) =
+    List.reverse model.keyRequests
 
 
 

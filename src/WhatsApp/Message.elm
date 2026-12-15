@@ -1,5 +1,5 @@
 module WhatsApp.Message exposing
-    ( Message, Body(..), Distribution, Key, Context, Quote
+    ( Message, Body(..), Distribution, SharedKey, Key, Context, Quote
     , decode, text, deviceSent, distribution
     , Encoded, words, reaction, edit, revoke
     , pad, unpad, id
@@ -10,7 +10,7 @@ module WhatsApp.Message exposing
 {-| The end-to-end `Message` protobuf (`WAProto.proto`): the parts this client
 shows and sends, and the padding around it.
 
-@docs Message, Body, Distribution, Key, Context, Quote
+@docs Message, Body, Distribution, SharedKey, Key, Context, Quote
 @docs decode, text, deviceSent, distribution
 @docs Encoded, words, reaction, edit, revoke
 @docs pad, unpad, id
@@ -32,7 +32,9 @@ import WhatsApp.MediaCrypto as MediaCrypto
 {-| A decrypted message: what it says, the chat it was for when it is a copy
 of one we sent from another device, the group sender key it carries, the
 context of its text (the message it quotes, who it mentions, when it
-disappears) and the chunk of history it announces.
+disappears), the chunk of history it announces, and the app-state keys it
+shares (a `protocolMessage` of type `APP_STATE_SYNC_KEY_SHARE`, from our
+phone).
 -}
 type alias Message =
     { body : Body
@@ -40,6 +42,7 @@ type alias Message =
     , distribution : Maybe Distribution
     , context : Context
     , history : Maybe History
+    , keyShare : Maybe (List SharedKey)
     }
 
 
@@ -90,6 +93,13 @@ type alias Distribution =
     { groupId : String, bytes : Bytes.Bytes }
 
 
+{-| An app-state sync key as the phone shares it: its wire id and its 32
+bytes.
+-}
+type alias SharedKey =
+    { id : Bytes.Bytes, data : Bytes.Bytes }
+
+
 
 -- DECODING
 
@@ -106,6 +116,7 @@ type Raw
         , reaction : Maybe { key : Key, text : String, timestamp : Int }
         , protocol : Maybe Body
         , history : Maybe History
+        , keyShare : Maybe (List SharedKey)
         , association : Maybe Int
         , distribution : Maybe Distribution
         , destination : Maybe String
@@ -115,7 +126,7 @@ type Raw
 
 emptyRaw : Raw
 emptyRaw =
-    Raw { conversation = Nothing, extendedText = Nothing, context = Nothing, media = Nothing, reaction = Nothing, protocol = Nothing, history = Nothing, association = Nothing, distribution = Nothing, destination = Nothing, inner = Nothing }
+    Raw { conversation = Nothing, extendedText = Nothing, context = Nothing, media = Nothing, reaction = Nothing, protocol = Nothing, history = Nothing, keyShare = Nothing, association = Nothing, distribution = Nothing, destination = Nothing, inner = Nothing }
 
 
 rawDecoder : Decode.Decoder Raw
@@ -166,7 +177,7 @@ rawDecoder =
         , attached Document
         , attached Audio
         , attached Video
-        , Decode.optional 12 (protocolDecoder (Decode.lazy (\_ -> rawDecoder))) (\v -> update (\r -> { r | protocol = Just v.body, history = v.history }))
+        , Decode.optional 12 (protocolDecoder (Decode.lazy (\_ -> rawDecoder))) (\v -> update (\r -> { r | protocol = Just v.body, history = v.history, keyShare = v.keyShare }))
         , attached Sticker
         , Decode.optional 31 deviceSentDecoder (\v -> update (\r -> { r | destination = v.destination, inner = orElse r.inner v.message }))
         , Decode.optional 35 associationDecoder (\v -> update (\r -> { r | association = v }))
@@ -207,16 +218,28 @@ reactionDecoder =
 
 {-| A `ProtocolMessage`, decoded once for everything it can carry: a revoke,
 an edit (whose new text is in the message it carries) or a
-disappearing-messages setting as its body (other kinds aren't shown), and a
-history sync notification (type 5).
+disappearing-messages setting as its body (other kinds aren't shown), a
+history sync notification (type 5) and an app-state key share (type 6).
 -}
-protocolDecoder : Decode.Decoder Raw -> Decode.Decoder { body : Body, history : Maybe History }
+protocolDecoder : Decode.Decoder Raw -> Decode.Decoder { body : Body, history : Maybe History, keyShare : Maybe (List SharedKey) }
 protocolDecoder raw =
-    Decode.message { key = Nothing, kind = 0, expiration = 0, edited = Nothing, history = Nothing }
+    let
+        bytesField =
+            Decode.message Nothing [ Decode.optional 1 (Decode.map Just Decode.bytes) always ]
+
+        sharedKey =
+            Decode.message { id = Nothing, data = Nothing }
+                [ Decode.optional 1 bytesField (\v r -> { r | id = v })
+                , Decode.optional 2 bytesField (\v r -> { r | data = v })
+                ]
+                |> Decode.map (\r -> Maybe.map2 SharedKey r.id r.data)
+    in
+    Decode.message { key = Nothing, kind = 0, expiration = 0, edited = Nothing, history = Nothing, keys = [] }
         [ Decode.optional 1 keyDecoder (\v r -> { r | key = v })
         , Decode.optional 2 Decode.int32 (\v r -> { r | kind = v })
         , Decode.optional 4 Decode.uint32 (\v r -> { r | expiration = v })
         , Decode.optional 6 (Decode.map Just historyDecoder) (\v r -> { r | history = v })
+        , Decode.optional 7 (Decode.message [] [ Decode.repeated 1 sharedKey identity always ]) (\v r -> { r | keys = v })
         , Decode.optional 14 (Decode.map Just raw) (\v r -> { r | edited = v })
         ]
         |> Decode.map
@@ -228,11 +251,17 @@ protocolDecoder raw =
 
                     else
                         Nothing
+                , keyShare =
+                    if p.kind == 6 then
+                        Just (List.filterMap identity p.keys)
+
+                    else
+                        Nothing
                 }
             )
 
 
-protocolBody : { key : Maybe Key, kind : Int, expiration : Int, edited : Maybe Raw, history : Maybe History } -> Body
+protocolBody : { a | key : Maybe Key, kind : Int, expiration : Int, edited : Maybe Raw } -> Body
 protocolBody p =
     case ( p.kind, p.key ) of
         ( 0, Just key ) ->
@@ -321,6 +350,7 @@ decode bytes =
                 , distribution = distributionOf raw
                 , context = Maybe.withDefault noContext content.context
                 , history = historyOf raw
+                , keyShare = keyShareOf raw
                 }
             )
 
@@ -414,6 +444,16 @@ historyOf (Raw r) =
 
         Nothing ->
             Maybe.andThen historyOf r.inner
+
+
+keyShareOf : Raw -> Maybe (List SharedKey)
+keyShareOf (Raw r) =
+    case r.keyShare of
+        Just keys ->
+            Just keys
+
+        Nothing ->
+            Maybe.andThen keyShareOf r.inner
 
 
 

@@ -21,11 +21,13 @@ import Task
 import Theme
 import Time
 import Url
+import WhatsApp.AppState as AppState
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
 import WhatsApp.Jid as Jid
 import WhatsApp.Media as Media
 import WhatsApp.Message as Message
+import WhatsApp.Sync as Sync
 
 
 
@@ -50,6 +52,7 @@ type alias App =
     , draft : String
     , mode : Mode
     , number : String
+    , archived : Bool
     }
 
 
@@ -239,6 +242,7 @@ initApp server flags url =
     , draft = ""
     , mode = Writing
     , number = ""
+    , archived = False
     }
 
 
@@ -271,6 +275,8 @@ type Msg
     | PickedFile File.File
     | LoadedFile { name : String, mimetype : String, content : Bytes.Bytes }
     | ClickedDownload Chat.Entry
+    | ToggledArchived
+    | ModifiedChat String AppState.Modification
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -527,6 +533,17 @@ updateApp msg app =
             case app.whatsapp of
                 Ready ready ->
                     step (Client.download entry) ready app
+
+                _ ->
+                    ( app, NoEffect )
+
+        ToggledArchived ->
+            ( { app | archived = not app.archived }, NoEffect )
+
+        ModifiedChat jid modification ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.modify jid modification) ready app
 
                 _ ->
                     ( app, NoEffect )
@@ -858,6 +875,23 @@ viewChats app client account me =
     let
         chats =
             Client.chats client
+
+        sync =
+            Client.appState client
+
+        ( archived, inbox ) =
+            Chat.summaries chats
+                |> List.partition (\summary -> (Sync.settings summary.jid sync).archived)
+
+        ( pinned, rest ) =
+            List.partition (\summary -> (Sync.settings summary.jid sync).pinned /= Nothing) inbox
+
+        shown =
+            if app.archived then
+                archived
+
+            else
+                List.sortBy (\summary -> negate (Maybe.withDefault 0 (Sync.settings summary.jid sync).pinned)) pinned ++ rest
     in
     div [ class "grid w-[min(48rem,90vw)] gap-3" ]
         [ p [ class "text-sm text-emerald-600 dark:text-emerald-400" ] [ text ("Online as " ++ me) ]
@@ -867,7 +901,20 @@ viewChats app client account me =
                     [ input [ id "number", attribute "aria-label" "Phone number", type_ "tel", placeholder "Phone number", value app.number, onInput ChangedNumber, class "min-w-0 flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 text-sm dark:border-slate-600" ] []
                     , button [ class "rounded bg-slate-200 px-2 text-sm dark:bg-slate-700" ] [ text "Chat" ]
                     ]
-                , ul [] (List.map (viewSummary client app.chat) (Chat.summaries chats))
+                , if app.archived || not (List.isEmpty archived) then
+                    button [ onClick ToggledArchived, class "px-3 py-1 text-left text-sm text-slate-500 hover:underline" ]
+                        [ text
+                            (if app.archived then
+                                "← Chats"
+
+                             else
+                                "Archived (" ++ String.fromInt (List.length archived) ++ ")"
+                            )
+                        ]
+
+                  else
+                    text ""
+                , ul [ id "chats" ] (List.map (viewSummary client sync app.chat) shown)
                 ]
             , case app.chat of
                 Just jid ->
@@ -878,8 +925,15 @@ viewChats app client account me =
                         textOf id =
                             entries |> List.filter (\e -> e.id == id) |> List.head |> Maybe.map .text
                     in
-                    div [ class "grid grid-rows-[1fr_auto]" ]
-                        [ ul [ attribute "aria-label" "Messages", class "grid content-end gap-2 p-3" ] (List.map (viewEntry client (Jid.isGroup jid) account textOf) entries)
+                    div [ class "grid grid-rows-[auto_1fr_auto]" ]
+                        [ case sync.own of
+                            -- without an app-state key, changes can't be published
+                            Just _ ->
+                                viewChatActions jid chats (Sync.settings jid sync)
+
+                            Nothing ->
+                                div [] []
+                        , ul [ attribute "aria-label" "Messages", class "grid content-end gap-2 p-3" ] (List.map (viewEntry client sync (Jid.isGroup jid) account textOf) entries)
                         , div [ class "grid border-t border-slate-200 dark:border-slate-700" ]
                             [ case app.mode of
                                 Writing ->
@@ -913,11 +967,24 @@ viewChats app client account me =
         ]
 
 
-{-| A chat in the list, named after its group's subject, else the other
-side's push name.
+{-| A chat in the list, named after its group's subject, else the contact's
+name from app-state sync, else the other side's push name, else its JID; with
+its pinned and muted badges, and the unread count (or a dot when it was
+marked unread).
 -}
-viewSummary : Client.Client -> Maybe String -> Chat.Summary -> Html Msg
-viewSummary client selected summary =
+viewSummary : Client.Client -> Sync.Sync -> Maybe String -> Chat.Summary -> Html Msg
+viewSummary client sync selected summary =
+    let
+        settings =
+            Sync.settings summary.jid sync
+
+        badge label symbol on =
+            if on then
+                span [ attribute "aria-label" label, class "text-xs" ] [ text symbol ]
+
+            else
+                text ""
+    in
     li []
         [ button
             [ onClick (SelectedChat summary.jid)
@@ -930,22 +997,22 @@ viewSummary client selected summary =
                 )
             , class "grid w-full gap-0.5 px-3 py-2 text-left hover:bg-slate-100 aria-[current=true]:bg-slate-200 dark:hover:bg-slate-800 dark:aria-[current=true]:bg-slate-700"
             ]
-            [ span [ class "flex items-center justify-between gap-2" ]
-                [ span [ class "font-medium" ]
+            [ span [ class "flex items-center gap-1 font-medium" ]
+                [ span [ class "flex-1 truncate" ]
                     [ text
-                        (case Client.subject summary.jid client of
-                            Just subject ->
-                                subject
-
-                            Nothing ->
-                                Maybe.withDefault summary.jid summary.name
+                        (Client.subject summary.jid client
+                            |> orElse (Sync.contact summary.jid sync)
+                            |> orElse summary.name
+                            |> Maybe.withDefault summary.jid
                         )
                     ]
+                , badge "Pinned" "📌" (settings.pinned /= Nothing)
+                , badge "Muted" "🔇" (settings.muted /= Sync.Unmuted)
                 , if summary.unread > 0 then
                     span [ attribute "aria-label" "Unread", class "rounded-full bg-emerald-600 px-1.5 text-xs font-medium text-white" ] [ text (String.fromInt summary.unread) ]
 
                   else
-                    text ""
+                    badge "Unread" "●" settings.unread
                 ]
             , span [ class "truncate text-sm text-slate-500" ] [ text summary.last.text ]
             ]
@@ -966,10 +1033,10 @@ viewComposing label =
 carry it), who wrote it in a group, what it says, how far ours got, the
 reactions to it and what we can do with it; or a line about the chat.
 `account` is our JID; our reaction is under its user. A media message shows
-its attachment above its text.
+its attachment above its text, and a starred one a star.
 -}
-viewEntry : Client.Client -> Bool -> String -> (String -> Maybe String) -> Chat.Entry -> Html Msg
-viewEntry client inGroup account textOf entry =
+viewEntry : Client.Client -> Sync.Sync -> Bool -> String -> (String -> Maybe String) -> Chat.Entry -> Html Msg
+viewEntry client sync inGroup account textOf entry =
     let
         own =
             Jid.parse account |> Maybe.map Jid.user |> Maybe.withDefault account
@@ -1061,7 +1128,12 @@ viewEntry client inGroup account textOf entry =
                     Nothing ->
                         text ""
                 , span []
-                    [ text entry.text
+                    [ if Sync.starred entry sync then
+                        span [ attribute "aria-label" "Starred" ] [ text "★ " ]
+
+                      else
+                        text ""
+                    , text entry.text
                     , case entry.revision of
                         Chat.Edited ->
                             span [ class "ml-2 text-xs opacity-70" ] [ text "edited" ]
@@ -1209,6 +1281,52 @@ viewAttachment entry attachment =
             Media.Failed reason ->
                 [ thumbnail, text ("Couldn't get the file: " ++ reason), fetch "Try again" ]
         )
+
+
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse fallback first =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            fallback
+
+
+{-| Pin, archive, mute and mark read: changes the phone and every other
+device see too.
+-}
+viewChatActions : String -> Chat.Chats -> Sync.Settings -> Html Msg
+viewChatActions jid chats settings =
+    let
+        action label modification =
+            button [ onClick (ModifiedChat jid modification), class "rounded bg-slate-200 px-2 py-0.5 text-xs dark:bg-slate-700" ] [ text label ]
+
+        last =
+            Sync.last jid chats
+    in
+    div [ class "flex flex-wrap gap-1 border-b border-slate-200 p-2 dark:border-slate-700" ]
+        [ if settings.pinned == Nothing then
+            action "Pin" (AppState.PinChat True)
+
+          else
+            action "Unpin" (AppState.PinChat False)
+        , if settings.archived then
+            action "Unarchive" (AppState.ArchiveChat { archived = False, last = last })
+
+          else
+            action "Archive" (AppState.ArchiveChat { archived = True, last = last })
+        , if settings.muted == Sync.Unmuted then
+            action "Mute" (AppState.MuteChat { muted = True, until = Nothing })
+
+          else
+            action "Unmute" (AppState.MuteChat { muted = False, until = Nothing })
+        , if settings.unread then
+            action "Mark read" (AppState.MarkChatRead { read = True, last = last })
+
+          else
+            action "Mark unread" (AppState.MarkChatRead { read = False, last = last })
+        ]
 
 
 linkButton : String -> Html Msg
