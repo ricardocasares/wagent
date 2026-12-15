@@ -1,6 +1,6 @@
 module WhatsApp.Messages exposing
     ( Store, Me, load, preKey, addPreKeys, clear, address
-    , Received, receive
+    , Received, receive, text
     , Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
     , membersQuery, recipients, encryptGroup, rekey
     )
@@ -10,7 +10,7 @@ encrypting what we send, as pure steps. The client chains them with its
 queries.
 
 @docs Store, Me, load, preKey, addPreKeys, clear, address
-@docs Received, receive
+@docs Received, receive, text
 @docs Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
 @docs membersQuery, recipients, encryptGroup, rekey
 
@@ -196,13 +196,15 @@ address jid =
 
 
 {-| What a `<message>` stanza amounts to: the entry to show (if it says
-something) or the change it makes to an earlier one (a reaction, an edit, a
-revoke), whether any part decrypted, the receipt to send, and the changed
-keys.
+something) and its media, or the change it makes to an earlier one (a
+reaction, an edit, a revoke), a history-sync chunk our own phone announced,
+whether any part decrypted, the receipt to send, and the changed keys.
 -}
 type alias Received =
     { entry : Maybe Chat.Entry
+    , media : Maybe Message.MediaMessage
     , change : Maybe Change.Change
+    , history : Maybe Message.History
     , decrypted : Bool
     , receipt : Maybe BinaryNode.Node
     , store : Store
@@ -222,7 +224,7 @@ receive me node drbg store =
             BinaryNode.attr name node
 
         nothing =
-            { entry = Nothing, change = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
+            { entry = Nothing, media = Nothing, change = Nothing, history = Nothing, decrypted = False, receipt = Nothing, store = store, drbg = drbg, saves = [] }
     in
     case ( attr "id", attr "from", Maybe.andThen (route me node) (attr "from") ) of
         ( Just id, Just _, Just r ) ->
@@ -281,6 +283,19 @@ receive me node drbg store =
                                     }
                                 )
                     , change = change me r chat message.body
+                    , media =
+                        case message.body of
+                            Message.Media m ->
+                                Just m
+
+                            _ ->
+                                Nothing
+                    , history =
+                        if r.fromMe then
+                            message.history
+
+                        else
+                            Nothing
                     , decrypted = True
                     , receipt = Just (receipt id r node)
                     , store = parts.store
@@ -479,8 +494,8 @@ text body =
         Message.Text t ->
             Just t
 
-        Message.Media { kind, caption } ->
-            Just ("[" ++ kind ++ "]" ++ (caption |> Maybe.map ((++) " ") |> Maybe.withDefault ""))
+        Message.Media m ->
+            Just ("[" ++ Message.kindToString m.kind ++ "]" ++ (orElse m.name m.caption |> Maybe.map ((++) " ") |> Maybe.withDefault ""))
 
         Message.Disappearing 0 ->
             Just "Disappearing messages turned off"
@@ -878,7 +893,7 @@ encryptGroup me addressing outgoing targets drbg store =
             SenderKey.encrypt (Message.pad (firstByte random) outgoing.message.bytes) drbg2 key
 
         fanned =
-            fanOut me (always handover) [] (recipients outgoing targets store) drbg3 store
+            fanOut me (always handover) outgoing.message.enc (recipients outgoing targets store) drbg3 store
 
         holders =
             Set.union (Set.fromList fanned.sent) (Dict.get group store.holders |> Maybe.withDefault Set.empty)
@@ -988,6 +1003,16 @@ fanOut me payload encAttrs targets drbg store =
 
 
 -- BYTES
+
+
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse first second =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            second
 
 
 firstByte : Bytes.Bytes -> Int

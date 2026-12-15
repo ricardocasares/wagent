@@ -1,23 +1,31 @@
-module Main exposing (Effect(..), Model, Msg(..), fromJs, init, main, update, view)
+module Main exposing (Effect(..), Model, Msg(..), fromJs, fromResponse, init, main, update, view)
 
+import Base64
 import Browser
 import Browser.Navigation as Nav
 import Bytes
 import Dict
-import Html exposing (Html, a, button, div, form, h1, input, li, nav, p, pre, span, text, ul)
-import Html.Attributes exposing (attribute, class, classList, id, placeholder, type_, value)
+import File
+import File.Select
+import Html exposing (Html, a, audio, button, div, form, h1, img, input, li, nav, p, pre, span, text, ul, video)
+import Html.Attributes exposing (alt, attribute, class, classList, controls, download, href, id, placeholder, src, type_, value)
 import Html.Events exposing (onClick, onInput, onSubmit)
+import Http
 import InteropDefinitions
 import InteropPorts
 import Json.Decode
+import Process
 import QRCode
 import Route
+import Task
 import Theme
 import Time
 import Url
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
 import WhatsApp.Jid as Jid
+import WhatsApp.Media as Media
+import WhatsApp.Message as Message
 
 
 
@@ -111,6 +119,10 @@ type Effect
     | SendToJs InteropDefinitions.FromElm
     | PushUrl String
     | Load String
+    | Fetch Client.Request
+    | SelectFile
+    | ReadFile File.File
+    | Defer Msg
 
 
 perform : Nav.Key -> Effect -> Cmd Msg
@@ -133,6 +145,53 @@ perform key effect =
 
         Load url ->
             Nav.load url
+
+        Fetch request ->
+            Http.request
+                { method = request.method
+                , headers = []
+                , url = request.url
+                , body =
+                    if request.method == "GET" then
+                        Http.emptyBody
+
+                    else
+                        Http.bytesBody "application/octet-stream" request.body
+                , expect = Http.expectBytesResponse (Fetched request.transfer) fromResponse
+                , timeout = Nothing
+                , tracker = Nothing
+                }
+
+        SelectFile ->
+            File.Select.file [] PickedFile
+
+        ReadFile file ->
+            File.toBytes file |> Task.perform (\content -> LoadedFile { name = File.name file, mimetype = File.mime file, content = content })
+
+        Defer msg ->
+            -- A timeout, so the browser renders before `msg`.
+            Process.sleep 0 |> Task.perform (\_ -> msg)
+
+
+{-| A CDN response as the client takes it: the body of a 2xx, else why not.
+-}
+fromResponse : Http.Response Bytes.Bytes -> Result String Bytes.Bytes
+fromResponse response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            Ok body
+
+        Http.BadStatus_ metadata _ ->
+            Err ("HTTP " ++ String.fromInt metadata.statusCode)
+
+        Http.BadUrl_ url ->
+            Err ("bad URL " ++ url)
+
+        Http.Timeout_ ->
+            Err "timed out"
+
+        Http.NetworkError_ ->
+            Err "network error"
 
 
 {-| What arrives on the `interopToElm` port.
@@ -206,6 +265,12 @@ type Msg
     | ClickedEdit String
     | ClickedDelete String
     | ClickedCancel
+    | Fetched Client.Transfer (Result String Bytes.Bytes)
+    | Resumed
+    | ClickedAttach
+    | PickedFile File.File
+    | LoadedFile { name : String, mimetype : String, content : Bytes.Bytes }
+    | ClickedDownload Chat.Entry
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -428,6 +493,44 @@ updateApp msg app =
                 digits ->
                     ( { app | chat = Just (digits ++ "@s.whatsapp.net"), number = "" } |> compose, NoEffect )
 
+        Fetched transfer result ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.fetched transfer result) ready app
+
+                _ ->
+                    ( app, NoEffect )
+
+        Resumed ->
+            case app.whatsapp of
+                Ready ready ->
+                    step Client.resume ready app
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClickedAttach ->
+            ( app, SelectFile )
+
+        PickedFile file ->
+            ( app, ReadFile file )
+
+        LoadedFile file ->
+            case ( app.whatsapp, app.chat ) of
+                ( Ready ready, Just chat ) ->
+                    step (Client.sendMedia { chat = chat, name = file.name, mimetype = file.mimetype, content = file.content }) ready app
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClickedDownload entry ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.download entry) ready app
+
+                _ ->
+                    ( app, NoEffect )
+
         TimerElapsed which ->
             case app.whatsapp of
                 Ready ready ->
@@ -530,6 +633,12 @@ run outs ready app =
                 ( Client.Save more, _ ) ->
                     ( r, messages, entries ++ List.map (\( key, value ) -> { key = key, value = value }) more )
 
+                ( Client.Fetch _, _ ) ->
+                    ( r, messages, entries )
+
+                ( Client.Later, _ ) ->
+                    ( r, messages, entries )
+
         ( final, sent, written ) =
             List.foldl carryOut ( ready, [], [] ) outs
 
@@ -539,8 +648,23 @@ run outs ready app =
 
             else
                 [ InteropDefinitions.WriteDatabase { db = final.db, entries = written } ]
+
+        others =
+            List.filterMap
+                (\out ->
+                    case out of
+                        Client.Fetch request ->
+                            Just (Fetch request)
+
+                        Client.Later ->
+                            Just (Defer Resumed)
+
+                        _ ->
+                            Nothing
+                )
+                outs
     in
-    ( { app | whatsapp = Ready final }, Batch (List.map SendToJs (List.reverse sent ++ write)) )
+    ( { app | whatsapp = Ready final }, Batch (List.map SendToJs (List.reverse sent ++ write) ++ others) )
 
 
 subscriptions : Model -> Sub Msg
@@ -755,7 +879,7 @@ viewChats app client account me =
                             entries |> List.filter (\e -> e.id == id) |> List.head |> Maybe.map .text
                     in
                     div [ class "grid grid-rows-[1fr_auto]" ]
-                        [ ul [ attribute "aria-label" "Messages", class "grid content-end gap-2 p-3" ] (List.map (viewEntry (Jid.isGroup jid) account textOf) entries)
+                        [ ul [ attribute "aria-label" "Messages", class "grid content-end gap-2 p-3" ] (List.map (viewEntry client (Jid.isGroup jid) account textOf) entries)
                         , div [ class "grid border-t border-slate-200 dark:border-slate-700" ]
                             [ case app.mode of
                                 Writing ->
@@ -767,7 +891,8 @@ viewChats app client account me =
                                 Editing _ ->
                                     viewComposing "Editing message"
                             , form [ onSubmit SentDraft, class "flex gap-2 p-2" ]
-                                [ input [ id "draft", attribute "aria-label" "Message", placeholder "Message", value app.draft, onInput ChangedDraft, class "flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
+                                [ button [ type_ "button", onClick ClickedAttach, class "rounded bg-slate-200 px-3 py-1 dark:bg-slate-700" ] [ text "Attach" ]
+                                , input [ id "draft", attribute "aria-label" "Message", placeholder "Message", value app.draft, onInput ChangedDraft, class "flex-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
                                 , button [ class "rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500" ]
                                     [ text
                                         (case app.mode of
@@ -840,10 +965,11 @@ viewComposing label =
 {-| A message: the one it quotes (its text, or ours when the reply didn't
 carry it), who wrote it in a group, what it says, how far ours got, the
 reactions to it and what we can do with it; or a line about the chat.
-`account` is our JID; our reaction is under its user.
+`account` is our JID; our reaction is under its user. A media message shows
+its attachment above its text.
 -}
-viewEntry : Bool -> String -> (String -> Maybe String) -> Chat.Entry -> Html Msg
-viewEntry inGroup account textOf entry =
+viewEntry : Client.Client -> Bool -> String -> (String -> Maybe String) -> Chat.Entry -> Html Msg
+viewEntry client inGroup account textOf entry =
     let
         own =
             Jid.parse account |> Maybe.map Jid.user |> Maybe.withDefault account
@@ -928,6 +1054,12 @@ viewEntry inGroup account textOf entry =
 
                   else
                     text ""
+                , case Client.attachment entry client of
+                    Just attachment ->
+                        viewAttachment entry attachment
+
+                    Nothing ->
+                        text ""
                 , span []
                     [ text entry.text
                     , case entry.revision of
@@ -1002,6 +1134,81 @@ viewTicks status =
                     ( "Failed", "!", "text-red-200" )
     in
     span [ attribute "aria-label" label, class ("ml-2 text-xs " ++ color) ] [ text ticks ]
+
+
+{-| The file once it is here (images and stickers inline, players for audio
+and video, a download link for documents), else its thumbnail and a button
+to fetch it.
+-}
+viewAttachment : Chat.Entry -> Media.Attachment -> Html Msg
+viewAttachment entry attachment =
+    let
+        m =
+            attachment.media
+
+        mimetype =
+            Maybe.withDefault
+                (case m.kind of
+                    Message.Image ->
+                        "image/jpeg"
+
+                    Message.Video ->
+                        "video/mp4"
+
+                    Message.Audio ->
+                        "audio/ogg"
+
+                    Message.Document ->
+                        "application/octet-stream"
+
+                    Message.Sticker ->
+                        "image/webp"
+                )
+                m.mimetype
+
+        dataUrl kind bytes =
+            "data:" ++ kind ++ ";base64," ++ Base64.fromBytes bytes
+
+        thumbnail =
+            case m.thumbnail of
+                Just bytes ->
+                    img [ src (dataUrl "image/jpeg" bytes), alt "Thumbnail", class "max-w-64 rounded blur-sm" ] []
+
+                Nothing ->
+                    text ""
+
+        fetch label =
+            button [ onClick (ClickedDownload entry), class "rounded bg-black/10 px-2 py-0.5 text-sm" ] [ text label ]
+    in
+    div [ class "grid gap-1 py-1" ]
+        (case attachment.content of
+            Media.Ready bytes ->
+                [ case m.kind of
+                    Message.Image ->
+                        img [ src (dataUrl mimetype bytes), alt entry.text, class "max-w-64 rounded" ] []
+
+                    Message.Sticker ->
+                        img [ src (dataUrl mimetype bytes), alt entry.text, class "size-32" ] []
+
+                    Message.Video ->
+                        video [ src (dataUrl mimetype bytes), controls True, class "max-w-64 rounded" ] []
+
+                    Message.Audio ->
+                        audio [ src (dataUrl mimetype bytes), controls True ] []
+
+                    Message.Document ->
+                        a [ href (dataUrl mimetype bytes), download (Maybe.withDefault "file" m.name), class "underline" ] [ text ("Save " ++ Maybe.withDefault "file" m.name) ]
+                ]
+
+            Media.Remote ->
+                [ thumbnail, fetch "Download" ]
+
+            Media.Downloading ->
+                [ thumbnail, text "Downloading…" ]
+
+            Media.Failed reason ->
+                [ thumbnail, text ("Couldn't get the file: " ++ reason), fetch "Try again" ]
+        )
 
 
 linkButton : String -> Html Msg

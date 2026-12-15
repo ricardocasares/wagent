@@ -12,16 +12,22 @@ module FakeWhatsApp exposing
     , contactRemovesDevice
     , contactRetries
     , contactSends
+    , contactSendsMedia
     , contactSendsMessage
     , contactSendsUnreadable
     , disconnect
+    , download
+    , forgetMedia
     , groupJid
+    , http
     , inbox
     , leaves
+    , media
     , memberSends
     , messages
     , new
     , phoneJid
+    , phoneSendsHistory
     , preKeys
     , receive
     , received
@@ -37,7 +43,9 @@ test against: the Noise responder with its own certificate chain, QR linking,
 login, the iq queries a fresh device makes, and people with real Signal
 sessions: Ana and Bob, contacts, and the account's phone. The three of them
 and our client are a group, whose members write with sender keys of their
-own. Pure, like the client.
+own. Pure, like the client. A media CDN answers HTTP (`http`): uploads
+authorised by the `media_conn` it hands out, and downloads of what was
+uploaded.
 -}
 
 import Bytes
@@ -47,11 +55,14 @@ import Crypto
 import Curve25519
 import Dict
 import Drbg
+import Flate
 import Protobuf.Decode
 import Protobuf.Encode
+import Protobuf.Types.Int64
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Client as Client
 import WhatsApp.Creds as Creds
+import WhatsApp.MediaCrypto as MediaCrypto
 import WhatsApp.Message as Message
 import WhatsApp.SenderKey as SenderKey
 import WhatsApp.Signal as Signal
@@ -77,6 +88,7 @@ type alias Model =
     , group : { subject : String, members : List String }
     , clock : Int
     , refuse : Bool
+    , cdn : Dict.Dict String Bytes.Bytes
     }
 
 
@@ -163,6 +175,7 @@ new =
                 , group = { subject = "Weekend plans", members = [ anaJid, bobJid, ownerJid ] }
                 , clock = 1765700000
                 , refuse = False
+                , cdn = Dict.empty
                 }
 
         _ ->
@@ -545,6 +558,15 @@ respond node ((Server model) as server) =
         ( "iq", Just "w:p", _ ) ->
             result [] server
 
+        ( "iq", Just "w:m", Just "media_conn" ) ->
+            result
+                [ { tag = "media_conn"
+                  , attrs = [ ( "auth", cdnAuth ), ( "ttl", "300" ) ]
+                  , content = nodes [ { tag = "host", attrs = [ ( "hostname", "mmg.whatsapp.net" ) ], content = BinaryNode.Empty } ]
+                  }
+                ]
+                server
+
         ( "iq", _, Just "pair-device-sign" ) ->
             -- Linked: the server restarts the stream so the device logs in.
             sendNode (\_ -> { tag = "stream:error", attrs = [ ( "code", "515" ) ], content = BinaryNode.Empty }) server
@@ -568,8 +590,15 @@ contactSends said =
 {-| Ana sends any encoded `Message`: a reaction, an edit, a reply, …
 -}
 contactSendsMessage : Bytes.Bytes -> Server -> ( Server, List Output )
-contactSendsMessage said ((Server model) as server) =
-    case ( Dict.get anaJid model.parties, model.bundle ) of
+contactSendsMessage =
+    sends anaJid [ ( "notify", "Ana" ) ]
+
+
+{-| Someone (Ana, or the phone) sends our client a message.
+-}
+sends : String -> List ( String, String ) -> Bytes.Bytes -> Server -> ( Server, List Output )
+sends from extra plaintext ((Server model) as server) =
+    case ( Dict.get from model.parties, model.bundle ) of
         ( Just ana, Just clientBundle ) ->
             let
                 started =
@@ -587,7 +616,7 @@ contactSendsMessage said ((Server model) as server) =
                             Drbg.bytes 1 drbg
 
                         ( encrypted, next ) =
-                            Signal.encrypt ana.creds (Message.pad (firstByte random) said) session
+                            Signal.encrypt ana.creds (Message.pad (firstByte random) plaintext) session
 
                         ( kind, ciphertext ) =
                             case encrypted of
@@ -603,11 +632,11 @@ contactSendsMessage said ((Server model) as server) =
                     sendNode
                         (\id ->
                             { tag = "message"
-                            , attrs = [ ( "from", anaJid ), ( "id", "ANA" ++ id ), ( "t", String.fromInt clock ), ( "type", "text" ), ( "notify", "Ana" ) ]
+                            , attrs = [ ( "from", from ), ( "id", "ANA" ++ id ), ( "t", String.fromInt clock ), ( "type", "text" ) ] ++ extra
                             , content = nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ) ], content = BinaryNode.Data ciphertext } ]
                             }
                         )
-                        (Server { model | clock = clock, parties = Dict.insert anaJid { ana | session = Just next, drbg = drbg2 } model.parties })
+                        (Server { model | clock = clock, parties = Dict.insert from { ana | session = Just next, drbg = drbg2 } model.parties })
 
                 Nothing ->
                     ( server, [] )
@@ -1335,6 +1364,225 @@ bigEndian b =
 bigEndianBytes : Int -> Int -> Bytes.Bytes
 bigEndianBytes width n =
     bytes (List.map (\i -> modBy 256 (n // (256 ^ i))) (List.reverse (List.range 0 (width - 1))))
+
+
+
+-- MEDIA
+
+
+cdnAuth : String
+cdnAuth =
+    "fake+auth/="
+
+
+{-| The media CDN: `POST /mms/<type>/<token>?auth=…&token=…` stores the body
+under a path named after its hash (if the auth and token are right), `GET`
+serves what is stored.
+-}
+http : { method : String, url : String, body : Bytes.Bytes } -> Server -> ( Server, { status : Int, body : Bytes.Bytes } )
+http request ((Server model) as server) =
+    let
+        path =
+            case String.split "/" request.url of
+                "https:" :: "" :: "mmg.whatsapp.net" :: rest ->
+                    Just ("/" ++ String.join "/" rest)
+
+                _ ->
+                    Nothing
+
+        token =
+            MediaCrypto.uploadToken (Crypto.sha256 request.body)
+
+        notFound =
+            ( server, { status = 404, body = empty } )
+    in
+    case ( request.method, path ) of
+        ( "GET", Just p ) ->
+            case Dict.get p model.cdn of
+                Just data ->
+                    ( server, { status = 200, body = data } )
+
+                Nothing ->
+                    notFound
+
+        ( "POST", Just p ) ->
+            case String.split "?" p of
+                [ route, query ] ->
+                    if List.member route (List.map (\kind -> kind ++ "/" ++ token) [ "/mms/image", "/mms/video", "/mms/audio", "/mms/document" ]) && query == "auth=fake%2Bauth%2F%3D&token=" ++ token then
+                        let
+                            stored =
+                                "/v/t62.7118-24/" ++ token ++ "?ccb=11-4"
+                        in
+                        ( Server { model | cdn = Dict.insert stored request.body model.cdn }
+                        , { status = 200, body = utf8 ("{\"url\":\"https://mmg.whatsapp.net" ++ stored ++ "\",\"direct_path\":\"" ++ stored ++ "\"}") }
+                        )
+
+                    else
+                        ( server, { status = 401, body = empty } )
+
+                _ ->
+                    notFound
+
+        _ ->
+            notFound
+
+
+{-| Encrypts a file and puts it on the CDN, as a phone does before sending.
+-}
+upload : MediaCrypto.Kind -> Bytes.Bytes -> Server -> ( Server, MediaCrypto.Reference )
+upload kind content (Server model) =
+    let
+        ( key, drbg ) =
+            Drbg.bytes 32 model.drbg
+
+        encrypted =
+            MediaCrypto.encrypt kind key content
+                |> Maybe.withDefault { data = empty, sha256 = empty, encSha256 = empty, length = 0 }
+
+        path =
+            "/phone/" ++ MediaCrypto.uploadToken encrypted.encSha256
+    in
+    ( Server { model | drbg = drbg, cdn = Dict.insert path encrypted.data model.cdn }
+    , { key = key, path = Just path, url = Just ("https://mmg.whatsapp.net" ++ path), sha256 = Just encrypted.sha256, encSha256 = Just encrypted.encSha256, length = Just encrypted.length }
+    )
+
+
+{-| Ana sends a file: an image, a document, …, with a caption and a
+thumbnail.
+-}
+contactSendsMedia : { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String } -> Server -> ( Server, List Output )
+contactSendsMedia file server =
+    let
+        cryptoKind =
+            case file.kind of
+                Message.Image ->
+                    MediaCrypto.Image
+
+                Message.Video ->
+                    MediaCrypto.Video
+
+                Message.Audio ->
+                    MediaCrypto.Audio
+
+                Message.Document ->
+                    MediaCrypto.Document
+
+                Message.Sticker ->
+                    MediaCrypto.Sticker
+
+        ( uploaded, reference ) =
+            upload cryptoKind file.content server
+    in
+    sends anaJid
+        [ ( "notify", "Ana" ) ]
+        (Message.media
+            { kind = file.kind
+            , caption = file.caption
+            , mimetype = Just file.mimetype
+            , name = file.name
+            , thumbnail = Just (bytes [ 255, 216, 255, 224 ])
+            , reference = Just reference
+            , timestamp = Just 1765700000
+            }
+        ).bytes
+        uploaded
+
+
+{-| The media messages someone got from our client, oldest first.
+-}
+media : String -> Server -> List Message.MediaMessage
+media jid (Server model) =
+    Dict.get jid model.parties
+        |> Maybe.map .got
+        |> Maybe.withDefault []
+        |> List.reverse
+        |> List.filterMap
+            (\m ->
+                case m.body of
+                    Message.Media file ->
+                        Just file
+
+                    _ ->
+                        Nothing
+            )
+
+
+{-| The CDN lets every file expire.
+-}
+forgetMedia : Server -> Server
+forgetMedia (Server model) =
+    Server { model | cdn = Dict.empty }
+
+
+{-| What the CDN holds at a reference's path.
+-}
+download : MediaCrypto.Reference -> Server -> Maybe Bytes.Bytes
+download reference (Server model) =
+    reference.path |> Maybe.andThen (\p -> Dict.get p model.cdn)
+
+
+{-| The phone sends a chunk of history (sync type 3, recent) as a blob on the
+CDN: conversations with a name and their messages, newest first like the
+phone lists them.
+-}
+phoneSendsHistory : List { chat : String, name : String, messages : List { id : String, fromMe : Bool, text : String, timestamp : Int } } -> Server -> ( Server, List Output )
+phoneSendsHistory conversations server =
+    let
+        int64 n =
+            Protobuf.Encode.uint64 (Protobuf.Types.Int64.fromInts 0 n)
+
+        webMessage chat m =
+            message
+                [ ( 1, Protobuf.Encode.message [ ( 1, Protobuf.Encode.string chat ), ( 2, Protobuf.Encode.bool m.fromMe ), ( 3, Protobuf.Encode.string m.id ) ] )
+                , ( 2, field (Message.text m.text) )
+                , ( 3, int64 m.timestamp )
+                ]
+
+        conversation c =
+            Protobuf.Encode.message
+                [ ( 1, Protobuf.Encode.string c.chat )
+                , ( 2, Protobuf.Encode.list (\m -> Protobuf.Encode.message [ ( 1, field (webMessage c.chat m) ), ( 2, int64 1 ) ]) (List.reverse c.messages) )
+                , ( 13, Protobuf.Encode.string c.name )
+                ]
+
+        chunk =
+            message
+                [ ( 1, Protobuf.Encode.int32 3 )
+                , ( 2, Protobuf.Encode.list conversation conversations )
+                , ( 5, Protobuf.Encode.uint32 1 )
+                , ( 6, Protobuf.Encode.uint32 100 )
+                ]
+
+        ( uploaded, reference ) =
+            upload MediaCrypto.History (Flate.deflateZlib chunk) server
+
+        notification =
+            message
+                [ ( 12
+                  , Protobuf.Encode.message
+                        [ ( 2, Protobuf.Encode.int32 5 )
+                        , ( 6
+                          , Protobuf.Encode.message
+                                [ ( 1, field (Maybe.withDefault empty reference.sha256) )
+                                , ( 2, int64 (Maybe.withDefault 0 reference.length) )
+                                , ( 3, field reference.key )
+                                , ( 4, field (Maybe.withDefault empty reference.encSha256) )
+                                , ( 5, Protobuf.Encode.string (Maybe.withDefault "" reference.path) )
+                                , ( 6, Protobuf.Encode.int32 3 )
+                                , ( 7, Protobuf.Encode.uint32 1 )
+                                , ( 9, Protobuf.Encode.uint32 100 )
+                                ]
+                          )
+                        ]
+                  )
+                ]
+    in
+    sends ownerJid [ ( "category", "peer" ) ] notification uploaded
+
+
+utf8 : String -> Bytes.Bytes
+utf8 string =
+    Bytes.Encode.encode (Bytes.Encode.string string)
 
 
 

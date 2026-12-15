@@ -2,16 +2,20 @@ module EndToEndTest exposing (suite)
 
 {-| The whole app against `FakeWhatsApp`, with the JavaScript side (IndexedDB,
 WebSocket, localStorage) simulated in Elm: every value the app sends out is
-answered the way `main.ts` would, until the app goes quiet.
+answered the way `main.ts` would, until the app goes quiet. HTTP requests go
+to the fake's media CDN (bodies travel base64-encoded through
+`SimulatedEffect.Http`, which only speaks strings).
 -}
 
 import Base64
 import Bytes
+import Bytes.Encode
 import Dict
 import Expect
 import FakeWhatsApp
 import Hex
 import Html.Attributes
+import Http
 import InteropPorts
 import Json.Decode
 import Json.Encode
@@ -19,15 +23,19 @@ import Main
 import ProgramTest
 import Protobuf.Encode
 import SimulatedEffect.Cmd
+import SimulatedEffect.Http
 import SimulatedEffect.Navigation
 import SimulatedEffect.Ports
+import SimulatedEffect.Task
 import Test
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
+import Test.Http
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
 import WhatsApp.Device as Device
+import WhatsApp.MediaCrypto as MediaCrypto
 import WhatsApp.Message as Message
 
 
@@ -242,6 +250,89 @@ suite =
                     |> elapse Client.RotateQr
                     |> elapse Client.RotateQr
                     |> expectView [ Selector.text "The QR code expired." ]
+        , Test.test "an image from a contact is downloaded and shown" <|
+            \() ->
+                linked
+                    |> contactSendsMedia { kind = Message.Image, content = picture, mimetype = "image/png", caption = Just "a cat", name = Nothing }
+                    |> openChat "Ana"
+                    |> Expect.all
+                        [ expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.src ("data:image/png;base64," ++ Base64.fromBytes picture)) ]
+                        , expectView [ Selector.text "[image] a cat" ]
+                        ]
+        , Test.test "a document shows its thumbnail, and downloads on demand" <|
+            \() ->
+                linked
+                    |> contactSendsMedia { kind = Message.Document, content = picture, mimetype = "application/pdf", caption = Nothing, name = Just "report.pdf" }
+                    |> openChat "Ana"
+                    |> Expect.all
+                        [ expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "Thumbnail") ]
+                        , expectView [ Selector.tag "button", Selector.containing [ Selector.text "Download" ] ]
+                        , clickButton "Download" >> expectView [ Selector.tag "a", Selector.attribute (Html.Attributes.href ("data:application/pdf;base64," ++ Base64.fromBytes picture)) ]
+                        ]
+        , Test.test "a received file whose blob is gone can't be had" <|
+            \() ->
+                linked
+                    |> contactSendsMedia { kind = Message.Document, content = picture, mimetype = "application/pdf", caption = Nothing, name = Just "report.pdf" }
+                    |> openChat "Ana"
+                    |> withServer FakeWhatsApp.forgetMedia
+                    |> clickButton "Download"
+                    |> expectView [ Selector.text "Couldn't get the file: HTTP 404" ]
+        , Test.test "a picked file is uploaded and sent: Ana decrypts the message and the file" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> pickFile { name = "notes.txt", mimetype = "text/plain", content = picture }
+                    |> Expect.all
+                        [ \run ->
+                            FakeWhatsApp.media FakeWhatsApp.anaJid run.world.server
+                                |> List.map
+                                    (\m ->
+                                        ( ( Message.kindToString m.kind, m.name, m.mimetype )
+                                        , m.reference
+                                            |> Maybe.andThen (\r -> FakeWhatsApp.download r run.world.server |> Maybe.map (MediaCrypto.decrypt MediaCrypto.Document r))
+                                            |> Maybe.map (Result.map Base64.fromBytes)
+                                        )
+                                    )
+                                |> Expect.equal [ ( ( "document", Just "notes.txt", Just "text/plain" ), Just (Ok (Base64.fromBytes picture)) ) ]
+                        , \run -> FakeWhatsApp.media "15551234567@s.whatsapp.net" run.world.server |> List.map .name |> Expect.equal [ Just "notes.txt" ]
+                        , expectView [ Selector.tag "a", Selector.attribute (Html.Attributes.download "notes.txt") ]
+                        , \run -> sentMessageTypes run |> Expect.equal [ ( "media", [ "document", "document" ] ) ]
+                        ]
+        , Test.test "a picked file goes to a group under our sender key, mediatype on every enc" <|
+            \() ->
+                linked
+                    |> fromServer (FakeWhatsApp.memberSends FakeWhatsApp.anaJid "¿quedamos?")
+                    |> openChat "Weekend plans"
+                    |> pickFile { name = "notes.txt", mimetype = "text/plain", content = picture }
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.media FakeWhatsApp.bobJid run.world.server |> List.map .name |> Expect.equal [ Just "notes.txt" ]
+                        , \run -> FakeWhatsApp.media FakeWhatsApp.anaJid run.world.server |> List.map .name |> Expect.equal [ Just "notes.txt" ]
+                        , \run ->
+                            FakeWhatsApp.received run.world.server
+                                |> List.filter (\node -> node.tag == "message" && BinaryNode.attr "to" node == Just FakeWhatsApp.groupJid)
+                                |> List.map
+                                    (\node ->
+                                        ( BinaryNode.attr "type" node
+                                        , List.filterMap (BinaryNode.attr "mediatype") (BinaryNode.children "enc" node)
+                                        , BinaryNode.child "participants" node
+                                            |> Maybe.map (BinaryNode.children "to" >> List.filterMap (BinaryNode.child "enc") >> List.filterMap (BinaryNode.attr "mediatype"))
+                                            |> Maybe.withDefault []
+                                        )
+                                    )
+                                |> Expect.equal [ ( Just "media", [ "document" ], [ "document", "document", "document" ] ) ]
+                        ]
+        , Test.test "history sync imports the phone's chats" <|
+            \() ->
+                linked
+                    |> phoneSendsHistory history
+                    |> Expect.all
+                        [ expectView [ Selector.text "Bob" ]
+                        , openChat "Bob" >> expectView [ Selector.text "are you coming?" ]
+                        , openChat "Bob" >> expectView [ Selector.text "on my way" ]
+                        , \run -> sentReceipts run |> List.member ( "hist_sync", "15551234567@s.whatsapp.net" ) |> Expect.equal True
+                        , \run -> Dict.keys run.world.db |> List.filter (String.startsWith "message:120363000000000000@g.us:") |> List.length |> Expect.equal 520
+                        , reload >> openChat "Bob" >> expectView [ Selector.text "are you coming?" ]
+                        ]
         , Test.test "a server whose certificates don't lead to the root key is refused" <|
             \() ->
                 start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot }
@@ -678,6 +769,7 @@ type alias World =
     { db : Dict.Dict String String
     , server : FakeWhatsApp.Server
     , handled : Int
+    , fetched : Int
     }
 
 
@@ -703,7 +795,7 @@ linked =
 
 start : Dict.Dict String String -> FakeWhatsApp.Server -> { url : String, root : Bytes.Bytes } -> Run
 start db server config =
-    { world = { db = db, server = server, handled = 0 }
+    { world = { db = db, server = server, handled = 0, fetched = 0 }
     , test =
         ProgramTest.createApplication
             { init = Main.init config
@@ -745,6 +837,59 @@ simulateEffects effect =
         Main.Load url ->
             SimulatedEffect.Navigation.load url
 
+        Main.Fetch request ->
+            -- Also on a made-up port, so `pump` can see what to answer.
+            SimulatedEffect.Cmd.batch
+                [ SimulatedEffect.Http.request
+                    { method = request.method
+                    , headers = []
+                    , url = request.url
+                    , body = SimulatedEffect.Http.stringBody "application/octet-stream" (Base64.fromBytes request.body)
+                    , expect = SimulatedEffect.Http.expectStringResponse (Main.Fetched request.transfer) (fromBase64 >> Main.fromResponse)
+                    , timeout = Nothing
+                    , tracker = Nothing
+                    }
+                , SimulatedEffect.Ports.send "http"
+                    (Json.Encode.object
+                        [ ( "method", Json.Encode.string request.method )
+                        , ( "url", Json.Encode.string request.url )
+                        , ( "body", Json.Encode.string (Base64.fromBytes request.body) )
+                        ]
+                    )
+                ]
+
+        Main.SelectFile ->
+            SimulatedEffect.Cmd.none
+
+        Main.ReadFile _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Defer msg ->
+            SimulatedEffect.Task.perform identity (SimulatedEffect.Task.succeed msg)
+
+
+fromBase64 : Http.Response String -> Http.Response Bytes.Bytes
+fromBase64 response =
+    let
+        decode body =
+            Base64.toBytes body |> Maybe.withDefault (Bytes.Encode.encode (Bytes.Encode.sequence []))
+    in
+    case response of
+        Http.GoodStatus_ metadata body ->
+            Http.GoodStatus_ metadata (decode body)
+
+        Http.BadStatus_ metadata body ->
+            Http.BadStatus_ metadata (decode body)
+
+        Http.BadUrl_ url ->
+            Http.BadUrl_ url
+
+        Http.Timeout_ ->
+            Http.Timeout_
+
+        Http.NetworkError_ ->
+            Http.NetworkError_
+
 
 flags : Json.Encode.Value
 flags =
@@ -768,24 +913,61 @@ untrustedRoot =
 pump : Run -> Run
 pump run =
     -- getOutgoingPortValues lists the newest first
-    case ProgramTest.getOutgoingPortValues "interopFromElm" run.test |> Result.map List.reverse of
-        Ok values ->
+    case ( ProgramTest.getOutgoingPortValues "interopFromElm" run.test |> Result.map List.reverse, ProgramTest.getOutgoingPortValues "http" run.test |> Result.map List.reverse ) of
+        ( Ok values, Ok requests ) ->
             let
                 new =
                     List.drop run.world.handled values
 
+                newRequests =
+                    List.drop run.world.fetched requests
+
                 world =
                     run.world
             in
-            if List.isEmpty new then
+            if List.isEmpty new && List.isEmpty newRequests then
                 run
 
             else
-                List.foldl handle { run | world = { world | handled = List.length values } } new
+                List.foldl handle { run | world = { world | handled = List.length values, fetched = List.length requests } } new
+                    |> (\r -> List.foldl answer r newRequests)
                     |> pump
 
-        Err failed ->
+        ( Err failed, _ ) ->
             { run | test = failed }
+
+        ( _, Err failed ) ->
+            { run | test = failed }
+
+
+{-| The fake CDN answers an HTTP request.
+-}
+answer : Json.Decode.Value -> Run -> Run
+answer value run =
+    let
+        field name =
+            Json.Decode.decodeValue (Json.Decode.field name Json.Decode.string) value |> Result.withDefault ""
+
+        world =
+            run.world
+
+        ( server, response ) =
+            FakeWhatsApp.http
+                { method = field "method"
+                , url = field "url"
+                , body = Base64.toBytes (field "body") |> Maybe.withDefault (Bytes.Encode.encode (Bytes.Encode.sequence []))
+                }
+                world.server
+    in
+    { run
+        | world = { world | server = server }
+        , test =
+            ProgramTest.simulateHttpResponseAdvanced (field "method")
+                (field "url")
+                1
+                (Test.Http.httpResponse { statusCode = response.status, headers = [], body = Base64.fromBytes response.body })
+                run.test
+    }
 
 
 handle : Json.Decode.Value -> Run -> Run
@@ -986,6 +1168,55 @@ fromServer act run =
         |> pump
 
 
+contactSendsMedia : { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String } -> Run -> Run
+contactSendsMedia file =
+    fromServer (FakeWhatsApp.contactSendsMedia file)
+
+
+phoneSendsHistory : List { chat : String, name : String, messages : List { id : String, fromMe : Bool, text : String, timestamp : Int } } -> Run -> Run
+phoneSendsHistory conversations =
+    fromServer (FakeWhatsApp.phoneSendsHistory conversations)
+
+
+{-| Two chats: Bob's, and a group with more messages than one import batch.
+-}
+history : List { chat : String, name : String, messages : List { id : String, fromMe : Bool, text : String, timestamp : Int } }
+history =
+    [ { chat = "4915550002@s.whatsapp.net"
+      , name = "Bob"
+      , messages =
+            [ { id = "BOB2", fromMe = True, text = "on my way", timestamp = 1765600200 }
+            , { id = "BOB1", fromMe = False, text = "are you coming?", timestamp = 1765600100 }
+            ]
+      }
+    , { chat = "120363000000000000@g.us"
+      , name = "Family"
+      , messages = List.map (\n -> { id = "FAM" ++ String.fromInt n, fromMe = True, text = "message " ++ String.fromInt n, timestamp = 1765500000 + n }) (List.range 1 520)
+      }
+    ]
+
+
+withServer : (FakeWhatsApp.Server -> FakeWhatsApp.Server) -> Run -> Run
+withServer f run =
+    let
+        world =
+            run.world
+    in
+    { run | world = { world | server = f world.server } }
+
+
+{-| The user picks a file: what `File.toBytes` would give the app.
+-}
+pickFile : { name : String, mimetype : String, content : Bytes.Bytes } -> Run -> Run
+pickFile file run =
+    pump { run | test = ProgramTest.update (Main.LoadedFile file) run.test }
+
+
+picture : Bytes.Bytes
+picture =
+    Bytes.Encode.encode (Bytes.Encode.sequence (List.map Bytes.Encode.unsignedInt8 (List.range 0 99)))
+
+
 openChat : String -> Run -> Run
 openChat name run =
     pump { run | test = ProgramTest.clickButton name run.test }
@@ -1094,6 +1325,32 @@ isPaired device =
 
         Device.Unpaired _ ->
             False
+
+
+{-| The `type` and `to` of the receipts the server got.
+-}
+sentReceipts : Run -> List ( String, String )
+sentReceipts run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == "receipt")
+        |> List.map (\node -> ( BinaryNode.attr "type" node |> Maybe.withDefault "", BinaryNode.attr "to" node |> Maybe.withDefault "" ))
+
+
+{-| The `type` of each media message the server got, with the `mediatype` of
+its `<enc>`s.
+-}
+sentMessageTypes : Run -> List ( String, List String )
+sentMessageTypes run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == "message" && BinaryNode.attr "type" node /= Just "text")
+        |> List.map
+            (\node ->
+                ( BinaryNode.attr "type" node |> Maybe.withDefault ""
+                , BinaryNode.child "participants" node
+                    |> Maybe.map (BinaryNode.children "to" >> List.filterMap (BinaryNode.child "enc") >> List.filterMap (BinaryNode.attr "mediatype"))
+                    |> Maybe.withDefault []
+                )
+            )
 
 
 {-| Tags of the top-level nodes the server received and their first children.
