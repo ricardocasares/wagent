@@ -1,7 +1,7 @@
 module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
     , whatsApp, load, link, opened, received, closed, timer, elapsed, status
-    , chats, sendText, subject
+    , chats, sendText, subject, read
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -11,7 +11,7 @@ what to persist.
 
 @docs Client, Status, Out, Server, Timer
 @docs whatsApp, load, link, opened, received, closed, timer, elapsed, status
-@docs chats, sendText, subject
+@docs chats, sendText, subject, read
 
 -}
 
@@ -37,6 +37,8 @@ import WhatsApp.Message as Message
 import WhatsApp.Messages as Messages
 import WhatsApp.Noise as Noise
 import WhatsApp.Proto as Proto
+import WhatsApp.Receipt as Receipt
+import WhatsApp.Retry as Retry
 
 
 type Client
@@ -64,6 +66,8 @@ type alias Model =
     , clock : Int
     , drbg : Drbg.Drbg
     , session : Session
+    , retries : Retry.Counts
+    , resends : Retry.Counts
     }
 
 
@@ -106,6 +110,8 @@ type Query
     | Bundles Messages.Outgoing (List String)
     | Metadata String
     | Members Messages.Outgoing
+    | PreKeyTopUp
+    | Resend Resent
 
 
 type Problem
@@ -196,7 +202,7 @@ load server seed entries =
                 Ok device ->
                     let
                         client =
-                            Client { server = server, device = device, store = store, chats = stored, groups = groups, clock = 0, drbg = drbg0, session = Offline }
+                            Client { server = server, device = device, store = store, chats = stored, groups = groups, clock = 0, drbg = drbg0, session = Offline, retries = Dict.empty, resends = Dict.empty }
                     in
                     case device of
                         Device.Paired _ _ ->
@@ -215,7 +221,7 @@ load server seed entries =
                         device =
                             Device.Unpaired creds
                     in
-                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, clock = 0, drbg = drbg1, session = Offline }, [ saveDevice device ] )
+                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, clock = 0, drbg = drbg1, session = Offline, retries = Dict.empty, resends = Dict.empty }, [ saveDevice device ] )
 
                 Nothing ->
                     Err "cannot generate keys"
@@ -481,15 +487,20 @@ handleNode node client =
 
         "receipt" ->
             send (ack node client) client
+                |> andThen (receiveReceipt node)
+
+        "ack" ->
+            receiveAck node client
 
         "notification" ->
-            case BinaryNode.attr "type" node of
-                Just "w:gp2" ->
-                    send (ack node client) client
-                        |> andThen (groupChanged node)
+            send (ack node client) client
+                |> andThen
+                    (if BinaryNode.attr "type" node == Just "w:gp2" then
+                        groupChanged node
 
-                _ ->
-                    send (ack node client) client
+                     else
+                        notified node
+                    )
 
         "call" ->
             send (ack node client) client
@@ -552,10 +563,10 @@ answered pending ok node client =
                 goActive client
 
             else if available == 0 then
-                uploadPreKeys 812 client
+                uploadPreKeys PreKeyUpload 812 client
 
             else if available <= 5 then
-                uploadPreKeys 5 client
+                uploadPreKeys PreKeyUpload 5 client
 
             else
                 goActive client
@@ -619,6 +630,24 @@ answered pending ok node client =
                                     ( c, [] )
                             )
                     )
+
+        PreKeyTopUp ->
+            ( client, [] )
+
+        Resend resent ->
+            if ok then
+                withMe client
+                    (\me model ->
+                        let
+                            ( store, drbg, saves ) =
+                                Messages.start me (Messages.bundles node) model.drbg model.store
+                        in
+                        resendTo me resent (Client { model | store = store, drbg = drbg })
+                            |> Tuple.mapSecond ((::) (Save saves))
+                    )
+
+            else
+                ( client, [] )
 
 
 
@@ -776,8 +805,8 @@ loggedIn node ((Client model) as client) =
 {-| Generates `count` one-time pre-keys, stores their private halves, and
 uploads the public halves with our identity and signed pre-key.
 -}
-uploadPreKeys : Int -> Client -> ( Client, List Out )
-uploadPreKeys count (Client model) =
+uploadPreKeys : Query -> Int -> Client -> ( Client, List Out )
+uploadPreKeys pending count (Client model) =
     let
         creds =
             Device.creds model.device
@@ -841,7 +870,7 @@ uploadPreKeys count (Client model) =
                   }
                 ]
     in
-    query PreKeyUpload
+    query pending
         upload
         (Client { model | device = device, drbg = drbg, store = store })
         |> Tuple.mapSecond ((::) (Save (( deviceKey, Just (Json.Encode.encode 0 (Device.encode device)) ) :: preKeySaves)))
@@ -1001,14 +1030,33 @@ receiveMessage node ((Client model) as client) =
 
                 acked =
                     ack node client
+
+                -- Nothing to retry when the server says the content is
+                -- unavailable, nor for the phone's peer messages or newsletters.
+                newsletter =
+                    Maybe.map .server (BinaryNode.attr "from" node |> Maybe.andThen Jid.parse) == Just "newsletter"
+
+                fine =
+                    r.decrypted
+                        || (BinaryNode.child "unavailable" node /= Nothing)
+                        || (BinaryNode.attr "category" node == Just "peer")
+                        || newsletter
             in
             Client { model | store = r.store, drbg = r.drbg, chats = nextChats, clock = max model.clock (timestamp node) }
-                |> send
-                    (if r.decrypted then
-                        acked
+                |> (if fine then
+                        \c -> ( c, [] )
 
-                     else
-                        { acked | attrs = acked.attrs ++ [ ( "error", "500" ) ] }
+                    else
+                        requestRetry node
+                   )
+                |> andThen
+                    (send
+                        (if fine then
+                            acked
+
+                         else
+                            { acked | attrs = acked.attrs ++ [ ( "error", "500" ) ] }
+                        )
                     )
                 |> andThen (\c -> Maybe.map (\receipt -> send receipt c) r.receipt |> Maybe.withDefault ( c, [] ))
                 |> andThen (\c -> Maybe.map (\e -> lookUp e.chat c) r.entry |> Maybe.withDefault ( c, [] ))
@@ -1034,7 +1082,7 @@ sendText outgoing ((Client model) as client) =
                     Message.id random
 
                 entry =
-                    { chat = outgoing.chat, id = id, sender = account.jid, name = Nothing, fromMe = True, timestamp = model.clock, text = outgoing.text, kind = Chat.Said }
+                    { chat = outgoing.chat, id = id, sender = account.jid, name = Nothing, fromMe = True, timestamp = model.clock, text = outgoing.text, kind = Chat.Said, status = Chat.Pending }
 
                 me =
                     { creds = creds, account = account }
@@ -1202,6 +1250,7 @@ groupChanged node ((Client model) as client) =
                             , timestamp = timestamp node
                             , text = Group.describe name author change
                             , kind = Chat.Info
+                            , status = Chat.Read
                             }
                         )
                         changes
@@ -1286,6 +1335,353 @@ withMe ((Client model) as client) f =
 chats : Client -> Chat.Chats
 chats (Client model) =
     model.chats
+
+
+
+-- RECEIPTS
+
+
+{-| The user is looking at a chat: what the other side wrote that we haven't
+read yet becomes read, and they get `read` receipts for it.
+-}
+read : String -> Client -> ( Client, List Out )
+read chat ((Client model) as client) =
+    case ( model.session, Chat.unread chat model.chats ) of
+        ( Live { phase }, (_ :: _) as unread ) ->
+            if phase == Ready then
+                keep (List.map (\e -> { e | status = Chat.Read }) unread) client
+                    |> andThen (\c -> List.foldl (\receipt acc -> andThen (send receipt) acc) ( c, [] ) (Receipt.read model.clock unread))
+
+            else
+                ( client, [] )
+
+        _ ->
+            ( client, [] )
+
+
+{-| A `<receipt>` (already acked): moves our messages along (or theirs, when
+we read them on another device), or sends a message again to the device
+that couldn't decrypt it.
+-}
+receiveReceipt : BinaryNode.Node -> Client -> ( Client, List Out )
+receiveReceipt node client =
+    withMe client
+        (\me model ->
+            case Receipt.parse { jid = me.account.jid, lid = me.account.lid } node of
+                Just receipt ->
+                    case receipt.kind of
+                        Receipt.Advance next ->
+                            keep
+                                (List.filterMap
+                                    (\id ->
+                                        Chat.get receipt.chat id model.chats
+                                            |> Maybe.andThen
+                                                (\e ->
+                                                    if e.fromMe == receipt.fromMe then
+                                                        Chat.advance next e
+
+                                                    else
+                                                        Nothing
+                                                )
+                                    )
+                                    receipt.ids
+                                )
+                                client
+
+                        Receipt.Retry count ->
+                            if receipt.fromMe then
+                                List.foldl
+                                    (\id acc -> andThen (resendRequested me node { chat = receipt.chat, id = id, device = receipt.sender, count = count }) acc)
+                                    ( client, [] )
+                                    receipt.ids
+
+                            else
+                                ( client, [] )
+
+                Nothing ->
+                    ( client, [] )
+        )
+
+
+{-| The server took a message of ours (or refused it): it is sent, at the
+server's time. A refused group message makes us forget who holds our sender
+key, so the next one hands it to everybody again.
+-}
+receiveAck : BinaryNode.Node -> Client -> ( Client, List Out )
+receiveAck node client =
+    case Receipt.ack node of
+        Just acked ->
+            if acked.status == Chat.Failed && Jid.isGroup acked.chat then
+                forgetHolders acked.chat client
+                    |> andThen (receivedAck node acked)
+
+            else
+                receivedAck node acked client
+
+        Nothing ->
+            ( client, [] )
+
+
+forgetHolders : String -> Client -> ( Client, List Out )
+forgetHolders group (Client model) =
+    let
+        store =
+            model.store
+    in
+    ( Client { model | store = { store | holders = Dict.remove group store.holders } }
+    , [ Save [ ( "sender-key-memory:" ++ group, Nothing ) ] ]
+    )
+
+
+receivedAck : BinaryNode.Node -> Receipt.Ack -> Client -> ( Client, List Out )
+receivedAck node acked ((Client model) as client) =
+    case
+        Chat.get acked.chat acked.id model.chats
+            |> Maybe.andThen
+                (\e ->
+                    if e.fromMe then
+                        Chat.advance acked.status e
+
+                    else
+                        Nothing
+                )
+    of
+        Just entry ->
+            keep [ { entry | timestamp = Maybe.withDefault entry.timestamp acked.timestamp } ] (Client { model | clock = max model.clock (timestamp node) })
+
+        Nothing ->
+            ( client, [] )
+
+
+{-| Keeps changed entries, in memory and in storage.
+-}
+keep : List Chat.Entry -> Client -> ( Client, List Out )
+keep entries (Client model) =
+    ( Client { model | chats = List.foldl Chat.insert model.chats entries }
+    , if List.isEmpty entries then
+        []
+
+      else
+        [ Save (List.map (\e -> ( Chat.key e, Just (Json.Encode.encode 0 (Chat.encode e)) )) entries) ]
+    )
+
+
+
+-- RETRIES
+
+
+{-| A message of ours to send again, to the one device that asked.
+-}
+type alias Resent =
+    { outgoing : Messages.Outgoing, device : String, count : Int }
+
+
+{-| Asks the sender of a message we couldn't decrypt to encrypt it again.
+The second attempt, and a stanza without any `<enc>`, carry our keys (using
+up a fresh one-time pre-key). After `Retry.max` attempts we stop asking.
+-}
+requestRetry : BinaryNode.Node -> Client -> ( Client, List Out )
+requestRetry node ((Client model) as client) =
+    case model.device of
+        Device.Paired creds account ->
+            let
+                key =
+                    Maybe.withDefault "" (BinaryNode.attr "id" node) ++ ":" ++ Maybe.withDefault "" (BinaryNode.attr "participant" node)
+
+                ( count, retries ) =
+                    Retry.bump key model.retries
+
+                ask keys c =
+                    Retry.receipt { count = count, registrationId = creds.registrationId, keys = keys } node
+                        |> Maybe.map (\receipt -> send receipt c)
+                        |> Maybe.withDefault ( c, [] )
+            in
+            if count > Retry.max then
+                ( Client { model | retries = Dict.remove key retries }, [] )
+
+            else if count > 1 || List.isEmpty (BinaryNode.children "enc" node) then
+                case Creds.keyPair model.drbg of
+                    Just ( pair, drbg ) ->
+                        let
+                            device =
+                                Device.Paired { creds | nextPreKeyId = creds.nextPreKeyId + 1 } account
+
+                            ( store, saves ) =
+                                Messages.addPreKeys [ ( creds.nextPreKeyId, pair ) ] model.store
+                        in
+                        ask (Just (Retry.keys creds account (Just ( creds.nextPreKeyId, pair ))))
+                            (Client { model | retries = retries, device = device, drbg = drbg, store = store })
+                            |> Tuple.mapSecond ((::) (Save (( deviceKey, Just (Json.Encode.encode 0 (Device.encode device)) ) :: saves)))
+
+                    Nothing ->
+                        ask (Just (Retry.keys creds account Nothing)) (Client { model | retries = retries })
+
+            else
+                ask Nothing (Client { model | retries = retries })
+
+        Device.Unpaired _ ->
+            ( client, [] )
+
+
+{-| A device couldn't decrypt a message of ours: start a fresh session with it
+(from the keys in its retry receipt, else from keys we fetch) and send the
+message again to that device alone. Nothing for messages we don't have (or
+in groups), and nothing after `Retry.max` resends per message and device.
+-}
+resendRequested : Messages.Me -> BinaryNode.Node -> { chat : String, id : String, device : String, count : Int } -> Client -> ( Client, List Out )
+resendRequested me retry request (Client model) =
+    let
+        ( attempts, resends ) =
+            Retry.bump (request.id ++ ":" ++ request.device) model.resends
+
+        client =
+            Client { model | resends = resends }
+
+        group =
+            Maybe.map .server (Jid.parse request.chat) == Just "g.us"
+    in
+    case Chat.get request.chat request.id model.chats of
+        Just entry ->
+            if attempts > Retry.max || not entry.fromMe || group then
+                ( client, [] )
+
+            else
+                let
+                    resent =
+                        { outgoing = { chat = request.chat, id = request.id, text = entry.text }, device = request.device, count = request.count }
+
+                    ( store, drbg, saves ) =
+                        case Retry.bundle request.device retry of
+                            Just fetched ->
+                                Messages.start me [ fetched ] model.drbg model.store
+
+                            Nothing ->
+                                ( model.store, model.drbg, [] )
+                in
+                if List.isEmpty saves then
+                    query (Resend resent) (Retry.bundleQuery request.device) client
+
+                else
+                    resendTo me resent (Client { model | resends = resends, store = store, drbg = drbg })
+                        |> Tuple.mapSecond ((::) (Save saves))
+
+        Nothing ->
+            ( client, [] )
+
+
+resendTo : Messages.Me -> Resent -> Client -> ( Client, List Out )
+resendTo me resent ((Client model) as client) =
+    let
+        encrypted =
+            Messages.encrypt me resent.outgoing [ resent.device ] model.drbg model.store
+
+        own =
+            List.any (sameAccount resent.device) (me.account.jid :: Maybe.withDefault [] (Maybe.map List.singleton me.account.lid))
+    in
+    case
+        Retry.resend
+            { count = resent.count
+            , deviceIdentity = Retry.deviceIdentity me.account
+            , recipient =
+                if own then
+                    Just resent.outgoing.chat
+
+                else
+                    Nothing
+            }
+            resent.device
+            encrypted.stanza
+    of
+        Just stanza ->
+            send stanza (Client { model | store = encrypted.store, drbg = encrypted.drbg })
+                |> Tuple.mapSecond ((::) (Save encrypted.saves))
+
+        Nothing ->
+            ( client, [] )
+
+
+sameAccount : String -> String -> Bool
+sameAccount a b =
+    case ( Jid.parse a, Jid.parse b ) of
+        ( Just x, Just y ) ->
+            x.user == y.user && x.server == y.server
+
+        _ ->
+            False
+
+
+
+-- NOTIFICATIONS
+
+
+{-| A `<notification>` (already acked). `encrypt` from the server: our stock
+of one-time pre-keys runs low, so top it up as after login. `encrypt` from a
+contact with `<identity>`: they reinstalled, so their sessions are useless.
+`devices`: a contact removed devices, whose sessions go too (the device list
+itself is asked for on every send).
+-}
+notified : BinaryNode.Node -> Client -> ( Client, List Out )
+notified node client =
+    case ( BinaryNode.attr "type" node, BinaryNode.attr "from" node ) of
+        ( Just "encrypt", Just from ) ->
+            case ( from == Jid.server, BinaryNode.child "count" node |> Maybe.andThen (BinaryNode.attr "value") |> Maybe.andThen String.toInt, BinaryNode.child "identity" node ) of
+                ( True, Just 0, _ ) ->
+                    uploadPreKeys PreKeyTopUp 812 client
+
+                ( True, Just available, _ ) ->
+                    if available <= 5 then
+                        uploadPreKeys PreKeyTopUp 5 client
+
+                    else
+                        ( client, [] )
+
+                ( False, _, Just _ ) ->
+                    let
+                        user =
+                            Messages.address from |> Maybe.map accountOf
+                    in
+                    forgetSessions (\addr -> Just (accountOf addr) == user) client
+
+                _ ->
+                    ( client, [] )
+
+        ( Just "devices", Just _ ) ->
+            let
+                removed =
+                    BinaryNode.child "remove" node
+                        |> Maybe.map (BinaryNode.children "device")
+                        |> Maybe.withDefault []
+                        |> List.filterMap (BinaryNode.attr "jid" >> Maybe.andThen Messages.address)
+            in
+            forgetSessions (\addr -> List.member addr removed) client
+
+        _ ->
+            ( client, [] )
+
+
+{-| The account part of a Signal address (`user[_domain]`).
+-}
+accountOf : String -> String
+accountOf addr =
+    String.split "." addr |> List.head |> Maybe.withDefault addr
+
+
+forgetSessions : (String -> Bool) -> Client -> ( Client, List Out )
+forgetSessions drop (Client model) =
+    let
+        store =
+            model.store
+
+        gone =
+            List.filter drop (Dict.keys store.sessions)
+    in
+    ( Client { model | store = { store | sessions = Dict.filter (\addr _ -> not (drop addr)) store.sessions } }
+    , if List.isEmpty gone then
+        []
+
+      else
+        [ Save (List.map (\addr -> ( "session:" ++ addr, Nothing )) gone) ]
+    )
 
 
 andThen : (Client -> ( Client, List Out )) -> ( Client, List Out ) -> ( Client, List Out )

@@ -37,6 +37,24 @@ suite =
             \() ->
                 Json.Decode.decodeValue Chat.decoder (Chat.encode { entry | kind = Chat.Info })
                     |> Expect.equal (Ok { entry | kind = Chat.Info })
+        , Test.test "an entry stored without a status counts as sent (ours) or read (theirs)" <|
+            \() ->
+                [ False, True ]
+                    |> List.map
+                        (\fromMe ->
+                            Json.Decode.decodeString Chat.decoder
+                                ("{\"chat\":\"1@s.whatsapp.net\",\"id\":\"A\",\"sender\":\"1@s.whatsapp.net\",\"fromMe\":"
+                                    ++ (if fromMe then
+                                            "true"
+
+                                        else
+                                            "false"
+                                       )
+                                    ++ ",\"timestamp\":100,\"text\":\"hola\"}"
+                                )
+                                |> Result.map .status
+                        )
+                    |> Expect.equal [ Ok Chat.Read, Ok Chat.Sent ]
         , Test.test "chats are listed most recent first, named after the other side" <|
             \() ->
                 Chat.empty
@@ -127,4 +145,4 @@ account =
 
 entry : Chat.Entry
 entry =
-    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola", kind = Chat.Said }
+    { chat = "1@s.whatsapp.net", id = "A", sender = "1@s.whatsapp.net", name = Just "Ana", fromMe = False, timestamp = 100, text = "hola", kind = Chat.Said, status = Chat.Delivered }
