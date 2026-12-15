@@ -14,7 +14,13 @@ Both halves take the port from the app, so they work with any port setup:
 
 Every `Start` gets `Started` (with the `AbortController`, kept in Elm as an
 opaque value), then `Line`s, then exactly one of `Ended`, `Aborted` or
-`Failed`. A line may itself be an error (`{"error": "…"}`): decoding lines is
+`Failed`. `abort` stops a stream: its reply is that stream's `Aborted`, and no
+`Line` follows it. Aborting a stream that already ended does nothing. An
+`abort` whose `controller` is not an `AbortController` stops nothing and gets a
+`Failed` (as a `NetworkError`) for its `id`: drop the stream on its first
+`Ended`, `Aborted` or `Failed`, and ignore anything else for that `id`.
+
+A line may itself be an error (`{"error": "…"}`): decoding lines is
 up to the endpoint module (`Ollama.Chat`), as is noticing a stream that ended
 without `"done": true`.
 
@@ -49,21 +55,23 @@ start send config request =
         )
 
 
-{-| Stop a stream, given the controller from its `Started`.
+{-| Stop a stream, given what its `Started` carried. The `id` only labels the
+reply when `controller` is not an `AbortController`.
 -}
-abort : (Encode.Value -> cmd) -> Decode.Value -> cmd
-abort send controller =
+abort : (Encode.Value -> cmd) -> { id : String, controller : Decode.Value } -> cmd
+abort send stream =
     send
         (Encode.object
             [ ( "tag", Encode.string "Abort" )
-            , ( "controller", controller )
+            , ( "id", Encode.string stream.id )
+            , ( "controller", stream.controller )
             ]
         )
 
 
 {-| Decodes what TS sends back. A `Failed` with a `status` got an HTTP error
-response (its body is in `error`); without one, the request never got a
-response.
+response (its body is in `error`); without one, the connection failed, before
+or during the response.
 -}
 decoder : Decode.Decoder Event
 decoder =
