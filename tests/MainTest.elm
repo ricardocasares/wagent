@@ -125,9 +125,6 @@ simulateEffects effect =
         Main.ReadFile _ ->
             SimulatedEffect.Cmd.none
 
-        Main.Defer _ ->
-            SimulatedEffect.Cmd.none
-
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
 

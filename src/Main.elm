@@ -130,8 +130,7 @@ type Effect
     | Fetch Client.Request
     | SelectFile
     | ReadFile File.File
-    | Defer Msg
-    | Delay Float Msg
+    | Delay Float Msg -- `Delay 0` lets the browser render before `msg`
 
 
 perform : Nav.Key -> Effect -> Cmd Msg
@@ -176,10 +175,6 @@ perform key effect =
 
         ReadFile file ->
             File.toBytes file |> Task.perform (\content -> LoadedFile { name = File.name file, mimetype = File.mime file, content = content })
-
-        Defer msg ->
-            -- A timeout, so the browser renders before `msg`.
-            Process.sleep 0 |> Task.perform (\_ -> msg)
 
         Delay ms msg ->
             Task.perform (\_ -> msg) (Process.sleep ms)
@@ -764,7 +759,7 @@ run outs ready app =
                             Just (Fetch request)
 
                         Client.Later ->
-                            Just (Defer Resumed)
+                            Just (Delay 0 Resumed)
 
                         _ ->
                             Nothing
