@@ -4,7 +4,13 @@ module FakeWhatsApp exposing
     , anaJid
     , config
     , connect
+    , contactForgets
+    , contactReceipt
+    , contactReinstalls
+    , contactRemovesDevice
+    , contactRetries
     , contactSends
+    , contactSendsUnreadable
     , disconnect
     , inbox
     , new
@@ -13,6 +19,7 @@ module FakeWhatsApp exposing
     , receive
     , received
     , scanQr
+    , serverCountsPreKeys
     )
 
 {-| A WhatsApp chat server (and the phone that links to it) small enough to
@@ -59,14 +66,19 @@ type alias Model =
 
 {-| Someone with a WhatsApp device of their own: their keys, their session with
 our client, and the texts they got from it (with the chat it was meant for,
-for copies on the phone).
+for copies on the phone). When they can't decrypt a message they send a
+retry receipt (with their keys if `keys`); `failures` counts them by message
+id. `outbox` holds what they wrote by id, to send again when asked.
 -}
 type alias Party =
     { creds : Creds.Creds
     , preKey : Creds.KeyPair
     , session : Maybe Signal.Session
     , drbg : Drbg.Drbg
-    , inbox : List { chat : Maybe String, text : String }
+    , inbox : List { id : String, chat : Maybe String, text : String }
+    , keys : Bool
+    , failures : Dict.Dict String Int
+    , outbox : Dict.Dict String String
     }
 
 
@@ -140,7 +152,7 @@ party n =
     in
     case Creds.generate drbg0 |> Maybe.andThen (\( c, d ) -> Creds.keyPair d |> Maybe.map (\( k, d2 ) -> ( c, k, d2 ))) of
         Just ( c, k, d ) ->
-            { creds = c, preKey = k, session = Nothing, drbg = d, inbox = [] }
+            { creds = c, preKey = k, session = Nothing, drbg = d, inbox = [], keys = False, failures = Dict.empty, outbox = Dict.empty }
 
         Nothing ->
             Debug.todo "party keys"
@@ -445,6 +457,13 @@ respond node ((Server model) as server) =
         ( "message", _, _ ) ->
             deliverToParties node server
 
+        ( "receipt", _, _ ) ->
+            if BinaryNode.attr "type" node == Just "retry" then
+                contactResends node server
+
+            else
+                ( server, [] )
+
         ( "iq", Just "passive", _ ) ->
             result [] server
 
@@ -515,18 +534,297 @@ contactSends said ((Server model) as server) =
             ( server, [] )
 
 
-{-| A message from our client: each participant decrypts their copy, then the
-server acks it.
+{-| Ana writes something our client can't decrypt (a `msg` without a
+session), under `id`. She keeps the text to send again when asked.
+-}
+contactSendsUnreadable : { id : String, text : String } -> Server -> ( Server, List Output )
+contactSendsUnreadable said ((Server model) as server) =
+    case Dict.get anaJid model.parties of
+        Just ana ->
+            let
+                clock =
+                    model.clock + 60
+            in
+            sendNode
+                (\_ ->
+                    { tag = "message"
+                    , attrs = [ ( "from", anaJid ), ( "id", said.id ), ( "t", String.fromInt clock ), ( "type", "text" ), ( "notify", "Ana" ) ]
+                    , content = nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", "msg" ) ], content = BinaryNode.Data (bytes (List.repeat 48 7)) } ]
+                    }
+                )
+                (Server { model | clock = clock, parties = Dict.insert anaJid { ana | outbox = Dict.insert said.id said.text ana.outbox } model.parties })
+
+        Nothing ->
+            ( server, [] )
+
+
+{-| Our client asked for a message again: Ana starts a fresh session from the
+keys in its retry receipt (else from the bundle it uploaded) and sends the
+text again as a `pkmsg`, with the retry `count`.
+-}
+contactResends : BinaryNode.Node -> Server -> ( Server, List Output )
+contactResends receipt ((Server model) as server) =
+    let
+        id =
+            BinaryNode.attr "id" receipt |> Maybe.withDefault ""
+
+        count =
+            BinaryNode.child "retry" receipt |> Maybe.andThen (BinaryNode.attr "count") |> Maybe.withDefault "1"
+
+        clientBundle =
+            case retryBundle receipt of
+                Just fromKeys ->
+                    Just fromKeys
+
+                Nothing ->
+                    model.bundle
+    in
+    case ( Dict.get anaJid model.parties, clientBundle ) of
+        ( Just ana, Just b ) ->
+            case ( Dict.get id ana.outbox, Signal.initiate ana.creds b ana.drbg Nothing ) of
+                ( Just said, Ok ( session, drbg ) ) ->
+                    let
+                        ( random, drbg2 ) =
+                            Drbg.bytes 1 drbg
+
+                        ( encrypted, next ) =
+                            Signal.encrypt ana.creds (Message.pad (firstByte random) (Message.text said)) session
+
+                        ( kind, ciphertext ) =
+                            case encrypted of
+                                Signal.Pkmsg c ->
+                                    ( "pkmsg", c )
+
+                                Signal.Msg c ->
+                                    ( "msg", c )
+
+                        clock =
+                            model.clock + 1
+                    in
+                    sendNode
+                        (\_ ->
+                            { tag = "message"
+                            , attrs = [ ( "from", anaJid ), ( "id", id ), ( "t", String.fromInt clock ), ( "type", "text" ), ( "notify", "Ana" ) ]
+                            , content = nodes [ { tag = "enc", attrs = [ ( "v", "2" ), ( "type", kind ), ( "count", count ) ], content = BinaryNode.Data ciphertext } ]
+                            }
+                        )
+                        (Server { model | clock = clock, parties = Dict.insert anaJid { ana | session = Just next, drbg = drbg2 } model.parties })
+
+                _ ->
+                    ( server, [] )
+
+        _ ->
+            ( server, [] )
+
+
+{-| The bundle in the `<keys>` of our client's retry receipt.
+-}
+retryBundle : BinaryNode.Node -> Maybe Signal.Bundle
+retryBundle receipt =
+    BinaryNode.child "keys" receipt
+        |> Maybe.andThen
+            (\keys ->
+                let
+                    bytesOf tag parent =
+                        BinaryNode.child tag parent
+                            |> Maybe.andThen
+                                (\n ->
+                                    case n.content of
+                                        BinaryNode.Data b ->
+                                            Just b
+
+                                        _ ->
+                                            Nothing
+                                )
+
+                    skey =
+                        BinaryNode.child "skey" keys
+                in
+                Maybe.map4
+                    (\registrationId identity signedId ( public, signature ) ->
+                        { registrationId = registrationId
+                        , identity = identity
+                        , signedPreKey = { id = signedId, public = public, signature = signature }
+                        , preKey =
+                            BinaryNode.child "key" keys
+                                |> Maybe.andThen (\k -> Maybe.map2 (\i p -> { id = i, public = p }) (bytesOf "id" k |> Maybe.andThen bigEndian) (bytesOf "value" k))
+                        }
+                    )
+                    (bytesOf "registration" receipt |> Maybe.andThen bigEndian)
+                    (bytesOf "identity" keys)
+                    (skey |> Maybe.andThen (bytesOf "id") |> Maybe.andThen bigEndian)
+                    (skey |> Maybe.andThen (\k -> Maybe.map2 Tuple.pair (bytesOf "value" k) (bytesOf "signature" k)))
+            )
+
+
+{-| Ana loses her session with our client and the one-time pre-key it was
+started from (say, she restored an old backup): she can't read what it sends
+next and asks for it again, with her keys when `keys`.
+-}
+contactForgets : { keys : Bool } -> Server -> Server
+contactForgets { keys } ((Server model) as server) =
+    case Dict.get anaJid model.parties |> Maybe.andThen (\ana -> Creds.keyPair ana.drbg |> Maybe.map (Tuple.pair ana)) of
+        Just ( ana, ( preKey, drbg ) ) ->
+            Server { model | parties = Dict.insert anaJid { ana | session = Nothing, preKey = preKey, drbg = drbg, keys = keys } model.parties }
+
+        Nothing ->
+            server
+
+
+{-| Ana asks for a message of ours again.
+-}
+contactRetries : { id : String, count : Int, keys : Bool } -> Server -> ( Server, List Output )
+contactRetries { id, count, keys } ((Server model) as server) =
+    case Dict.get anaJid model.parties of
+        Just ana ->
+            sendNode (\_ -> retryReceipt anaJid { ana | keys = keys } id count model.clock) server
+
+        Nothing ->
+            ( server, [] )
+
+
+retryReceipt : String -> Party -> String -> Int -> Int -> BinaryNode.Node
+retryReceipt jid p id count clock =
+    let
+        leaf tag content =
+            { tag = tag, attrs = [], content = BinaryNode.Data content }
+    in
+    { tag = "receipt"
+    , attrs = [ ( "from", jid ), ( "id", id ), ( "t", String.fromInt clock ), ( "type", "retry" ) ]
+    , content =
+        nodes
+            ([ { tag = "retry", attrs = [ ( "count", String.fromInt count ), ( "id", id ), ( "t", String.fromInt clock ), ( "v", "1" ), ( "error", "0" ) ], content = BinaryNode.Empty }
+             , leaf "registration" (bigEndianBytes 4 p.creds.registrationId)
+             ]
+                ++ (if p.keys then
+                        [ { tag = "keys"
+                          , attrs = []
+                          , content =
+                                nodes
+                                    [ leaf "type" (bytes [ 5 ])
+                                    , leaf "identity" p.creds.identity.public
+                                    , { tag = "key", attrs = [], content = nodes [ leaf "id" (bigEndianBytes 3 1), leaf "value" p.preKey.public ] }
+                                    , { tag = "skey", attrs = [], content = nodes [ leaf "id" (bigEndianBytes 3 p.creds.signedPreKey.id), leaf "value" p.creds.signedPreKey.keys.public, leaf "signature" p.creds.signedPreKey.signature ] }
+                                    , leaf "device-identity" empty
+                                    ]
+                          }
+                        ]
+
+                    else
+                        []
+                   )
+            )
+    }
+
+
+{-| Ana's device confirms our messages to her: delivered (`Nothing`), `read`
+or `played`, the first id as `id` and the rest in a `<list>`.
+-}
+contactReceipt : Maybe String -> Server -> ( Server, List Output )
+contactReceipt kind ((Server model) as server) =
+    let
+        ids =
+            Dict.get anaJid model.parties
+                |> Maybe.map (.inbox >> List.reverse >> List.filter (\m -> m.chat == Nothing) >> List.map .id)
+                |> Maybe.withDefault []
+                |> List.foldl
+                    (\id acc ->
+                        if List.member id acc then
+                            acc
+
+                        else
+                            acc ++ [ id ]
+                    )
+                    []
+    in
+    case ids of
+        first :: rest ->
+            sendNode
+                (\_ ->
+                    { tag = "receipt"
+                    , attrs = [ ( "from", anaJid ), ( "id", first ), ( "t", String.fromInt model.clock ) ] ++ (kind |> Maybe.map (\k -> [ ( "type", k ) ]) |> Maybe.withDefault [])
+                    , content =
+                        if List.isEmpty rest then
+                            BinaryNode.Empty
+
+                        else
+                            nodes [ { tag = "list", attrs = [], content = nodes (List.map (\i -> { tag = "item", attrs = [ ( "id", i ) ], content = BinaryNode.Empty }) rest) } ]
+                    }
+                )
+                server
+
+        [] ->
+            ( server, [] )
+
+
+{-| Ana reinstalls WhatsApp: new keys, and the server tells our client her
+identity changed.
+-}
+contactReinstalls : Server -> ( Server, List Output )
+contactReinstalls (Server model) =
+    let
+        fresh =
+            party 31
+    in
+    sendNode
+        (\id ->
+            { tag = "notification"
+            , attrs = [ ( "from", anaJid ), ( "id", id ), ( "t", String.fromInt model.clock ), ( "type", "encrypt" ) ]
+            , content = nodes [ { tag = "identity", attrs = [], content = BinaryNode.Data fresh.creds.identity.public } ]
+            }
+        )
+        (Server { model | parties = Dict.insert anaJid fresh model.parties })
+
+
+{-| Ana unlinks a device of hers (here the one our client has a session with).
+-}
+contactRemovesDevice : Server -> ( Server, List Output )
+contactRemovesDevice ((Server model) as server) =
+    sendNode
+        (\id ->
+            { tag = "notification"
+            , attrs = [ ( "from", anaJid ), ( "id", id ), ( "t", String.fromInt model.clock ), ( "type", "devices" ) ]
+            , content = nodes [ { tag = "remove", attrs = [], content = nodes [ { tag = "device", attrs = [ ( "jid", anaJid ) ], content = BinaryNode.Empty } ] } ]
+            }
+        )
+        server
+
+
+{-| The server tells our client how many of its one-time pre-keys are left.
+-}
+serverCountsPreKeys : Int -> Server -> ( Server, List Output )
+serverCountsPreKeys count ((Server model) as server) =
+    sendNode
+        (\id ->
+            { tag = "notification"
+            , attrs = [ ( "from", "s.whatsapp.net" ), ( "id", id ), ( "t", String.fromInt model.clock ), ( "type", "encrypt" ) ]
+            , content = nodes [ { tag = "count", attrs = [ ( "value", String.fromInt count ) ], content = BinaryNode.Empty } ]
+            }
+        )
+        server
+
+
+{-| A message from our client: each participant decrypts their copy (a
+resend to one device carries a bare `<enc>`), then the server acks it. Whoever
+can't decrypt theirs asks for it again.
 -}
 deliverToParties : BinaryNode.Node -> Server -> ( Server, List Output )
 deliverToParties node (Server model) =
     let
-        participants =
-            BinaryNode.child "participants" node |> Maybe.map (BinaryNode.children "to") |> Maybe.withDefault []
+        messageId =
+            BinaryNode.attr "id" node |> Maybe.withDefault ""
 
-        parties =
+        participants =
+            case BinaryNode.child "participants" node of
+                Just list ->
+                    BinaryNode.children "to" list
+
+                Nothing ->
+                    [ { node | attrs = [ ( "jid", BinaryNode.attr "to" node |> Maybe.withDefault "" ) ] } ]
+
+        ( parties, failed ) =
             List.foldl
-                (\to acc ->
+                (\to ( acc, lost ) ->
                     let
                         jid =
                             BinaryNode.attr "jid" to |> Maybe.withDefault ""
@@ -557,32 +855,41 @@ deliverToParties node (Server model) =
                                         Just decoded ->
                                             case decoded.body of
                                                 Message.Text t ->
-                                                    Dict.insert jid { p | session = Just d.session, drbg = d.drbg, inbox = { chat = decoded.destination, text = t } :: p.inbox } acc
+                                                    ( Dict.insert jid { p | session = Just d.session, drbg = d.drbg, inbox = { id = messageId, chat = decoded.destination, text = t } :: p.inbox } acc, lost )
 
                                                 _ ->
-                                                    Dict.insert jid { p | session = Just d.session, drbg = d.drbg } acc
+                                                    ( Dict.insert jid { p | session = Just d.session, drbg = d.drbg } acc, lost )
 
                                         Nothing ->
-                                            acc
+                                            ( acc, lost )
 
                                 Err _ ->
-                                    acc
+                                    let
+                                        count =
+                                            Maybe.withDefault 0 (Dict.get messageId p.failures) + 1
+
+                                        asking =
+                                            { p | failures = Dict.insert messageId count p.failures }
+                                    in
+                                    ( Dict.insert jid asking acc, lost ++ [ ( jid, asking, count ) ] )
 
                         _ ->
-                            acc
+                            ( acc, lost )
                 )
-                model.parties
+                ( model.parties, [] )
                 participants
 
         clock =
             model.clock + 1
     in
-    sendNode
-        (\_ ->
+    together
+        ((\_ ->
             { tag = "ack"
-            , attrs = [ ( "class", "message" ), ( "id", BinaryNode.attr "id" node |> Maybe.withDefault "" ), ( "t", String.fromInt clock ), ( "from", BinaryNode.attr "to" node |> Maybe.withDefault "" ) ]
+            , attrs = [ ( "class", "message" ), ( "id", messageId ), ( "t", String.fromInt clock ), ( "from", BinaryNode.attr "to" node |> Maybe.withDefault "" ) ]
             , content = BinaryNode.Empty
             }
+         )
+            :: List.map (\( jid, p, count ) -> \_ -> retryReceipt jid p messageId count clock) failed
         )
         (Server { model | parties = parties, clock = clock })
 

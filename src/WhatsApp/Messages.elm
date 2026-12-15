@@ -1,5 +1,5 @@
 module WhatsApp.Messages exposing
-    ( Store, Me, load, preKey, addPreKeys, clear
+    ( Store, Me, load, preKey, addPreKeys, clear, address
     , Received, receive
     , Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
     )
@@ -8,7 +8,7 @@ module WhatsApp.Messages exposing
 encrypting what we send, as pure steps. The client chains them with its
 queries.
 
-@docs Store, Me, load, preKey, addPreKeys, clear
+@docs Store, Me, load, preKey, addPreKeys, clear, address
 @docs Received, receive
 @docs Outgoing, devicesQuery, devices, bundlesQuery, bundles, start, lacking, encrypt
 
@@ -220,6 +220,12 @@ receive me node drbg store =
                                     , fromMe = r.fromMe
                                     , timestamp = timestamp
                                     , text = t
+                                    , status =
+                                        if r.fromMe then
+                                            Chat.Sent
+
+                                        else
+                                            Chat.Delivered
                                     }
                                 )
                     , decrypted = True

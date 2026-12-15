@@ -10,6 +10,8 @@ import Bytes
 import Dict
 import Expect
 import FakeWhatsApp
+import Hex
+import Html.Attributes
 import InteropPorts
 import Json.Decode
 import Json.Encode
@@ -19,8 +21,10 @@ import SimulatedEffect.Cmd
 import SimulatedEffect.Navigation
 import SimulatedEffect.Ports
 import Test
+import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 import WhatsApp.BinaryNode as BinaryNode
+import WhatsApp.Chat as Chat
 import WhatsApp.Client as Client
 import WhatsApp.Device as Device
 
@@ -110,6 +114,264 @@ suite =
                 start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot }
                     |> clickButton "Link WhatsApp"
                     |> expectView [ Selector.text "The secure handshake failed." ]
+        , receipts
+        , retries
+        , keys
+        ]
+
+
+receipts : Test.Test
+receipts =
+    Test.describe "Receipts"
+        [ Test.test "our message is sent once the server acks it, at the server's time" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi Ana"
+                    |> Expect.all
+                        [ ticks "Sent" 1
+                        , \run ->
+                            storedEntries run
+                                |> List.map (\e -> ( e.text, e.status ))
+                                |> Expect.equal [ ( "hi Ana", Chat.Sent ) ]
+                        , \run ->
+                            storedEntries run
+                                |> List.map .timestamp
+                                |> Expect.equal [ 1765700001 ]
+                        ]
+        , Test.test "delivery and read receipts move our message on, and it stays read" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi Ana"
+                    |> serverDoes (FakeWhatsApp.contactReceipt Nothing)
+                    |> Expect.all
+                        [ ticks "Delivered" 1
+                        , \run ->
+                            run
+                                |> serverDoes (FakeWhatsApp.contactReceipt (Just "read"))
+                                |> reload
+                                |> openChatWith FakeWhatsApp.anaJid
+                                |> ticks "Read" 1
+                        , \run -> sentNodes "ack" [ ( "class", "receipt" ) ] run |> List.length |> Expect.equal 1
+                        ]
+        , Test.test "a late delivery receipt doesn't undo a read" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi Ana"
+                    |> serverDoes (FakeWhatsApp.contactReceipt (Just "read"))
+                    |> serverDoes (FakeWhatsApp.contactReceipt Nothing)
+                    |> ticks "Read" 1
+        , Test.test "one receipt covers the messages in its list" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "one"
+                    |> say "two"
+                    |> serverDoes (FakeWhatsApp.contactReceipt (Just "read"))
+                    |> Expect.all
+                        [ ticks "Read" 2
+                        , \run ->
+                            sentNodes "ack" [ ( "class", "receipt" ) ] run
+                                |> List.length
+                                |> Expect.equal 1
+                        ]
+        , Test.test "unread messages are counted in the chat list" <|
+            \() ->
+                linked
+                    |> contactSends "one"
+                    |> contactSends "two"
+                    |> Expect.all
+                        [ \run -> ProgramTest.expectView (Query.find [ labelled "Unread" ] >> Query.has [ Selector.text "2" ]) run.test
+                        , \run -> sentNodes "receipt" [ ( "type", "read" ) ] run |> Expect.equal []
+                        ]
+        , Test.test "opening a chat reads it: one read receipt for its unread messages" <|
+            \() ->
+                linked
+                    |> contactSends "one"
+                    |> contactSends "two"
+                    |> openChat "Ana"
+                    |> Expect.all
+                        [ \run -> ProgramTest.expectView (Query.findAll [ labelled "Unread" ] >> Query.count (Expect.equal 0)) run.test
+                        , \run ->
+                            sentNodes "receipt" [ ( "type", "read" ) ] run
+                                |> List.map (\node -> ( node.attrs, listed node ))
+                                |> Expect.equal
+                                    [ ( [ ( "id", "ANAserver.10" ), ( "t", "1765700120" ), ( "to", FakeWhatsApp.anaJid ), ( "type", "read" ) ], [ "ANAserver.11" ] ) ]
+                        , \run ->
+                            run
+                                |> reload
+                                |> .test
+                                |> ProgramTest.expectView (Query.findAll [ labelled "Unread" ] >> Query.count (Expect.equal 0))
+                        ]
+        , Test.test "what arrives in the open chat is read right away" <|
+            \() ->
+                linked
+                    |> contactSends "one"
+                    |> openChatWith FakeWhatsApp.anaJid
+                    |> contactSends "two"
+                    |> sentNodes "receipt" [ ( "type", "read" ) ]
+                    |> List.map (\node -> ( BinaryNode.attr "id" node, listed node ))
+                    |> Expect.equal [ ( Just "ANAserver.10", [] ), ( Just "ANAserver.11", [] ) ]
+        ]
+
+
+retries : Test.Test
+retries =
+    Test.describe "Retries"
+        [ Test.test "a message we can't decrypt gets a retry receipt and a nack, and shows once sent again" <|
+            \() ->
+                linked
+                    |> serverDoes (FakeWhatsApp.contactSendsUnreadable { id = "LOST", text = "can you read me?" })
+                    |> openChatWith FakeWhatsApp.anaJid
+                    |> Expect.all
+                        [ expectView [ Selector.text "can you read me?" ]
+                        , \run -> acks run |> Expect.equal [ ( "message", Just "500" ), ( "message", Nothing ) ]
+                        , \run ->
+                            sentNodes "receipt" [ ( "type", "retry" ) ] run
+                                |> List.map (\node -> ( node.attrs, List.map .tag (childNodes node), BinaryNode.child "retry" node |> Maybe.map .attrs ))
+                                |> Expect.equal
+                                    [ ( [ ( "id", "LOST" ), ( "type", "retry" ), ( "to", FakeWhatsApp.anaJid ) ]
+                                      , [ "retry", "registration" ]
+                                      , Just [ ( "count", "1" ), ( "id", "LOST" ), ( "t", "1765700060" ), ( "v", "1" ), ( "error", "0" ) ]
+                                      )
+                                    ]
+                        ]
+        , Test.test "the second retry carries our keys, with a fresh one-time pre-key" <|
+            \() ->
+                linked
+                    |> serverDoes (FakeWhatsApp.contactSendsUnreadable { id = "LOST", text = "again?" })
+                    |> serverDoes (FakeWhatsApp.contactSendsUnreadable { id = "LOST", text = "again?" })
+                    |> Expect.all
+                        [ \run ->
+                            sentNodes "receipt" [ ( "type", "retry" ) ] run
+                                |> List.map (\node -> ( BinaryNode.child "retry" node |> Maybe.andThen (BinaryNode.attr "count"), BinaryNode.child "keys" node |> Maybe.map (childNodes >> List.map .tag) ))
+                                |> Expect.equal [ ( Just "1", Nothing ), ( Just "2", Just [ "type", "identity", "key", "skey", "device-identity" ] ) ]
+                        , \run ->
+                            case ( storedDevice run, sentNodes "receipt" [ ( "type", "retry" ) ] run |> List.reverse |> List.head |> Maybe.andThen (BinaryNode.child "keys") ) of
+                                ( Just device, Just k ) ->
+                                    { identity = k |> BinaryNode.child "identity" |> Maybe.andThen nodeHex
+                                    , preKey = k |> BinaryNode.child "key" |> Maybe.andThen (BinaryNode.child "id") |> Maybe.andThen nodeHex
+                                    , next = (Device.creds device).nextPreKeyId
+
+                                    -- Ana's resend used it up
+                                    , kept = Dict.member "pre-key:813" run.world.db
+                                    }
+                                        |> Expect.equal { identity = Just (Hex.fromBytes (Device.creds device).identity.public), preKey = Just "00032d", next = 814, kept = False }
+
+                                _ ->
+                                    Expect.fail "no device or no keys"
+                        , \run -> acks run |> Expect.equal [ ( "message", Just "500" ), ( "message", Nothing ), ( "message", Just "500" ), ( "message", Nothing ) ]
+                        ]
+        , Test.test "after five retry receipts for a message we stop asking" <|
+            \() ->
+                List.foldl (\_ run -> serverDoes (FakeWhatsApp.contactSendsUnreadable { id = "LOST", text = "?" }) run) linked (List.range 1 6)
+                    |> Expect.all
+                        [ \run ->
+                            sentNodes "receipt" [ ( "type", "retry" ) ] run
+                                |> List.filterMap (BinaryNode.child "retry" >> Maybe.andThen (BinaryNode.attr "count"))
+                                |> Expect.equal [ "1", "2", "3", "4", "5" ]
+                        , \run -> acks run |> List.filter (\( _, error ) -> error == Just "500") |> List.length |> Expect.equal 6
+                        ]
+        , Test.test "a contact who can't decrypt ours gets it again over a session from fresh keys" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "first"
+                    |> serverDoes (\server -> ( FakeWhatsApp.contactForgets { keys = False } server, [] ))
+                    |> say "second"
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Nothing, "first" ), ( Nothing, "second" ) ]
+                        , \run ->
+                            keyQueries run
+                                |> Expect.equal [ [ ( "jid", FakeWhatsApp.anaJid ) ], [ ( "jid", FakeWhatsApp.anaJid ), ( "reason", "identity" ) ] ]
+                        , \run ->
+                            resent run
+                                |> Expect.equal [ ( [ ( "id", secondId run ), ( "to", FakeWhatsApp.anaJid ), ( "type", "text" ) ], [ ( "v", "2" ), ( "type", "pkmsg" ), ( "count", "1" ) ], [ "enc", "device-identity" ] ) ]
+                        ]
+        , Test.test "the keys in a retry receipt start the session without asking the server" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "first"
+                    |> serverDoes (\server -> ( FakeWhatsApp.contactForgets { keys = True } server, [] ))
+                    |> say "second"
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Nothing, "first" ), ( Nothing, "second" ) ]
+                        , \run -> keyQueries run |> Expect.equal [ [ ( "jid", FakeWhatsApp.anaJid ) ] ]
+                        ]
+        , Test.test "after five resends of a message to a device we stop" <|
+            \() ->
+                let
+                    sent =
+                        linked
+                            |> startChat FakeWhatsApp.anaJid
+                            |> say "again and again"
+                in
+                List.foldl (\count run -> serverDoes (FakeWhatsApp.contactRetries { id = firstId run, count = count, keys = True }) run) sent (List.range 1 6)
+                    |> Expect.all
+                        [ \run -> resent run |> List.map (\( _, enc, _ ) -> enc) |> List.filterMap (List.filter (Tuple.first >> (==) "count") >> List.head) |> Expect.equal (List.map (\n -> ( "count", String.fromInt n )) (List.range 1 5))
+                        , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> List.length |> Expect.equal 6
+                        ]
+        , Test.test "a retry for a message we never sent is ignored" <|
+            \() ->
+                linked
+                    |> serverDoes (FakeWhatsApp.contactRetries { id = "NEVER-SENT", count = 1, keys = False })
+                    |> Expect.all
+                        [ \run -> sentNodes "message" [] run |> Expect.equal []
+                        , \run -> sentNodes "ack" [ ( "class", "receipt" ) ] run |> List.length |> Expect.equal 1
+                        ]
+        ]
+
+
+keys : Test.Test
+keys =
+    Test.describe "Key maintenance"
+        [ Test.test "the server running low on our pre-keys gets more" <|
+            \() ->
+                linked
+                    |> serverDoes (FakeWhatsApp.serverCountsPreKeys 3)
+                    |> Expect.all
+                        [ \run -> FakeWhatsApp.preKeys run.world.server |> Expect.equal (812 + 5)
+                        , \run -> sentNodes "ack" [ ( "class", "notification" ), ( "type", "encrypt" ) ] run |> List.length |> Expect.equal 1
+                        , \run -> sentTags run |> List.filter ((==) "active") |> List.length |> Expect.equal 1
+                        ]
+        , Test.test "plenty of pre-keys left needs none" <|
+            \() ->
+                linked
+                    |> serverDoes (FakeWhatsApp.serverCountsPreKeys 50)
+                    |> (\run -> FakeWhatsApp.preKeys run.world.server)
+                    |> Expect.equal 812
+        , Test.test "a contact's new identity drops their sessions, and the next message starts afresh" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "before"
+                    |> Expect.all
+                        [ \run -> Dict.member "session:4915550001.0" run.world.db |> Expect.equal True
+                        , \run ->
+                            run
+                                |> serverDoes FakeWhatsApp.contactReinstalls
+                                |> (\r -> Dict.member "session:4915550001.0" r.world.db)
+                                |> Expect.equal False
+                        , \run ->
+                            run
+                                |> serverDoes FakeWhatsApp.contactReinstalls
+                                |> say "after"
+                                |> (\r -> FakeWhatsApp.inbox FakeWhatsApp.anaJid r.world.server)
+                                |> Expect.equal [ ( Nothing, "after" ) ]
+                        ]
+        , Test.test "a contact removing a device drops its session" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi"
+                    |> serverDoes FakeWhatsApp.contactRemovesDevice
+                    |> Expect.all
+                        [ \run -> Dict.member "session:4915550001.0" run.world.db |> Expect.equal False
+                        , \run -> sentNodes "ack" [ ( "class", "notification" ), ( "type", "devices" ) ] run |> List.length |> Expect.equal 1
+                        ]
         ]
 
 
@@ -419,6 +681,28 @@ openChat name run =
     pump { run | test = ProgramTest.clickButton name run.test }
 
 
+{-| Opens a chat by its JID, whatever its button shows.
+-}
+openChatWith : String -> Run -> Run
+openChatWith jid run =
+    pump { run | test = ProgramTest.update (Main.SelectedChat jid) run.test }
+
+
+{-| The server does something on its own (or on Ana's behalf).
+-}
+serverDoes : (FakeWhatsApp.Server -> ( FakeWhatsApp.Server, List FakeWhatsApp.Output )) -> Run -> Run
+serverDoes action run =
+    let
+        world =
+            run.world
+
+        ( server, outputs ) =
+            action world.server
+    in
+    deliver outputs { run | world = { world | server = server } }
+        |> pump
+
+
 startChat : String -> Run -> Run
 startChat jid run =
     pump
@@ -488,3 +772,105 @@ sentTags run =
                                 []
                        )
             )
+
+
+{-| The nodes with this tag the server got, oldest first, that have all of
+these attributes.
+-}
+sentNodes : String -> List ( String, String ) -> Run -> List BinaryNode.Node
+sentNodes tag attrs run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == tag && List.all (\( name, v ) -> BinaryNode.attr name node == Just v) attrs)
+
+
+childNodes : BinaryNode.Node -> List BinaryNode.Node
+childNodes node =
+    case node.content of
+        BinaryNode.Nodes children ->
+            children
+
+        _ ->
+            []
+
+
+nodeHex : BinaryNode.Node -> Maybe String
+nodeHex node =
+    case node.content of
+        BinaryNode.Data data ->
+            Just (Hex.fromBytes data)
+
+        _ ->
+            Nothing
+
+
+{-| The further ids in a receipt's `<list>`.
+-}
+listed : BinaryNode.Node -> List String
+listed node =
+    BinaryNode.child "list" node
+        |> Maybe.map (BinaryNode.children "item" >> List.filterMap (BinaryNode.attr "id"))
+        |> Maybe.withDefault []
+
+
+{-| The ids of the messages our client sent, oldest first.
+-}
+messageIds : Run -> List String
+messageIds run =
+    sentNodes "message" [] run |> List.filterMap (BinaryNode.attr "id")
+
+
+firstId : Run -> String
+firstId run =
+    messageIds run |> List.head |> Maybe.withDefault ""
+
+
+secondId : Run -> String
+secondId run =
+    messageIds run |> List.drop 1 |> List.head |> Maybe.withDefault ""
+
+
+{-| Messages sent again to one device: their attributes, their `<enc>`'s
+attributes and their children's tags.
+-}
+resent : Run -> List ( List ( String, String ), List ( String, String ), List String )
+resent run =
+    sentNodes "message" [] run
+        |> List.filterMap
+            (\node ->
+                BinaryNode.child "enc" node
+                    |> Maybe.map (\enc -> ( node.attrs, enc.attrs, List.map .tag (childNodes node) ))
+            )
+
+
+{-| The attributes of the first `<user>` of each key query.
+-}
+keyQueries : Run -> List (List ( String, String ))
+keyQueries run =
+    sentNodes "iq" [ ( "xmlns", "encrypt" ), ( "type", "get" ) ] run
+        |> List.filterMap (BinaryNode.child "key" >> Maybe.andThen (BinaryNode.child "user") >> Maybe.map .attrs)
+
+
+storedEntries : Run -> List Chat.Entry
+storedEntries run =
+    run.world.db
+        |> Dict.toList
+        |> List.filterMap
+            (\( key, value ) ->
+                if String.startsWith "message:" key then
+                    Json.Decode.decodeString Chat.decoder value |> Result.toMaybe
+
+                else
+                    Nothing
+            )
+
+
+labelled : String -> Selector.Selector
+labelled name =
+    Selector.attribute (Html.Attributes.attribute "aria-label" name)
+
+
+{-| How many of our messages show this status.
+-}
+ticks : String -> Int -> Run -> Expect.Expectation
+ticks status count run =
+    ProgramTest.expectView (Query.findAll [ labelled status ] >> Query.count (Expect.equal count)) run.test

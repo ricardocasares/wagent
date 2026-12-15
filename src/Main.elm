@@ -301,7 +301,8 @@ updateApp msg app =
         GotToElm (InteropDefinitions.SocketMessage data) ->
             case app.whatsapp of
                 Ready ready ->
-                    step (Client.received data) ready app
+                    -- What arrives in the open chat is read straight away.
+                    step (Client.received data >> readOpen app.chat) ready app
 
                 _ ->
                     ( app, NoEffect )
@@ -323,7 +324,12 @@ updateApp msg app =
                     ( app, NoEffect )
 
         SelectedChat jid ->
-            ( { app | chat = Just jid }, NoEffect )
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.read jid) ready { app | chat = Just jid }
+
+                _ ->
+                    ( { app | chat = Just jid }, NoEffect )
 
         ChangedDraft draft ->
             ( { app | draft = draft }, NoEffect )
@@ -388,6 +394,18 @@ step input ready app =
             input ready.client
     in
     run outs { ready | client = client } app
+
+
+{-| Then reads the chat the user has open, if any.
+-}
+readOpen : Maybe String -> ( Client.Client, List Client.Out ) -> ( Client.Client, List Client.Out )
+readOpen chat ( client, outs ) =
+    case chat of
+        Just jid ->
+            Client.read jid client |> Tuple.mapSecond ((++) outs)
+
+        Nothing ->
+            ( client, outs )
 
 
 {-| Socket commands go to the socket the client currently has (a send with no
@@ -674,7 +692,14 @@ viewSummary selected summary =
                 )
             , class "grid w-full gap-0.5 px-3 py-2 text-left hover:bg-slate-100 aria-[current=true]:bg-slate-200 dark:hover:bg-slate-800 dark:aria-[current=true]:bg-slate-700"
             ]
-            [ span [ class "font-medium" ] [ text (Maybe.withDefault summary.jid summary.name) ]
+            [ span [ class "flex items-center justify-between gap-2" ]
+                [ span [ class "font-medium" ] [ text (Maybe.withDefault summary.jid summary.name) ]
+                , if summary.unread > 0 then
+                    span [ attribute "aria-label" "Unread", class "rounded-full bg-emerald-600 px-1.5 text-xs font-medium text-white" ] [ text (String.fromInt summary.unread) ]
+
+                  else
+                    text ""
+                ]
             , span [ class "truncate text-sm text-slate-500" ] [ text summary.last.text ]
             ]
         ]
@@ -689,7 +714,42 @@ viewEntry entry =
             , ( "justify-self-start bg-slate-200 dark:bg-slate-700", not entry.fromMe )
             ]
         ]
-        [ text entry.text ]
+        (text entry.text
+            :: (if entry.fromMe then
+                    [ viewTicks entry.status ]
+
+                else
+                    []
+               )
+        )
+
+
+{-| ✓ sent, ✓✓ delivered, blue ✓✓ read (or played), ! refused by the server.
+-}
+viewTicks : Chat.Status -> Html Msg
+viewTicks status =
+    let
+        ( label, ticks, color ) =
+            case status of
+                Chat.Pending ->
+                    ( "Pending", "…", "text-emerald-100" )
+
+                Chat.Sent ->
+                    ( "Sent", "✓", "text-emerald-100" )
+
+                Chat.Delivered ->
+                    ( "Delivered", "✓✓", "text-emerald-100" )
+
+                Chat.Read ->
+                    ( "Read", "✓✓", "text-sky-300" )
+
+                Chat.Played ->
+                    ( "Played", "✓✓", "text-sky-300" )
+
+                Chat.Failed ->
+                    ( "Failed", "!", "text-red-200" )
+    in
+    span [ attribute "aria-label" label, class ("ml-2 text-xs " ++ color) ] [ text ticks ]
 
 
 linkButton : String -> Html Msg
