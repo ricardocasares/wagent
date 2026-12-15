@@ -2,11 +2,41 @@
 
 Elm 0.19.3 `Browser.application` + Vite + elm-ts-interop + Tailwind v4 + TypeScript.
 
+## Non-negotiables
+These override everything else in this file:
+1. **No flattery, no filler.** Start with the answer or the action.
+2. **Disagree when you disagree.** If the user's premise is wrong, say so before doing the work.
+3. **Never fabricate.** Not file paths, commit hashes, APIs, library functions or test results. Read the file, run the command, or say you don't know.
+4. **Stop when confused.** If a task has two plausible interpretations and the code can't settle it, ask. Do not pick silently.
+5. **Touch only what you must.** Every changed line traces directly to the request. No drive-by refactors, reformatting or comment edits.
+
+## Before writing code
+- State your plan in one or two sentences. For anything non-trivial, list the steps with a verification check for each.
+- Read the files you will touch and the files that call them. Match the patterns you find there.
+- State your assumptions. If two approaches have real tradeoffs, present both.
+
+## Writing code
+- Write the minimum code that solves the problem: no unrequested features, configurability or future extensibility.
+- No abstractions for single-use code, and no extra layers, helper libraries or wrapper modules.
+- Handle the failures that can actually happen, not impossible ones.
+- Clean up what your change orphans. Mention other dead code, don't delete it.
+
+## Verifying
+- Turn the request into a check before coding. For a bug, first write a failing test that reproduces it.
+- Never report "done" from a plausible-looking diff. Run the checks and read the whole output.
+- Fix the cause, not the symptom or the test.
+- For UI changes, look at the result in the browser.
+- After two failed fixes for the same issue, stop and summarize what you learned.
+
+## Commits
+- Subject under 72 characters, body explains the why. No AI attribution.
+
 ## Tooling
 - Use Bun for everything (`bun`, `bun add`, `bunx`). Never npm, npx or node.
 - Scripts run tools with `bun --bun <tool>`.
-- `bun run dev`: interop watcher + Vite. `bun run build`: interop, typecheck, build. `bun run test`: elm-test. Run `bun run build` and `bun run test` to verify changes.
+- `bun run dev`: interop watcher + Vite. `bun run build`: interop, typecheck, build. `bun run test`: elm-test. Run `bun run build` and `bun run test` to verify changes; while iterating, run one file: `bun run test tests/MainTest.elm`.
 - Interactive CLIs (`elm install`, `elm-test install`) ask `[Y/n]`: pipe `yes |` into them. Test packages go in with `yes | bunx --bun elm-test install <pkg>` (into `test-dependencies`), never `elm install`.
+- TypeScript is 7 (native): no `tsserver`, no JS compiler API. `.zed/settings.json` runs the project's copy (`tsc --lsp --stdio`) as Zed's `typescript-ls`, from the `tsgo` extension.
 
 ## Tests
 - `tests/` uses elm-test and elm-program-test. `Main` follows the Effect pattern: `init`/`update` return `Main.Effect`, `main` turns it into `Cmd`s with `perform` (the `Nav.Key` stays outside the model), and tests simulate it.
@@ -17,14 +47,13 @@ Elm 0.19.3 `Browser.application` + Vite + elm-ts-interop + Tailwind v4 + TypeScr
 - Add Elm packages with `elm install`. Add agent skills with `bunx skills add`.
 
 ## Style
-- Keep it minimal. No extra abstraction layers, helper libraries or wrapper modules.
 - No demo or sample code.
+- Shadowing is an error in `Elm`
 - Record field names (Elm records and interop JSON): one word when possible (`scheme`, `theme`, `key`).
 - Module functions don't repeat the type name: `Theme.toString`, `Theme.fromString`, `Theme.all` (not `preferenceToString`).
 - For Elm, follow the `elm-patterns` skill: make impossible states impossible, parse don't validate.
-- Elm imports are qualified (`Bytes.Bytes`, `Decode.Decoder`, `Theme.Preference`), no `exposing`. Exception: `Html`, `Html.Attributes` and `Html.Events` expose what the views use.
-- WhatsApp-specific modules live under `src/WhatsApp/` (`WhatsApp.Connection`, …), imported `as` their last segment.
-- No nested `Result`s in messages. Prefer flat, specific variants/tags.
+- Elm imports are qualified, no `exposing`. Exception: `Html`, `Html.Attributes` and `Html.Events` expose what the views use.
+- Related modules live under `src/<Module>/` imported `as` their last segment.
 - One user action = one `Msg`: update the model and send its port command(s) in the same branch (`Cmd.batch` if several).
 
 ## Interop
@@ -32,10 +61,9 @@ Elm 0.19.3 `Browser.application` + Vite + elm-ts-interop + Tailwind v4 + TypeScr
 - `src/InteropPorts.elm` is maintained by hand (free elm-ts-interop CLI).
 - `src/Main.elm.d.ts` is generated (`bun run interop`). Don't edit it.
 - Message tags and string enums are PascalCase (`"ReadLocalStorage"`, `"Dark"`).
-- TS handles every Elm message inside the single `switch` in `src/main.ts`, with the logic inline (no extra functions). The callback parameter is `msg`; read `msg.data.<field>` directly, never destructure it.
+- TS handles every Elm message inside the single `switch` in `src/main.ts`, with the logic inline, no extra functions.
 - JS resources (e.g. a `WebSocket`) live in Elm as an opaque `Json.Decode.Value`: TS passes the instance in its `…Ok` reply and Elm hands it back with each request; TS keeps no module-level state and checks it with `instanceof`.
-- Binary data crosses the ports as base64 strings (`btoa`/`atob` in TS: editors run an older TypeScript than the project's TS 7, without `Uint8Array.toBase64`).
-- A request from Elm always gets a reply: a `<Action>Ok` or `<Action>Err { key, error }` message (flat tags, no nested result).
+- A request from Elm always gets a reply: a `<Action>Ok` or `<Action>Err { key, error }`.
 - The `toElm` subscription splits decoding: `GotToElm ToElm` for valid messages, `GotBadMessage Json.Decode.Error` otherwise.
 - Never ignore errors from TS: `…Err` replies and undecodable messages become an `Error` (`ReadFailed`, `WriteFailed`, `BadMessage`) in `App.error`, shown in a dismissible banner.
 - localStorage: `ReadLocalStorage { key }` replies `LocalStorageReadOk { key, value }` / `LocalStorageReadErr`; `WriteLocalStorage { key, value }` replies `LocalStorageWriteOk { key }` / `LocalStorageWriteErr`.
@@ -46,10 +74,18 @@ Elm 0.19.3 `Browser.application` + Vite + elm-ts-interop + Tailwind v4 + TypeScr
 - Theme (`src/Theme.elm`):
   - The OS scheme comes from `matchMedia("(prefers-color-scheme: dark)")`, as a flag and through `SystemColorSchemeChanged`.
   - The user's choice is `Fixed Light | Fixed Dark | System` (default `System`). Loaded with `ReadLocalStorage` on init, saved on pick, under `ollapp.theme`.
-  - Elm sets `.dark` on its root element; `@custom-variant dark` in `src/style.css` makes Tailwind's `dark:` follow it.
-- Tailwind scans `.elm` files via `@source` in `src/style.css`.
+  - Elm sets `.dark` on its root element; `@custom-variant dark` in `src/main.css` makes Tailwind's `dark:` follow it.
+- Tailwind scans `.elm` files via `@source` in `src/main.css`.
+- UI: elmcn components in `src/UI/`, as installed (`bunx --bun shadcn@latest add ricardocasares/elmcn/<name>`): restyle at the call site with `class "…!"`, don't edit them. Full-height panes, 13px text, rows under 50px. Colors are tokens in `src/main.css` (`bg-wallpaper`, `bg-bubble`, `bg-bubble-own`, `text-tick` are the app's own), not hex values.
+- Times show in the reader's zone through `src/When.elm`; its `Clock` comes from the `now` and `zone` flags and ticks every minute.
 
 ## Ollama
-- Client library under `src/Ollama/` (imported `as` their last segment), not wired into `Main` yet. `Ollama.Client` holds what modules share: `Config` (`Client.local`, `Client.cloud key`), `Error`, `KeepAlive`, `Option`, `post`.
+- Client library under `src/Ollama/` (imported `as` their last segment; `Main` imports them unaliased, since `Chat`/`Client` are WhatsApp's there). The `/ollama` page in `Main` is a chat demo: models from `Models.list`, replies streamed over `StreamOllama` / `OllamaEvent`. The `/decide` page runs `src/Scenario.elm`'s questions through Clef (`/v1/systemone`), one sample at a time, timed. Both call Ollama on the page's own origin; `vite.config.ts` proxies only the routes they use. `Ollama.Client` holds what modules share: `Config` (`Client.local`, `Client.cloud key`), `Error`, `KeepAlive`, `Option`, `post`.
 - Endpoint modules expose pure `encode`/decoders (tested against doc examples and real server output) plus a `send`-style function: `Chat`, `Embed`, `Decision` (`/v1/systemone`), `Audio` (transcription), `Speech`, `Web` (search/fetch, ollama.com).
+- `src/WhatsApp/Tools.elm` is what a model on the `/ollama` page can do in WhatsApp: `list_chats`, `read_messages`, `open_file` and `send_message`. `Main.work` runs a reply's calls and `ask`s again until the model answers. A message is only ever `Proposed`: it goes out when the user approves it (`Confirming`). Models that run remotely (`Models.Model.remote`) never get the tools, nor a conversation with messages looked up in it.
+- `open_file` goes through `Main.Opening`: download from WhatsApp, `DecodeMedia` in `main.ts` (video to JPEG stills, sound to 16 kHz WAV) and `Ollama.Audio` with a local model that has the `audio` capability (`Main.listener`). Pictures go to the model as images of the `ToolResult`.
+- `send_message` also takes `files` (attached to the prompt, known to the model by number: `Main.numbered`) and `voice`: `Main.Recording` speaks the text with a local `speech` model (`Ollama.Speech`), `EncodeVoice` in `main.ts` makes Opus packets and `src/Ogg.elm` the file, sent with `MediaMessage.voice` (`ptt`).
 - Streaming goes through a port: `Ollama.Stream` (Elm) and `src/ollama.ts` (TS) take the app's port (`Json.Encode.Value -> cmd` / the port's `send`). `ollama.ts` is the one TS module outside `main.ts`, so the wrapper stays port-agnostic; wire it with one `case` that calls `ollama(msg.data, …)`. `Chat.stream` starts a chat stream; `Chat.step`/`Chat.end` fold `Stream.Line`/`Stream.Ended` into a `Chat.Progress`.
+
+## Learnings
+When the user corrects your approach, add a concrete one-line rule here ("Always use X for Y"). Tighten an existing line instead of adding a near-duplicate, and delete rules that no longer prevent a mistake.

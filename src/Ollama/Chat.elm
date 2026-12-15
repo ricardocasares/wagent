@@ -16,7 +16,7 @@ per call:
 
     request.messages
         ++ [ Chat.Assistant reply.message
-           , Chat.ToolResult { name = "get_temperature", content = "22°C" }
+           , Chat.ToolResult { name = "get_temperature", content = "22°C", images = [] }
            ]
 
 Streaming goes through `Ollama.Stream`: `stream` starts it, and the app keeps
@@ -94,14 +94,15 @@ request model messages =
     }
 
 
-{-| Only user messages carry images (raw bytes: PNG, JPEG, …). A `ToolResult`
-answers one of the assistant's calls, by the tool's name.
+{-| What the user says and what tools return may carry images (raw bytes: PNG,
+JPEG, …). A `ToolResult` answers one of the assistant's calls, by the tool's
+name.
 -}
 type Message
     = System String
     | User { content : String, images : List Bytes.Bytes }
     | Assistant Answer
-    | ToolResult { name : String, content : String }
+    | ToolResult { name : String, content : String, images : List Bytes.Bytes }
 
 
 {-| What the assistant said. `thinking` is empty when the model didn't think
@@ -210,12 +211,7 @@ encodeMessage message =
             Encode.object
                 (( "role", Encode.string "user" )
                     :: ( "content", Encode.string user.content )
-                    :: (if List.isEmpty user.images then
-                            []
-
-                        else
-                            [ ( "images", Encode.list (Base64.fromBytes >> Encode.string) user.images ) ]
-                       )
+                    :: encodeImages user.images
                 )
 
         Assistant answer ->
@@ -239,10 +235,20 @@ encodeMessage message =
 
         ToolResult result ->
             Encode.object
-                [ ( "role", Encode.string "tool" )
-                , ( "tool_name", Encode.string result.name )
-                , ( "content", Encode.string result.content )
-                ]
+                (( "role", Encode.string "tool" )
+                    :: ( "tool_name", Encode.string result.name )
+                    :: ( "content", Encode.string result.content )
+                    :: encodeImages result.images
+                )
+
+
+encodeImages : List Bytes.Bytes -> List ( String, Encode.Value )
+encodeImages images =
+    if List.isEmpty images then
+        []
+
+    else
+        [ ( "images", Encode.list (Base64.fromBytes >> Encode.string) images ) ]
 
 
 encodeCall : Int -> Call -> Encode.Value

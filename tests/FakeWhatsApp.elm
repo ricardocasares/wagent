@@ -1542,6 +1542,7 @@ contactSendsMedia file server =
             , thumbnail = Just (bytes [ 255, 216, 255, 224 ])
             , reference = Just reference
             , timestamp = Just 1765700000
+            , voice = Nothing
             }
         ).bytes
         uploaded

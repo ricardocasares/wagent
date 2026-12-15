@@ -1,0 +1,604 @@
+/*
+  elmcn theme — shadcn/ui "neutral" tokens for Tailwind CSS v4.
+
+  This is the app's one stylesheet. Link it from index.html:
+
+    <link rel="stylesheet" href="/src/main.css" />
+
+  Toggle dark mode by adding the `dark` class to <html> (or any ancestor).
+*/
+
+@import "tailwindcss";
+
+/* Scan the installed Elm components for class names. */
+@source "./UI";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --radius: 0.625rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.205 0 0);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.708 0 0);
+}
+
+.dark,
+:root:has(.dark) {
+  /* Dark native UI: select dropdowns, scrollbars, date pickers, Canvas/CanvasText. */
+  color-scheme: dark;
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.269 0 0);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.556 0 0);
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --radius-3xl: calc(var(--radius) + 12px);
+  --radius-4xl: calc(var(--radius) + 16px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/*
+  The drawer's backdrop fades in with the drawer's scroll, through a view timeline.
+*/
+
+@keyframes drawer-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/*
+  A non-modal drawer's scroller is clipped to the part of the screen its panel covers, so
+  that the page around it stays usable. The clip opens from the closed side the scroller
+  gives it, one pixel per pixel scrolled.
+*/
+
+@keyframes drawer-reveal {
+  to {
+    clip-path: inset(0);
+  }
+}
+
+/*
+  Utilities from shadcn's `tailwind.css` that the attachment uses: a shimmer on the title
+  while it uploads, and a scroll fade plus hidden scrollbar on the attachment group. The
+  drawer demo uses the vertical scroll fade.
+*/
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@property --scroll-fade-s {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-e {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-mask {
+  syntax: "*";
+  inherits: false;
+}
+
+@theme inline {
+  @keyframes scroll-fade-reveal-s {
+    from {
+      --scroll-fade-s: 0px;
+    }
+    to {
+      --scroll-fade-s: var(--_scroll-fade-size-s, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+  }
+  @keyframes scroll-fade-reveal-e {
+    from {
+      --scroll-fade-e: var(--_scroll-fade-size-e, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+    to {
+      --scroll-fade-e: 0px;
+    }
+  }
+}
+
+@utility scroll-fade-x {
+  --_scroll-fade-size-s: var(--scroll-fade-s-size, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+  --_scroll-fade-size-e: var(--scroll-fade-e-size, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+  --scroll-fade-inline: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--scroll-fade-s, 0px),
+    #000 calc(100% - var(--scroll-fade-e, 0px)),
+    transparent 100%
+  );
+  &:where([dir="rtl"], [dir="rtl"] *) {
+    --scroll-fade-inline: linear-gradient(
+      to left,
+      transparent 0,
+      #000 var(--scroll-fade-s, 0px),
+      #000 calc(100% - var(--scroll-fade-e, 0px)),
+      transparent 100%
+    );
+  }
+  -webkit-mask-image: var(--scroll-fade-mask, var(--scroll-fade-inline));
+  mask-image: var(--scroll-fade-mask, var(--scroll-fade-inline));
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation:
+      scroll-fade-reveal-s 1ms ease-in-out,
+      scroll-fade-reveal-e 1ms ease-in-out;
+    animation-timeline: scroll(self inline), scroll(self inline);
+    animation-range:
+      0 var(--scroll-fade-reveal, calc(var(--spacing) * 24)),
+      calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))) 100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-s: var(--_scroll-fade-size-s);
+    --scroll-fade-e: var(--_scroll-fade-size-e);
+  }
+}
+
+@utility scroll-fade {
+  --_scroll-fade-size-s: var(--scroll-fade-s-size, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+  --_scroll-fade-size-e: var(--scroll-fade-e-size, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+  --scroll-fade-block: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--scroll-fade-s, 0px),
+    #000 calc(100% - var(--scroll-fade-e, 0px)),
+    transparent 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask, var(--scroll-fade-block));
+  mask-image: var(--scroll-fade-mask, var(--scroll-fade-block));
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation:
+      scroll-fade-reveal-s 1ms ease-in-out,
+      scroll-fade-reveal-e 1ms ease-in-out;
+    animation-timeline: scroll(self block), scroll(self block);
+    animation-range:
+      0 var(--scroll-fade-reveal, calc(var(--spacing) * 24)),
+      calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))) 100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-s: var(--_scroll-fade-size-s);
+    --scroll-fade-e: var(--_scroll-fade-size-e);
+  }
+}
+
+/*
+  The caret blink of the input OTP, from tw-animate-css, which shadcn relies on.
+*/
+
+@theme inline {
+  --animate-caret-blink: caret-blink 1.25s ease-out infinite;
+  @keyframes caret-blink {
+    0%,
+    70%,
+    100% {
+      opacity: 1;
+    }
+    20%,
+    50% {
+      opacity: 0;
+    }
+  }
+}
+
+@property --shimmer-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 20deg;
+}
+@property --shimmer-image {
+  syntax: "*";
+  inherits: false;
+}
+@property --shimmer-text-fill {
+  syntax: "*";
+  inherits: false;
+}
+
+@theme inline {
+  @keyframes tw-shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0 0;
+    }
+  }
+}
+
+@utility shimmer {
+  --_spread: var(--shimmer-spread, calc(3ch + 40px));
+  --_base: currentColor;
+  --_highlight: var(--shimmer-color, oklch(from currentColor l c h / calc(alpha * 0.2)));
+
+  background-image: var(
+    --shimmer-image,
+    linear-gradient(
+      calc(90deg + var(--shimmer-angle)),
+      var(--_base) calc(50% - var(--_spread)),
+      color-mix(in oklch, var(--_highlight), var(--_base) 50%) calc(50% - var(--_spread) * 0.5),
+      var(--_highlight) 50%,
+      color-mix(in oklch, var(--_highlight), var(--_base) 50%) calc(50% + var(--_spread) * 0.5),
+      var(--_base) calc(50% + var(--_spread))
+    )
+  );
+  background-repeat: no-repeat;
+  background-size: calc(200% + var(--_spread) * 2) 100%;
+  background-position: 0 0;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: var(--shimmer-text-fill, transparent);
+  animation: tw-shimmer var(--shimmer-duration, 2s) linear infinite;
+
+  /* shadcn brightens the highlight in dark mode, which is invisible on near-white text.
+     The light-mode fade (currentColor at 20% alpha) reads in both modes, so it is kept. */
+
+  &:where([dir="rtl"], [dir="rtl"] *) {
+    animation-direction: reverse;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+/*
+  Message scroller. The root runs two 1ms scroll-driven animations on a timeline named by the
+  viewport. They turn `--message-scroller-at-end` and `--message-scroller-at-start` into 0 or
+  1 across the last and the first 16px of scroll. The animations are two steps, so the value
+  is never in between, which some browsers don't round, and it flips 8px from the edge, the
+  threshold shadcn uses. The scroll buttons read the values with a style query. Without
+  scroll-driven animations (Firefox) the buttons follow the `data-scrollable` attribute that
+  the app sets from the scroll events.
+*/
+
+@property --message-scroller-at-end {
+  syntax: "<integer>";
+  inherits: false;
+  initial-value: 1;
+}
+@property --message-scroller-at-start {
+  syntax: "<integer>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@keyframes message-scroller-end {
+  from {
+    --message-scroller-at-end: 0;
+  }
+  to {
+    --message-scroller-at-end: 1;
+  }
+}
+@keyframes message-scroller-start {
+  from {
+    --message-scroller-at-start: 1;
+  }
+  to {
+    --message-scroller-at-start: 0;
+  }
+}
+
+/*
+  A freshly rendered viewport snaps once, to the end of the transcript or to its last turn:
+  mandatory for 200ms, which is long enough for its first layout to settle, then off for good.
+*/
+
+@keyframes message-scroller-open {
+  from {
+    scroll-snap-type: y mandatory;
+  }
+  to {
+    scroll-snap-type: none;
+  }
+}
+
+@property --scroll-fade-b {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@theme inline {
+  @keyframes scroll-fade-reveal-b {
+    from {
+      --scroll-fade-b: var(--_scroll-fade-size-b, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+    to {
+      --scroll-fade-b: 0px;
+    }
+  }
+}
+
+/*
+  The viewport of the message scroller: shadcn's `scroll-fade-b`, a fade on the bottom edge
+  that goes away as the end comes into view, together with the opening snap. They are in one
+  utility because both are animations of the viewport.
+*/
+
+@utility message-scroller-viewport {
+  --_scroll-fade-size-b: var(--scroll-fade-b-size, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+  --scroll-fade-mask: linear-gradient(to bottom, #000 0, #000 calc(100% - var(--scroll-fade-b, 0px)), transparent 100%);
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  animation: message-scroller-open 200ms step-end both;
+
+  @supports (animation-timeline: scroll()) {
+    animation:
+      scroll-fade-reveal-b 1ms ease-in-out both,
+      message-scroller-open 200ms step-end both;
+    animation-timeline: scroll(self block), auto;
+    animation-range:
+      calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))) 100%,
+      normal;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-b: var(--_scroll-fade-size-b);
+  }
+}
+
+/*
+  Two utilities from shadcn's `tailwind.css` that the message scroller uses.
+*/
+
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+}
+
+@utility scrollbar-gutter-stable {
+  scrollbar-gutter: stable;
+}
+
+/*
+  The scroll buttons of the message scroller. shadcn layers `border-border bg-background
+  text-foreground hover:bg-muted hover:text-foreground` over its secondary button, and
+  tailwind-merge keeps only those. Without it both sets of classes are in the cascade, so
+  the colors are stated here again, with enough specificity to win. The inactive state, which
+  shadcn writes as `data-[active=false]:…`, is here too: a button that points toward an edge
+  that is already in view slides away, fades, and leaves the tab order and the accessibility
+  tree.
+*/
+
+@utility message-scroller-button {
+  &[data-slot="message-scroller-button"] {
+    border-color: var(--border);
+    background-color: var(--background);
+    color: var(--foreground);
+
+    /* Appearing waits a moment, so that a button that is wanted for a few frames, while
+       the app catches up with the end of a growing reply, never shows. */
+    transition-property: translate, scale, opacity, visibility;
+    transition-delay: 150ms;
+
+    @media (hover: hover) {
+      &:hover {
+        background-color: var(--muted);
+        color: var(--foreground);
+      }
+    }
+  }
+
+  @supports (animation-timeline: scroll()) {
+    @container message-scroller style(--message-scroller-at-end: 1) {
+      &[data-direction="end"] {
+        pointer-events: none;
+        visibility: hidden;
+        opacity: 0;
+        scale: 0.95;
+        --tw-translate-y: 100%;
+        translate: var(--tw-translate-x) var(--tw-translate-y);
+        transition-delay: 0s;
+        transition-duration: 400ms;
+        transition-timing-function: cubic-bezier(0.7, 0, 0.84, 0);
+      }
+    }
+    @container message-scroller style(--message-scroller-at-start: 1) {
+      &[data-direction="start"] {
+        pointer-events: none;
+        visibility: hidden;
+        opacity: 0;
+        scale: 0.95;
+        --tw-translate-y: -100%;
+        translate: var(--tw-translate-x) var(--tw-translate-y);
+        transition-delay: 0s;
+        transition-duration: 400ms;
+        transition-timing-function: cubic-bezier(0.7, 0, 0.84, 0);
+      }
+    }
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    :where([data-slot="message-scroller"]:not([data-scrollable~="end"])) &[data-direction="end"] {
+      pointer-events: none;
+      visibility: hidden;
+      opacity: 0;
+      scale: 0.95;
+      --tw-translate-y: 100%;
+      translate: var(--tw-translate-x) var(--tw-translate-y);
+      transition-delay: 0s;
+      transition-duration: 400ms;
+      transition-timing-function: cubic-bezier(0.7, 0, 0.84, 0);
+    }
+    :where([data-slot="message-scroller"]:not([data-scrollable~="start"])) &[data-direction="start"] {
+      pointer-events: none;
+      visibility: hidden;
+      opacity: 0;
+      scale: 0.95;
+      --tw-translate-y: -100%;
+      translate: var(--tw-translate-x) var(--tw-translate-y);
+      transition-delay: 0s;
+      transition-duration: 400ms;
+      transition-timing-function: cubic-bezier(0.7, 0, 0.84, 0);
+    }
+  }
+}
+
+/*
+  ollapp. Everything above is elmcn's theme as installed; the app's own tokens go here.
+*/
+
+@source "./**/*.elm";
+
+/* WhatsApp's colors: green for what's primary, the chat's wallpaper and its two bubbles, and
+   the blue of read ticks (`bg-wallpaper`, `bg-bubble`, `bg-bubble-own`, `text-tick`). */
+:root {
+  --primary: oklch(0.52 0.12 158);
+  --wallpaper: oklch(0.955 0.011 80);
+  --bubble: oklch(1 0 0);
+  --bubble-own: oklch(0.95 0.065 146);
+  --tick: oklch(0.6 0.14 240);
+}
+
+.dark,
+:root:has(.dark) {
+  --primary: oklch(0.72 0.17 152);
+  --wallpaper: oklch(0.175 0.004 160);
+  --bubble: oklch(0.265 0.004 160);
+  --bubble-own: oklch(0.37 0.065 160);
+  --tick: oklch(0.76 0.11 230);
+}
+
+@theme inline {
+  --color-wallpaper: var(--wallpaper);
+  --color-bubble: var(--bubble);
+  --color-bubble-own: var(--bubble-own);
+  --color-tick: var(--tick);
+}
+
+@layer base {
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}

@@ -1,7 +1,7 @@
 module WhatsApp.Chat exposing
     ( Chats, Entry, Kind(..), Status(..), Summary, Quote, Revision(..)
     , empty, insert, remove, summaries, messages, timer
-    , key, encode, decoder
+    , key, encode, decoder, statusToString
     , get, advance, unread
     )
 
@@ -9,7 +9,7 @@ module WhatsApp.Chat exposing
 
 @docs Chats, Entry, Kind, Status, Summary, Quote, Revision
 @docs empty, insert, remove, summaries, messages, timer
-@docs key, encode, decoder
+@docs key, encode, decoder, statusToString
 @docs get, advance, unread
 
 -}

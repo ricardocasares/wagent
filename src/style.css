@@ -1,7 +1,0 @@
-@import "tailwindcss";
-
-/* Make sure Tailwind scans Elm views for class names. */
-@source "./**/*.elm";
-
-/* Elm decides the scheme (Light / Dark / System) and sets `.dark` on its root. */
-@custom-variant dark (&:where(.dark, .dark *));

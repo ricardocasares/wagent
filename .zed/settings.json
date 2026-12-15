@@ -1,0 +1,16 @@
+// TypeScript through the project's own TS 7 (`tsc --lsp`). Needs Zed's `tsgo` extension.
+{
+  "languages": {
+    "TypeScript": {
+      "language_servers": ["typescript-ls", "!vtsls", "!typescript-language-server", "..."]
+    }
+  },
+  "lsp": {
+    "typescript-ls": {
+      "binary": {
+        "path": "node_modules/.bin/tsc",
+        "arguments": ["--lsp", "--stdio"]
+      }
+    }
+  }
+}

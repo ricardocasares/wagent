@@ -1,4 +1,4 @@
-module Ollama.Client exposing (Config, Error(..), KeepAlive(..), Option(..), cloud, encodeKeepAlive, errorDecoder, expectBytes, expectJson, headers, local, options, post)
+module Ollama.Client exposing (Config, Error(..), KeepAlive(..), Option(..), cloud, encodeKeepAlive, errorDecoder, expectBytes, expectJson, fromResponse, get, headers, local, options, post)
 
 {-| Where an Ollama server lives and how to talk HTTP to it. Endpoint modules
 (`Ollama.Chat`, `Ollama.Embed`, …) build their bodies and decoders as pure
@@ -137,8 +137,18 @@ headers config =
 
 post : Config -> String -> Http.Body -> Http.Expect msg -> Cmd msg
 post config path body expect =
+    request "POST" config path body expect
+
+
+get : Config -> String -> Http.Expect msg -> Cmd msg
+get config path expect =
+    request "GET" config path Http.emptyBody expect
+
+
+request : String -> Config -> String -> Http.Body -> Http.Expect msg -> Cmd msg
+request method config path body expect =
     Http.request
-        { method = "POST"
+        { method = method
         , headers = List.map (\( name, value ) -> Http.header name value) (headers config)
         , url = config.url ++ path
         , body = body
@@ -150,25 +160,29 @@ post config path body expect =
 
 expectJson : (Result Error a -> msg) -> Decode.Decoder a -> Http.Expect msg
 expectJson toMsg decoder =
-    Http.expectStringResponse toMsg
-        (\response ->
-            case response of
-                Http.GoodStatus_ _ body ->
-                    Decode.decodeString decoder body
-                        |> Result.mapError (Decode.errorToString >> BadBody)
+    Http.expectStringResponse toMsg (fromResponse decoder)
 
-                Http.BadStatus_ metadata body ->
-                    Err (badStatus metadata.statusCode body)
 
-                Http.BadUrl_ url ->
-                    Err (BadUrl url)
+{-| What `expectJson` makes of a response (tests feed it simulated ones).
+-}
+fromResponse : Decode.Decoder a -> Http.Response String -> Result Error a
+fromResponse decoder response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decoder body
+                |> Result.mapError (Decode.errorToString >> BadBody)
 
-                Http.Timeout_ ->
-                    Err Timeout
+        Http.BadStatus_ metadata body ->
+            Err (badStatus metadata.statusCode body)
 
-                Http.NetworkError_ ->
-                    Err NetworkError
-        )
+        Http.BadUrl_ url ->
+            Err (BadUrl url)
+
+        Http.Timeout_ ->
+            Err Timeout
+
+        Http.NetworkError_ ->
+            Err NetworkError
 
 
 expectBytes : (Result Error Bytes.Bytes -> msg) -> Http.Expect msg

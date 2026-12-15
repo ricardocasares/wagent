@@ -1,11 +1,14 @@
-module InteropDefinitions exposing (Flags, FromElm(..), ToElm(..), interop)
+module InteropDefinitions exposing (Decoded, Flags, FromElm(..), ToElm(..), interop)
 
 import Base64
 import Bytes
 import Json.Decode
+import Ollama.Stream
 import Theme
+import Time
 import TsJson.Decode as TsDecode
 import TsJson.Encode as TsEncode
+import When
 
 
 interop :
@@ -33,12 +36,15 @@ type FromElm
     | OpenDatabase { name : String }
     | ReadDatabase Json.Decode.Value
     | WriteDatabase { db : Json.Decode.Value, entries : List { key : String, value : Maybe String } }
+    | StreamOllama Json.Decode.Value -- an `Ollama.Stream` message, for `ollama` in src/ollama.ts
+    | DecodeMedia { key : String, video : Bool, data : Bytes.Bytes }
+    | EncodeVoice { id : Int, pcm : Bytes.Bytes } -- 16-bit, mono, 24 kHz, as `Ollama.Speech` gives it
 
 
 fromElm : TsEncode.Encoder FromElm
 fromElm =
     TsEncode.union
-        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb value ->
+        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vOllama vDecode vVoice value ->
             case value of
                 ReadLocalStorage key ->
                     vRead key
@@ -63,6 +69,15 @@ fromElm =
 
                 WriteDatabase request ->
                     vWriteDb request
+
+                StreamOllama message ->
+                    vOllama message
+
+                DecodeMedia file ->
+                    vDecode file
+
+                EncodeVoice speech ->
+                    vVoice speech
         )
         |> TsEncode.variantTagged "ReadLocalStorage"
             (TsEncode.object [ TsEncode.required "key" identity TsEncode.string ])
@@ -100,6 +115,21 @@ fromElm =
                     )
                 ]
             )
+        |> TsEncode.variantTagged "StreamOllama"
+            (TsEncode.object [ TsEncode.required "message" identity TsEncode.value ])
+        |> TsEncode.variantTagged "DecodeMedia"
+            (TsEncode.object
+                [ TsEncode.required "key" .key TsEncode.string
+                , TsEncode.required "video" .video TsEncode.bool
+                , TsEncode.required "data" .data bytesEncoder
+                ]
+            )
+        |> TsEncode.variantTagged "EncodeVoice"
+            (TsEncode.object
+                [ TsEncode.required "id" .id TsEncode.int
+                , TsEncode.required "pcm" .pcm bytesEncoder
+                ]
+            )
         |> TsEncode.buildUnion
 
 
@@ -127,6 +157,18 @@ type ToElm
     | DatabaseReadErr { error : String }
     | DatabaseWriteOk
     | DatabaseWriteErr { error : String }
+    | OllamaEvent Ollama.Stream.Event
+    | MediaDecodeOk { key : String, media : Decoded }
+    | MediaDecodeErr { key : String, error : String }
+    | VoiceEncodeOk { id : Int, packets : List Bytes.Bytes, waveform : Bytes.Bytes } -- Opus, 20 ms each
+    | VoiceEncodeErr { id : Int, error : String }
+
+
+{-| What models can take in of a video or an audio file: JPEG stills spread
+over a video, and the sound as WAV, unless there is none to hear.
+-}
+type alias Decoded =
+    { seconds : Float, frames : List Bytes.Bytes, audio : Maybe Bytes.Bytes }
 
 
 toElm : TsDecode.Decoder ToElm
@@ -175,6 +217,45 @@ toElm =
         , ( "DatabaseReadErr", TsDecode.map (\error -> DatabaseReadErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "DatabaseWriteOk", TsDecode.succeed DatabaseWriteOk )
         , ( "DatabaseWriteErr", TsDecode.map (\error -> DatabaseWriteErr { error = error }) (TsDecode.field "error" TsDecode.string) )
+        , ( "OllamaEvent"
+          , TsDecode.field "event" TsDecode.value
+                |> TsDecode.andThen
+                    (TsDecode.andThenInit
+                        (\event ->
+                            case Json.Decode.decodeValue Ollama.Stream.decoder event of
+                                Ok decoded ->
+                                    TsDecode.succeed (OllamaEvent decoded)
+
+                                Err error ->
+                                    TsDecode.fail (Json.Decode.errorToString error)
+                        )
+                    )
+          )
+        , ( "MediaDecodeOk"
+          , TsDecode.map2 (\key media -> MediaDecodeOk { key = key, media = media })
+                (TsDecode.field "key" TsDecode.string)
+                (TsDecode.map3 Decoded
+                    (TsDecode.field "seconds" TsDecode.float)
+                    (TsDecode.field "frames" (TsDecode.list bytesDecoder))
+                    (TsDecode.field "audio" (TsDecode.nullable bytesDecoder))
+                )
+          )
+        , ( "MediaDecodeErr"
+          , TsDecode.map2 (\key error -> MediaDecodeErr { key = key, error = error })
+                (TsDecode.field "key" TsDecode.string)
+                (TsDecode.field "error" TsDecode.string)
+          )
+        , ( "VoiceEncodeOk"
+          , TsDecode.map3 (\id packets waveform -> VoiceEncodeOk { id = id, packets = packets, waveform = waveform })
+                (TsDecode.field "id" TsDecode.int)
+                (TsDecode.field "packets" (TsDecode.list bytesDecoder))
+                (TsDecode.field "waveform" bytesDecoder)
+          )
+        , ( "VoiceEncodeErr"
+          , TsDecode.map2 (\id error -> VoiceEncodeErr { id = id, error = error })
+                (TsDecode.field "id" TsDecode.int)
+                (TsDecode.field "error" TsDecode.string)
+          )
         , ( "SocketClosed"
           , TsDecode.map2 (\code reason -> SocketClosed { code = code, reason = reason })
                 (TsDecode.field "code" TsDecode.int)
@@ -190,6 +271,7 @@ toElm =
 type alias Flags =
     { scheme : Theme.ColorScheme
     , seed : Bytes.Bytes
+    , clock : When.Clock
     }
 
 
@@ -197,7 +279,7 @@ type alias Flags =
 -}
 flags : TsDecode.Decoder Flags
 flags =
-    TsDecode.map2 Flags
+    TsDecode.map3 Flags
         (TsDecode.field "scheme" colorScheme)
         (TsDecode.field "seed" bytesDecoder
             |> TsDecode.andThen
@@ -210,6 +292,28 @@ flags =
                             TsDecode.fail "seed must be at least 32 bytes"
                     )
                 )
+        )
+        (TsDecode.map2 When.Clock
+            (TsDecode.field "zone" zone)
+            (TsDecode.field "now" (TsDecode.map Time.millisToPosix TsDecode.int))
+        )
+
+
+{-| The UTC offset in minutes before any era, then the eras, latest first:
+from which minute since the epoch, and with which offset. `Time.here` only
+has today's offset, which is an hour off across a daylight saving change.
+-}
+zone : TsDecode.Decoder Time.Zone
+zone =
+    TsDecode.map2 Time.customZone
+        (TsDecode.field "offset" TsDecode.int)
+        (TsDecode.field "eras"
+            (TsDecode.list
+                (TsDecode.map2 (\start offset -> { start = start, offset = offset })
+                    (TsDecode.field "start" TsDecode.int)
+                    (TsDecode.field "offset" TsDecode.int)
+                )
+            )
         )
 
 

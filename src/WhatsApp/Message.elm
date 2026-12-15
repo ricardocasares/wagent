@@ -3,7 +3,7 @@ module WhatsApp.Message exposing
     , decode, text, deviceSent, distribution
     , Encoded, words, reaction, edit, revoke
     , pad, unpad, id
-    , MediaMessage, Kind(..), kindToString, media
+    , MediaMessage, Kind(..), Voice, kindToString, media
     , History
     )
 
@@ -14,7 +14,7 @@ shows and sends, and the padding around it.
 @docs decode, text, deviceSent, distribution
 @docs Encoded, words, reaction, edit, revoke
 @docs pad, unpad, id
-@docs MediaMessage, Kind, kindToString, media
+@docs MediaMessage, Kind, Voice, kindToString, media
 @docs History
 
 -}
@@ -735,7 +735,15 @@ type alias MediaMessage =
     , thumbnail : Maybe Bytes.Bytes
     , reference : Maybe MediaCrypto.Reference
     , timestamp : Maybe Int
+    , voice : Maybe Voice
     }
+
+
+{-| What makes an audio a voice message rather than an audio file. `waveform`
+is 64 bytes, how loud it is along the way, from 0 to 100.
+-}
+type alias Voice =
+    { seconds : Int, waveform : Bytes.Bytes }
 
 
 type Kind
@@ -837,7 +845,7 @@ mediaDecoder raw kind =
             Decode.optional n (Decode.map Just uint64) set
     in
     Decode.message
-        { url = Nothing, mimetype = Nothing, caption = Nothing, sha256 = Nothing, length = Nothing, key = Nothing, encSha256 = Nothing, path = Nothing, timestamp = Nothing, thumbnail = Nothing, name = Nothing, context = Nothing }
+        { url = Nothing, mimetype = Nothing, caption = Nothing, sha256 = Nothing, length = Nothing, key = Nothing, encSha256 = Nothing, path = Nothing, timestamp = Nothing, thumbnail = Nothing, name = Nothing, context = Nothing, ptt = False, seconds = 0, waveform = Nothing }
         (Decode.optional 17 (Decode.map Just (contextDecoder raw)) (\v r -> { r | context = v })
             :: (List.filter (\( n, _ ) -> n /= 0)
                     [ ( f.url, string f.url (\v r -> { r | url = v }) )
@@ -853,6 +861,15 @@ mediaDecoder raw kind =
                     , ( f.name, string f.name (\v r -> { r | name = v }) )
                     ]
                     |> List.map Tuple.second
+               )
+            ++ (if kind == Audio then
+                    [ Decode.optional 5 Decode.uint32 (\v r -> { r | seconds = v })
+                    , Decode.optional 6 Decode.bool (\v r -> { r | ptt = v })
+                    , Decode.optional 19 (Decode.map Just Decode.bytes) (\v r -> { r | waveform = v })
+                    ]
+
+                else
+                    []
                )
         )
         |> Decode.map
@@ -873,6 +890,12 @@ mediaDecoder raw kind =
                                         Just { key = key, path = r.path, url = r.url, sha256 = r.sha256, encSha256 = r.encSha256, length = r.length }
                                 )
                   , timestamp = r.timestamp
+                  , voice =
+                        if r.ptt then
+                            Just { seconds = r.seconds, waveform = Maybe.withDefault (Encode.encode (Encode.message [])) r.waveform }
+
+                        else
+                            Nothing
                   }
                 , r.context
                 )
@@ -880,7 +903,8 @@ mediaDecoder raw kind =
 
 
 {-| A media message, with the fields the kind has. Its stanza is a `media`
-one, and each `<enc>` names the `mediatype`, as robotina's `encAttrs`.
+one, and each `<enc>` names the `mediatype`, as robotina's `encAttrs` (`ptt`
+for a voice message, as whatsmeow).
 -}
 media : MediaMessage -> Encoded
 media m =
@@ -922,6 +946,9 @@ media m =
                             , field f.path Encode.string (get .path)
                             , field f.timestamp (toInt64 >> Encode.int64) m.timestamp
                             , field f.thumbnail Encode.bytes m.thumbnail
+                            , Maybe.map (\voice -> ( 5, Encode.uint32 voice.seconds )) m.voice
+                            , Maybe.map (\_ -> ( 6, Encode.bool True )) m.voice
+                            , Maybe.map (\voice -> ( 19, Encode.bytes voice.waveform )) m.voice
                             ]
                             |> List.sortBy Tuple.first
                         )
@@ -929,7 +956,15 @@ media m =
                 ]
             )
     , attrs = [ ( "type", "media" ) ]
-    , enc = [ ( "mediatype", kindToString m.kind ) ]
+    , enc =
+        [ ( "mediatype"
+          , if m.voice == Nothing then
+                kindToString m.kind
+
+            else
+                "ptt"
+          )
+        ]
     }
 
 

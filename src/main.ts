@@ -1,14 +1,28 @@
 import { Elm } from "./Main.elm";
 import type { JsonValue } from "./Main.elm";
-import "./style.css";
+import { ollama, type OllamaIn } from "./ollama.ts";
 
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const colorScheme = (prefersDark: boolean) => (prefersDark ? "Dark" : "Light");
+
+// Every UTC offset change of the reader's time zone, latest first: step by day, then find the hour.
+const hour = 3_600_000;
+const offset = (at: number) => -new Date(at).getTimezoneOffset();
+const eras: { start: number; offset: number }[] = [];
+const first = Date.UTC(2009, 0);
+for (let day = first; day < Date.now() + 366 * 24 * hour; day += 24 * hour) {
+  if (offset(day) === offset(day + 24 * hour)) continue;
+  let start = day;
+  while (offset(start) === offset(day)) start += hour;
+  eras.unshift({ start: start / 60_000, offset: offset(start) });
+}
 
 const app = Elm.Main.init({
   flags: {
     scheme: colorScheme(darkQuery.matches),
     seed: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(64)))),
+    now: Date.now(),
+    zone: { offset: offset(first), eras },
   },
 });
 
@@ -19,8 +33,118 @@ darkQuery.addEventListener("change", (event) => {
   });
 });
 
-app.ports.interopFromElm.subscribe((msg) => {
+app.ports.interopFromElm.subscribe(async (msg) => {
   switch (msg.tag) {
+    case "StreamOllama": {
+      // Built by `Ollama.Stream`, whose shape `OllamaIn` mirrors.
+      void ollama(msg.data.message as OllamaIn, (event) => app.ports.interopToElm.send({ tag: "OllamaEvent", event }));
+      break;
+    }
+
+    case "DecodeMedia": {
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(msg.data.data), (char) => char.charCodeAt(0))]));
+      try {
+        // A context at 16 kHz resamples what it decodes. A video may have no sound at all.
+        const sound = await new OfflineAudioContext(1, 1, 16_000)
+          .decodeAudioData(await (await fetch(url)).arrayBuffer())
+          .catch((error) => {
+            if (msg.data.video) return null;
+            throw error;
+          });
+        const samples = new Float32Array(sound?.length ?? 0);
+        for (let channel = 0; sound && channel < sound.numberOfChannels; channel++) {
+          sound.getChannelData(channel).forEach((sample, index) => (samples[index] += sample / sound.numberOfChannels));
+        }
+        let audio: string | null = null;
+        // Models make up words for silence.
+        if (samples.some((sample) => Math.abs(sample) > 0.01)) {
+          const wav = new DataView(new ArrayBuffer(44 + samples.length * 2));
+          for (const [at, text] of [[0, "RIFF"], [8, "WAVEfmt "], [36, "data"]] as const) {
+            [...text].forEach((char, index) => wav.setUint8(at + index, char.charCodeAt(0)));
+          }
+          wav.setUint32(4, 36 + samples.length * 2, true);
+          wav.setUint32(16, 16, true); // the format's size, then: PCM, mono, 16 kHz, 16 bits
+          wav.setUint16(20, 1, true);
+          wav.setUint16(22, 1, true);
+          wav.setUint32(24, 16_000, true);
+          wav.setUint32(28, 32_000, true);
+          wav.setUint16(32, 2, true);
+          wav.setUint16(34, 16, true);
+          wav.setUint32(40, samples.length * 2, true);
+          samples.forEach((sample, index) => wav.setInt16(44 + index * 2, Math.max(-1, Math.min(1, sample)) * 0x7fff, true));
+          audio = btoa(Array.from(new Uint8Array(wav.buffer), (byte) => String.fromCharCode(byte)).join(""));
+        }
+        let seconds = sound?.duration ?? 0;
+        const frames: string[] = [];
+        if (msg.data.video) {
+          const video = document.createElement("video");
+          video.muted = true;
+          video.preload = "auto";
+          await new Promise((resolve, reject) => {
+            video.onloadeddata = resolve;
+            video.onerror = () => reject(new Error(video.error?.message || "the browser can't play this video"));
+            video.src = url;
+          });
+          if (Number.isFinite(video.duration)) seconds = video.duration;
+          const scale = Math.min(1, 768 / Math.max(video.videoWidth, video.videoHeight));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.round(video.videoWidth * scale);
+          canvas.height = Math.round(video.videoHeight * scale);
+          const count = Math.max(1, Math.min(6, Math.ceil(seconds)));
+          for (let index = 0; index < count; index++) {
+            await new Promise((resolve) => {
+              video.onseeked = resolve;
+              video.currentTime = (seconds * (index + 0.5)) / count;
+            });
+            canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+            frames.push(canvas.toDataURL("image/jpeg", 0.8).split(",")[1]);
+          }
+        }
+        app.ports.interopToElm.send({ tag: "MediaDecodeOk", key: msg.data.key, seconds, frames, audio });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "MediaDecodeErr", key: msg.data.key, error: String(error) });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      break;
+    }
+
+    case "EncodeVoice": {
+      try {
+        const pcm = Uint8Array.from(atob(msg.data.pcm), (char) => char.charCodeAt(0));
+        const samples = new Int16Array(pcm.buffer, 0, pcm.length >> 1);
+        const packets: string[] = [];
+        let failure: DOMException | null = null;
+        const encoder = new AudioEncoder({
+          output: (chunk) => {
+            const packet = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(packet);
+            packets.push(btoa(String.fromCharCode(...packet)));
+          },
+          error: (error) => (failure = error),
+        });
+        encoder.configure({ codec: "opus", sampleRate: 24_000, numberOfChannels: 1, bitrate: 24_000, opus: { frameDuration: 20_000 } });
+        if (samples.length) {
+          encoder.encode(
+            new AudioData({ format: "s16", sampleRate: 24_000, numberOfChannels: 1, numberOfFrames: samples.length, timestamp: 0, data: samples }),
+          );
+        }
+        await encoder.flush();
+        encoder.close();
+        if (failure) throw failure;
+        const bars = Array.from({ length: 64 }, (_, bar) => {
+          const part = samples.subarray((bar * samples.length) / 64, ((bar + 1) * samples.length) / 64);
+          return part.reduce((sum, sample) => sum + Math.abs(sample), 0) / Math.max(1, part.length);
+        });
+        const loudest = Math.max(1, ...bars);
+        const waveform = btoa(String.fromCharCode(...bars.map((bar) => Math.round((100 * bar) / loudest))));
+        app.ports.interopToElm.send({ tag: "VoiceEncodeOk", id: msg.data.id, packets, waveform });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "VoiceEncodeErr", id: msg.data.id, error: String(error) });
+      }
+      break;
+    }
+
     case "ReadLocalStorage": {
       try {
         const value = localStorage.getItem(msg.data.key);
