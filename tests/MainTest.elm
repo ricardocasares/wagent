@@ -9,6 +9,8 @@ import ProgramTest
 import SimulatedEffect.Cmd
 import SimulatedEffect.Navigation
 import SimulatedEffect.Ports
+import SimulatedEffect.Process
+import SimulatedEffect.Task
 import Test
 import Test.Html.Selector as Selector
 import WhatsApp.Client as Client
@@ -125,6 +127,9 @@ simulateEffects effect =
 
         Main.Defer _ ->
             SimulatedEffect.Cmd.none
+
+        Main.Delay ms msg ->
+            SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
 
 
 {-| Light scheme and a fixed 64-byte seed, so keys are reproducible.

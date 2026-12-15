@@ -8,6 +8,7 @@ to the fake's media CDN (bodies travel base64-encoded through
 -}
 
 import Base64
+import Browser.Events
 import Bytes
 import Bytes.Encode
 import Dict
@@ -26,6 +27,7 @@ import SimulatedEffect.Cmd
 import SimulatedEffect.Http
 import SimulatedEffect.Navigation
 import SimulatedEffect.Ports
+import SimulatedEffect.Process
 import SimulatedEffect.Task
 import Test
 import Test.Html.Query as Query
@@ -334,6 +336,116 @@ suite =
                         , \run -> Dict.keys run.world.db |> List.filter (String.startsWith "message:120363000000000000@g.us:") |> List.length |> Expect.equal 520
                         , reload >> openChat "Bob" >> expectView [ Selector.text "are you coming?" ]
                         ]
+        , Test.test "links with a pairing code typed on the phone instead of a QR" <|
+            \() ->
+                fresh
+                    |> requestCode "+1 (555) 123-4567"
+                    |> Expect.all
+                        [ \run -> expectView [ Selector.text (codeShown run) ] run
+                        , expectView [ Selector.text "Link with phone number instead" ]
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.tag "svg" ] run.test
+                        , \run -> companionReg run |> Expect.equal [ ( "companion_hello", "15551234567@s.whatsapp.net" ) ]
+                        ]
+        , Test.test "the phone confirming the code links the device, logs in and uploads pre-keys" <|
+            \() ->
+                fresh
+                    |> requestCode "+1 (555) 123-4567"
+                    |> typeCode
+                    |> Expect.all
+                        [ expectView [ Selector.text ("Online as " ++ FakeWhatsApp.phoneJid) ]
+                        , \run -> FakeWhatsApp.preKeys run.world.server |> Expect.equal 812
+                        , \run -> companionReg run |> Expect.equal [ ( "companion_hello", "15551234567@s.whatsapp.net" ), ( "companion_finish", "15551234567@s.whatsapp.net" ) ]
+                        , \run -> sentTags run |> List.member "pair-device-sign" |> Expect.equal True
+                        , \run -> storedDevice run |> Maybe.map (\d -> ( isPaired d, (Device.creds d).code )) |> Expect.equal (Just ( True, Nothing ))
+                        ]
+        , Test.test "a wrong code typed on the phone does not link" <|
+            \() ->
+                fresh
+                    |> requestCode "15551234567"
+                    |> enterCode "AAAAAAAA"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Linking failed: the phone did not accept the pairing code" ]
+                        , \run -> storedDevice run |> Maybe.map isPaired |> Expect.equal (Just False)
+                        ]
+        , Test.test "the pairing code expires with the server's refs" <|
+            \() ->
+                fresh
+                    |> requestCode "15551234567"
+                    |> elapse Client.RotateQr
+                    |> elapse Client.RotateQr
+                    |> expectView [ Selector.text "The pairing code expired." ]
+        , Test.test "opening a chat subscribes to the contact's presence and shows when they were last seen" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> Expect.all
+                        [ \run -> presences run |> Expect.equal [ [ ( "type", "subscribe" ), ( "to", FakeWhatsApp.anaJid ) ] ]
+                        , expectView [ Selector.text "last seen 2025-12-14 08:13 UTC" ]
+                        ]
+        , Test.test "a contact coming online and going away shows in the chat header" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> contactOnline True
+                    |> Expect.all
+                        [ expectView [ Selector.text "online" ]
+                        , \run -> contactOnline False run |> expectView [ Selector.text "last seen 2025-12-14 08:15 UTC" ]
+                        ]
+        , Test.test "a contact typing shows, and clears when they pause" <|
+            \() ->
+                linked
+                    |> contactSends "hola!"
+                    |> openChat "Ana"
+                    |> contactTyping True
+                    |> Expect.all
+                        [ expectView [ Selector.text "typing…" ]
+                        , \run ->
+                            contactTyping False run
+                                |> Expect.all
+                                    [ \paused -> ProgramTest.expectViewHasNot [ Selector.text "typing…" ] paused.test
+                                    , expectView [ Selector.text "online" ]
+                                    ]
+                        ]
+        , Test.test "typing tells the contact once, then that we paused when we stop" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> typeDraft "h"
+                    |> typeDraft "ho"
+                    |> typeDraft "hol"
+                    |> Expect.all
+                        [ \run -> chatstates run |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ) ]
+                        , \run -> wait 4000 run |> chatstates |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ) ]
+                        , \run -> wait 5000 run |> chatstates |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ), ( FakeWhatsApp.anaJid, "paused" ) ]
+                        ]
+        , Test.test "sending what we typed stops the typing indicator" <|
+            \() ->
+                linked
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi Ana"
+                    |> Expect.all
+                        [ \run -> chatstates run |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ), ( FakeWhatsApp.anaJid, "paused" ) ]
+                        , \run -> wait 5000 run |> chatstates |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ), ( FakeWhatsApp.anaJid, "paused" ) ]
+                        ]
+        , Test.test "setting our push name announces us as available under it" <|
+            \() ->
+                linked
+                    |> setName "Rick"
+                    |> Expect.all
+                        [ expectView [ Selector.text "Online as Rick" ]
+                        , \run -> presences run |> Expect.equal [ [ ( "name", "Rick" ), ( "type", "available" ) ] ]
+                        , \run -> storedDevice run |> Maybe.andThen accountName |> Expect.equal (Just "Rick")
+                        ]
+        , Test.test "with a push name, logging in announces us, and leaving the page says we are away" <|
+            \() ->
+                linked
+                    |> setName "Rick"
+                    |> reload
+                    |> visibility Browser.Events.Hidden
+                    |> Expect.all
+                        [ expectView [ Selector.text "Online as Rick" ]
+                        , \run -> presences run |> Expect.equal [ [ ( "name", "Rick" ), ( "type", "available" ) ], [ ( "name", "Rick" ), ( "type", "available" ) ], [ ( "name", "Rick" ), ( "type", "unavailable" ) ] ]
+                        ]
         , Test.test "a server whose certificates don't lead to the root key is refused" <|
             \() ->
                 start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot }
@@ -440,7 +552,8 @@ receipts =
                     |> contactSends "two"
                     |> sentNodes "receipt" [ ( "type", "read" ) ]
                     |> List.map (\node -> ( BinaryNode.attr "id" node, listed node ))
-                    |> Expect.equal [ ( Just "ANAserver.10", [] ), ( Just "ANAserver.11", [] ) ]
+                    -- server.11 is Ana's presence, answering the subscription opening her chat made
+                    |> Expect.equal [ ( Just "ANAserver.10", [] ), ( Just "ANAserver.12", [] ) ]
         ]
 
 
@@ -1020,6 +1133,9 @@ simulateEffects effect =
         Main.Defer msg ->
             SimulatedEffect.Task.perform identity (SimulatedEffect.Task.succeed msg)
 
+        Main.Delay ms msg ->
+            SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
+
 
 fromBase64 : Http.Response String -> Http.Response Bytes.Bytes
 fromBase64 response =
@@ -1426,6 +1542,155 @@ say text run =
                     |> ProgramTest.fillIn "draft" "Message" text
                     |> ProgramTest.clickButton "Send"
         }
+
+
+requestCode : String -> Run -> Run
+requestCode phone run =
+    pump
+        { run
+            | test =
+                run.test
+                    |> ProgramTest.fillIn "phone" "Your phone number" phone
+                    |> ProgramTest.clickButton "Link with phone number"
+        }
+
+
+{-| The code the device asked the phone for, as it keeps it.
+-}
+pairingCode : Run -> Maybe String
+pairingCode run =
+    storedDevice run |> Maybe.andThen (\device -> (Device.creds device).code) |> Maybe.map .text
+
+
+{-| The code as the page shows it: `ABCD-EFGH`.
+-}
+codeShown : Run -> String
+codeShown run =
+    pairingCode run |> Maybe.map (\code -> String.left 4 code ++ "-" ++ String.dropLeft 4 code) |> Maybe.withDefault "no code"
+
+
+{-| The user reads the code off the page and types it on the phone.
+-}
+typeCode : Run -> Run
+typeCode run =
+    case pairingCode run of
+        Just code ->
+            enterCode code run
+
+        Nothing ->
+            { run | test = ProgramTest.fail "typeCode" "no pairing code stored" run.test }
+
+
+enterCode : String -> Run -> Run
+enterCode code run =
+    let
+        world =
+            run.world
+
+        ( server, outputs ) =
+            FakeWhatsApp.enterCode code world.server
+    in
+    deliver outputs { run | world = { world | server = server } }
+        |> pump
+
+
+contactOnline : Bool -> Run -> Run
+contactOnline online run =
+    let
+        world =
+            run.world
+
+        ( server, outputs ) =
+            FakeWhatsApp.contactOnline online world.server
+    in
+    deliver outputs { run | world = { world | server = server } }
+        |> pump
+
+
+contactTyping : Bool -> Run -> Run
+contactTyping typing run =
+    let
+        world =
+            run.world
+
+        ( server, outputs ) =
+            FakeWhatsApp.contactTyping typing world.server
+    in
+    deliver outputs { run | world = { world | server = server } }
+        |> pump
+
+
+typeDraft : String -> Run -> Run
+typeDraft text run =
+    pump { run | test = ProgramTest.fillIn "draft" "Message" text run.test }
+
+
+wait : Int -> Run -> Run
+wait ms run =
+    pump { run | test = ProgramTest.advanceTime ms run.test }
+
+
+setName : String -> Run -> Run
+setName name run =
+    pump
+        { run
+            | test =
+                run.test
+                    |> ProgramTest.fillIn "name" "Your name" name
+                    |> ProgramTest.clickButton "Set name"
+        }
+
+
+visibility : Browser.Events.Visibility -> Run -> Run
+visibility which run =
+    pump { run | test = ProgramTest.update (Main.VisibilityChanged which) run.test }
+
+
+{-| The stage and phone JID of every `link_code_companion_reg` the server got.
+-}
+companionReg : Run -> List ( String, String )
+companionReg run =
+    FakeWhatsApp.received run.world.server
+        |> List.filterMap (BinaryNode.child "link_code_companion_reg")
+        |> List.map (\reg -> ( BinaryNode.attr "stage" reg |> Maybe.withDefault "", BinaryNode.attr "jid" reg |> Maybe.withDefault "" ))
+
+
+{-| The attributes of every `<presence>` the server got.
+-}
+presences : Run -> List (List ( String, String ))
+presences run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == "presence")
+        |> List.map .attrs
+
+
+{-| Who every `<chatstate>` the server got was for, and what it said.
+-}
+chatstates : Run -> List ( String, String )
+chatstates run =
+    FakeWhatsApp.received run.world.server
+        |> List.filter (\node -> node.tag == "chatstate")
+        |> List.map
+            (\node ->
+                ( BinaryNode.attr "to" node |> Maybe.withDefault ""
+                , case node.content of
+                    BinaryNode.Nodes (state :: _) ->
+                        state.tag
+
+                    _ ->
+                        ""
+                )
+            )
+
+
+accountName : Device.Device -> Maybe String
+accountName device =
+    case device of
+        Device.Paired _ account ->
+            account.name
+
+        Device.Unpaired _ ->
+            Nothing
 
 
 {-| The `class` and `error` of every ack the server got, but for the

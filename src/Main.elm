@@ -2,6 +2,7 @@ module Main exposing (Effect(..), Model, Msg(..), fromJs, fromResponse, init, ma
 
 import Base64
 import Browser
+import Browser.Events
 import Browser.Navigation as Nav
 import Bytes
 import Dict
@@ -27,6 +28,7 @@ import WhatsApp.Client as Client
 import WhatsApp.Jid as Jid
 import WhatsApp.Media as Media
 import WhatsApp.Message as Message
+import WhatsApp.Presence as Presence
 import WhatsApp.Sync as Sync
 
 
@@ -53,6 +55,9 @@ type alias App =
     , mode : Mode
     , number : String
     , archived : Bool
+    , phone : String
+    , name : String
+    , edits : Int
     }
 
 
@@ -126,6 +131,7 @@ type Effect
     | SelectFile
     | ReadFile File.File
     | Defer Msg
+    | Delay Float Msg
 
 
 perform : Nav.Key -> Effect -> Cmd Msg
@@ -174,6 +180,9 @@ perform key effect =
         Defer msg ->
             -- A timeout, so the browser renders before `msg`.
             Process.sleep 0 |> Task.perform (\_ -> msg)
+
+        Delay ms msg ->
+            Task.perform (\_ -> msg) (Process.sleep ms)
 
 
 {-| A CDN response as the client takes it: the body of a 2xx, else why not.
@@ -243,6 +252,9 @@ initApp server flags url =
     , mode = Writing
     , number = ""
     , archived = False
+    , phone = ""
+    , name = ""
+    , edits = 0
     }
 
 
@@ -277,6 +289,12 @@ type Msg
     | ClickedDownload Chat.Entry
     | ToggledArchived
     | ModifiedChat String AppState.Modification
+    | ChangedPhone String
+    | RequestedCode
+    | ChangedName String
+    | SavedName
+    | StoppedTyping Int
+    | VisibilityChanged Browser.Events.Visibility
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -414,13 +432,66 @@ updateApp msg app =
         SelectedChat jid ->
             case app.whatsapp of
                 Ready ready ->
-                    step (Client.read jid) ready ({ app | chat = Just jid } |> compose)
+                    step (Client.pause >> andThen (Client.read jid) >> andThen (Client.subscribe jid)) ready ({ app | chat = Just jid } |> compose)
 
                 _ ->
                     ( { app | chat = Just jid } |> compose, NoEffect )
 
         ChangedDraft draft ->
-            ( { app | draft = draft }, NoEffect )
+            case ( app.whatsapp, app.chat, String.trim draft ) of
+                ( Ready ready, Just chat, typed ) ->
+                    if typed == "" then
+                        step Client.pause ready { app | draft = draft }
+
+                    else
+                        -- "typing…" until 5 s pass without a keystroke
+                        step (Client.compose chat) ready { app | draft = draft, edits = app.edits + 1 }
+                            |> Tuple.mapSecond (\effect -> Batch [ effect, Delay 5000 (StoppedTyping (app.edits + 1)) ])
+
+                _ ->
+                    ( { app | draft = draft }, NoEffect )
+
+        StoppedTyping edits ->
+            case app.whatsapp of
+                Ready ready ->
+                    if edits == app.edits then
+                        step Client.pause ready app
+
+                    else
+                        ( app, NoEffect )
+
+                _ ->
+                    ( app, NoEffect )
+
+        ChangedPhone phone ->
+            ( { app | phone = phone }, NoEffect )
+
+        RequestedCode ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.linkWithCode app.phone) ready app
+
+                _ ->
+                    ( app, NoEffect )
+
+        ChangedName name ->
+            ( { app | name = name }, NoEffect )
+
+        SavedName ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.setName app.name) ready { app | name = "" }
+
+                _ ->
+                    ( app, NoEffect )
+
+        VisibilityChanged visibility ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.setVisible (visibility == Browser.Events.Visible)) ready app
+
+                _ ->
+                    ( app, NoEffect )
 
         SentDraft ->
             case ( app.whatsapp, app.chat, String.trim app.draft ) of
@@ -430,7 +501,7 @@ updateApp msg app =
 
                     else
                         step
-                            (case app.mode of
+                            ((case app.mode of
                                 Writing ->
                                     Client.sendText { chat = chat, text = draft }
 
@@ -439,6 +510,8 @@ updateApp msg app =
 
                                 Editing id ->
                                     Client.edit { chat = chat, id = id, text = draft }
+                             )
+                                >> andThen Client.pause
                             )
                             ready
                             { app | draft = "", mode = Writing }
@@ -497,7 +570,19 @@ updateApp msg app =
                     ( app, NoEffect )
 
                 digits ->
-                    ( { app | chat = Just (digits ++ "@s.whatsapp.net"), number = "" } |> compose, NoEffect )
+                    let
+                        jid =
+                            digits ++ "@s.whatsapp.net"
+
+                        opened =
+                            { app | chat = Just jid, number = "" } |> compose
+                    in
+                    case app.whatsapp of
+                        Ready ready ->
+                            step (Client.pause >> andThen (Client.subscribe jid)) ready opened
+
+                        _ ->
+                            ( opened, NoEffect )
 
         Fetched transfer result ->
             case app.whatsapp of
@@ -611,6 +696,11 @@ readOpen chat ( client, outs ) =
             ( client, outs )
 
 
+andThen : (Client.Client -> ( Client.Client, List Client.Out )) -> ( Client.Client, List Client.Out ) -> ( Client.Client, List Client.Out )
+andThen input ( client, outs ) =
+    input client |> Tuple.mapSecond ((++) outs)
+
+
 {-| Socket commands go to the socket the client currently has (a send with no
 open socket is dropped: the client only sends once it is open), writes go to
 the database. Frames sent in a row travel as one `SendSocket`, and all writes
@@ -690,6 +780,7 @@ subscriptions model =
         Running app ->
             Sub.batch
                 [ InteropPorts.toElm fromJs
+                , Browser.Events.onVisibilityChange VisibilityChanged
                 , case app.whatsapp of
                     Ready { client } ->
                         -- Only the timer the client needs, so messages only
@@ -847,7 +938,10 @@ viewWhatsApp app =
                     viewChats app client jid (Maybe.withDefault jid name)
 
                 Client.Unlinked ->
-                    linkButton "Link WhatsApp"
+                    div [ class "grid justify-items-center gap-3" ]
+                        [ linkButton "Link WhatsApp"
+                        , codeForm app.phone
+                        ]
 
                 Client.Busy label ->
                     p [] [ text label ]
@@ -863,10 +957,17 @@ viewWhatsApp app =
                         , p [ class "text-sm text-slate-600 dark:text-slate-400" ] [ text "WhatsApp → Settings → Linked devices → Link a device" ]
                         ]
 
+                Client.ShowCode code ->
+                    div [ class "grid justify-items-center gap-3" ]
+                        [ p [ id "pairing-code", class "rounded-lg bg-white px-6 py-4 font-mono text-4xl tracking-widest text-slate-900" ] [ text (String.left 4 code ++ "-" ++ String.dropLeft 4 code) ]
+                        , p [ class "text-sm text-slate-600 dark:text-slate-400" ] [ text "Enter this code on your phone: WhatsApp → Settings → Linked devices → Link a device → Link with phone number instead" ]
+                        ]
+
                 Client.Failed reason ->
                     div [ class "grid justify-items-center gap-3" ]
                         [ p [ class "text-red-600" ] [ text reason ]
                         , linkButton "Try again"
+                        , codeForm app.phone
                         ]
 
 
@@ -894,7 +995,13 @@ viewChats app client account me =
                 List.sortBy (\summary -> negate (Maybe.withDefault 0 (Sync.settings summary.jid sync).pinned)) pinned ++ rest
     in
     div [ class "grid w-[min(48rem,90vw)] gap-3" ]
-        [ p [ class "text-sm text-emerald-600 dark:text-emerald-400" ] [ text ("Online as " ++ me) ]
+        [ div [ class "flex items-center justify-between gap-2" ]
+            [ p [ class "text-sm text-emerald-600 dark:text-emerald-400" ] [ text ("Online as " ++ me) ]
+            , form [ onSubmit SavedName, class "flex gap-1" ]
+                [ input [ id "name", attribute "aria-label" "Your name", placeholder "Your name", value app.name, onInput ChangedName, class "w-32 rounded border border-slate-300 bg-transparent px-2 py-1 text-sm dark:border-slate-600" ] []
+                , button [ class "rounded bg-slate-200 px-2 text-sm dark:bg-slate-700" ] [ text "Set name" ]
+                ]
+            ]
         , div [ class "grid min-h-96 grid-cols-[16rem_1fr] overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700" ]
             [ div [ class "grid content-start border-r border-slate-200 dark:border-slate-700" ]
                 [ form [ onSubmit StartedChat, class "flex gap-1 p-2" ]
@@ -925,8 +1032,9 @@ viewChats app client account me =
                         textOf id =
                             entries |> List.filter (\e -> e.id == id) |> List.head |> Maybe.map .text
                     in
-                    div [ class "grid grid-rows-[auto_1fr_auto]" ]
-                        [ case sync.own of
+                    div [ class "grid grid-rows-[auto_auto_1fr_auto]" ]
+                        [ viewHeader (chatName client sync jid (Chat.summaries chats |> List.filter (\s -> s.jid == jid) |> List.head |> Maybe.andThen .name)) (Client.presence jid client)
+                        , case sync.own of
                             -- without an app-state key, changes can't be published
                             Just _ ->
                                 viewChatActions jid chats (Sync.settings jid sync)
@@ -967,10 +1075,95 @@ viewChats app client account me =
         ]
 
 
-{-| A chat in the list, named after its group's subject, else the contact's
-name from app-state sync, else the other side's push name, else its JID; with
-its pinned and muted badges, and the unread count (or a dot when it was
-marked unread).
+{-| The open chat: who it is with and whether they are online, typing, or
+when they were last seen.
+-}
+viewHeader : String -> Maybe Presence.Presence -> Html Msg
+viewHeader name presence =
+    div [ class "grid border-b border-slate-200 px-3 py-2 dark:border-slate-700" ]
+        [ span [ class "font-medium" ] [ text name ]
+        , span [ class "text-sm text-slate-500" ]
+            [ text
+                (case presence of
+                    Just Presence.Available ->
+                        "online"
+
+                    Just Presence.Composing ->
+                        "typing…"
+
+                    Just (Presence.Unavailable (Just last)) ->
+                        "last seen " ++ lastSeen last
+
+                    _ ->
+                        ""
+                )
+            ]
+        ]
+
+
+{-| A time in seconds since the epoch, as `2025-12-14 08:13 UTC`.
+-}
+lastSeen : Int -> String
+lastSeen seconds =
+    let
+        time =
+            Time.millisToPosix (seconds * 1000)
+
+        two n =
+            String.padLeft 2 '0' (String.fromInt n)
+
+        month =
+            case Time.toMonth Time.utc time of
+                Time.Jan ->
+                    1
+
+                Time.Feb ->
+                    2
+
+                Time.Mar ->
+                    3
+
+                Time.Apr ->
+                    4
+
+                Time.May ->
+                    5
+
+                Time.Jun ->
+                    6
+
+                Time.Jul ->
+                    7
+
+                Time.Aug ->
+                    8
+
+                Time.Sep ->
+                    9
+
+                Time.Oct ->
+                    10
+
+                Time.Nov ->
+                    11
+
+                Time.Dec ->
+                    12
+    in
+    String.fromInt (Time.toYear Time.utc time)
+        ++ "-"
+        ++ two month
+        ++ "-"
+        ++ two (Time.toDay Time.utc time)
+        ++ " "
+        ++ two (Time.toHour Time.utc time)
+        ++ ":"
+        ++ two (Time.toMinute Time.utc time)
+        ++ " UTC"
+
+
+{-| A chat in the list, with its pinned and muted badges, and the unread
+count (or a dot when it was marked unread).
 -}
 viewSummary : Client.Client -> Sync.Sync -> Maybe String -> Chat.Summary -> Html Msg
 viewSummary client sync selected summary =
@@ -998,14 +1191,7 @@ viewSummary client sync selected summary =
             , class "grid w-full gap-0.5 px-3 py-2 text-left hover:bg-slate-100 aria-[current=true]:bg-slate-200 dark:hover:bg-slate-800 dark:aria-[current=true]:bg-slate-700"
             ]
             [ span [ class "flex items-center gap-1 font-medium" ]
-                [ span [ class "flex-1 truncate" ]
-                    [ text
-                        (Client.subject summary.jid client
-                            |> orElse (Sync.contact summary.jid sync)
-                            |> orElse summary.name
-                            |> Maybe.withDefault summary.jid
-                        )
-                    ]
+                [ span [ class "flex-1 truncate" ] [ text (chatName client sync summary.jid summary.name) ]
                 , badge "Pinned" "📌" (settings.pinned /= Nothing)
                 , badge "Muted" "🔇" (settings.muted /= Sync.Unmuted)
                 , if summary.unread > 0 then
@@ -1283,6 +1469,17 @@ viewAttachment entry attachment =
         )
 
 
+{-| What a chat is called: its group's subject, else the contact's name from
+app-state sync, else the other side's push name (`name`), else its JID.
+-}
+chatName : Client.Client -> Sync.Sync -> String -> Maybe String -> String
+chatName client sync jid name =
+    Client.subject jid client
+        |> orElse (Sync.contact jid sync)
+        |> orElse name
+        |> Maybe.withDefault jid
+
+
 orElse : Maybe a -> Maybe a -> Maybe a
 orElse fallback first =
     case first of
@@ -1326,6 +1523,14 @@ viewChatActions jid chats settings =
 
           else
             action "Mark unread" (AppState.MarkChatRead { read = False, last = last })
+        ]
+
+
+codeForm : String -> Html Msg
+codeForm phone =
+    form [ onSubmit RequestedCode, class "flex gap-2" ]
+        [ input [ id "phone", attribute "aria-label" "Your phone number", type_ "tel", placeholder "Your phone number", value phone, onInput ChangedPhone, class "rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-600" ] []
+        , button [ class "rounded-lg bg-slate-200 px-3 py-1 dark:bg-slate-700" ] [ text "Link with phone number" ]
         ]
 
 

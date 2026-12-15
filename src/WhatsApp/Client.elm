@@ -4,6 +4,7 @@ module WhatsApp.Client exposing
     , chats, sendText, subject, read, sendReply, react, edit, revoke
     , Transfer, Request, fetched, resume, sendMedia, download, attachment
     , appState, modify
+    , linkWithCode, presence, subscribe, compose, pause, setVisible, setName
     )
 
 {-| A WhatsApp companion device as a pure state machine: linking by QR,
@@ -16,6 +17,7 @@ what to persist.
 @docs chats, sendText, subject, read, sendReply, react, edit, revoke
 @docs Transfer, Request, fetched, resume, sendMedia, download, attachment
 @docs appState, modify
+@docs linkWithCode, presence, subscribe, compose, pause, setVisible, setName
 
 -}
 
@@ -45,6 +47,8 @@ import WhatsApp.MediaCrypto as MediaCrypto
 import WhatsApp.Message as Message
 import WhatsApp.Messages as Messages
 import WhatsApp.Noise as Noise
+import WhatsApp.Pairing as Pairing
+import WhatsApp.Presence as Presence
 import WhatsApp.Proto as Proto
 import WhatsApp.Receipt as Receipt
 import WhatsApp.Retry as Retry
@@ -81,6 +85,9 @@ type alias Model =
     , session : Session
     , retries : Retry.Counts
     , resends : Retry.Counts
+    , presences : Dict.Dict String Presence.Presence
+    , visible : Bool
+    , composing : Maybe String
     }
 
 
@@ -130,6 +137,8 @@ type Query
     | AppStateSync Sync.Round
     | AppStatePatch Sync.Sent
     | KeyBundle (List String)
+    | CodeRequest
+    | CodeFinish
 
 
 type Problem
@@ -138,12 +147,14 @@ type Problem
     | StreamError String
     | LoggedOut
     | QrTimedOut
+    | CodeTimedOut
 
 
 type Status
     = Unlinked
     | Busy String
     | ShowQr String
+    | ShowCode String
     | Online { jid : String, name : Maybe String }
     | Failed String
 
@@ -223,7 +234,7 @@ load server seed entries =
                 Ok device ->
                     let
                         client =
-                            Client { server = server, device = device, store = store, chats = stored, groups = groups, media = Media.load entries, history = HistorySync.empty, sync = Sync.load entries, clock = 0, drbg = drbg0, session = Offline, retries = Dict.empty, resends = Dict.empty }
+                            Client { server = server, device = device, store = store, chats = stored, groups = groups, media = Media.load entries, history = HistorySync.empty, sync = Sync.load entries, clock = 0, drbg = drbg0, session = Offline, retries = Dict.empty, resends = Dict.empty, presences = Dict.empty, visible = True, composing = Nothing }
                     in
                     case device of
                         Device.Paired _ _ ->
@@ -242,7 +253,7 @@ load server seed entries =
                         device =
                             Device.Unpaired creds
                     in
-                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, media = Media.empty, history = HistorySync.empty, sync = Sync.empty, clock = 0, drbg = drbg1, session = Offline, retries = Dict.empty, resends = Dict.empty }, [ saveDevice device ] )
+                    Ok ( Client { server = server, device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, media = Media.empty, history = HistorySync.empty, sync = Sync.empty, clock = 0, drbg = drbg1, session = Offline, retries = Dict.empty, resends = Dict.empty, presences = Dict.empty, visible = True, composing = Nothing }, [ saveDevice device ] )
 
                 Nothing ->
                     Err "cannot generate keys"
@@ -261,7 +272,7 @@ link ((Client model) as client) =
                         device =
                             Device.Unpaired creds
                     in
-                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, media = Media.empty, history = HistorySync.empty, sync = Sync.empty, drbg = drbg })
+                    connect (Client { model | device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, media = Media.empty, history = HistorySync.empty, sync = Sync.empty, presences = Dict.empty, drbg = drbg })
                         |> Tuple.mapSecond (\outs -> saveDevice device :: forget model :: outs)
 
                 Nothing ->
@@ -274,7 +285,66 @@ link ((Client model) as client) =
             ( client, [] )
 
         _ ->
-            connect client
+            case model.device of
+                Device.Unpaired creds ->
+                    if creds.code == Nothing then
+                        connect client
+
+                    else
+                        let
+                            device =
+                                Device.Unpaired { creds | code = Nothing }
+                        in
+                        connect (Client { model | device = device })
+                            |> Tuple.mapSecond ((::) (saveDevice device))
+
+                Device.Paired _ _ ->
+                    connect client
+
+
+{-| Start linking this device with a pairing code for the account behind a
+phone number, instead of a QR: the code shows once the server is ready for
+linking, and the phone asks for it.
+-}
+linkWithCode : String -> Client -> ( Client, List Out )
+linkWithCode phone client =
+    case Pairing.jid phone of
+        Just jid ->
+            link client
+                |> andThen
+                    (\(Client model) ->
+                        case model.device of
+                            Device.Unpaired creds ->
+                                let
+                                    ( random, drbg ) =
+                                        Drbg.bytes 5 model.drbg
+
+                                    device =
+                                        Device.Unpaired { creds | code = Just { text = Pairing.code random, jid = jid } }
+
+                                    next =
+                                        Client { model | device = device, drbg = drbg }
+                                in
+                                (case model.session of
+                                    Live { phase } ->
+                                        case phase of
+                                            ShowingRef _ ->
+                                                requestCode next
+
+                                            _ ->
+                                                ( next, [] )
+
+                                    _ ->
+                                        ( next, [] )
+                                )
+                                    |> Tuple.mapSecond ((::) (saveDevice device))
+
+                            Device.Paired _ _ ->
+                                ( Client model, [] )
+                    )
+
+        Nothing ->
+            ( client, [] )
 
 
 {-| Deletes everything a logged-out device knew: keys, sessions, messages.
@@ -462,7 +532,11 @@ elapsed which ((Client model) as client) =
                             ( Client { model | session = Live { connected | phase = ShowingRef { current = next, next = more, first = False } } }, [] )
 
                         [] ->
-                            ( Client { model | session = Stopped QrTimedOut }, [ Close ] )
+                            if (Device.creds model.device).code == Nothing then
+                                ( Client { model | session = Stopped QrTimedOut }, [ Close ] )
+
+                            else
+                                ( Client { model | session = Stopped CodeTimedOut }, [ Close ] )
 
                 _ ->
                     ( client, [] )
@@ -526,9 +600,18 @@ handleNode node client =
                         Just "server_sync" ->
                             requestSync (AppState.serverSync node)
 
+                        Just "link_code_companion_reg" ->
+                            confirmCode node
+
                         _ ->
                             notified node
                     )
+
+        "presence" ->
+            heard node client
+
+        "chatstate" ->
+            heard node client
 
         "call" ->
             send (ack node client) client
@@ -603,7 +686,7 @@ answered pending ok node client =
             goActive client
 
         Active ->
-            ( client, [] )
+            announce client
 
         Ping ->
             ( client, [] )
@@ -701,6 +784,20 @@ answered pending ok node client =
                         |> Tuple.mapSecond ((::) (Save saves))
                 )
 
+        CodeRequest ->
+            if ok then
+                ( client, [] )
+
+            else
+                stop (PairingFailed "the server refused to send a pairing code") client
+
+        CodeFinish ->
+            if ok then
+                ( client, [] )
+
+            else
+                stop (PairingFailed "the phone did not accept the pairing code") client
+
 
 
 -- LINKING
@@ -720,6 +817,7 @@ pairDevice id node ((Client model) as client) =
                 first :: more ->
                     send (result id [])
                         (Client { model | session = Live { connected | phase = ShowingRef { current = first, next = more, first = True } } })
+                        |> andThen requestCode
 
                 [] ->
                     stop (PairingFailed "no QR refs") client
@@ -794,7 +892,7 @@ pairSuccess id node ((Client model) as client) =
                             }
 
                         device =
-                            Device.Paired creds account
+                            Device.Paired { creds | code = Nothing } account
 
                         reply =
                             result id
@@ -2268,6 +2366,211 @@ sendKeyRequest ids client =
 
 
 
+-- PAIRING CODE
+
+
+{-| Asks the phone to prompt for our pairing code, if we have one: our
+pairing key goes along wrapped under the code.
+-}
+requestCode : Client -> ( Client, List Out )
+requestCode ((Client model) as client) =
+    case model.device of
+        Device.Unpaired creds ->
+            case creds.code of
+                Just code ->
+                    let
+                        ( salt, drbg1 ) =
+                            Drbg.bytes 32 model.drbg
+
+                        ( iv, drbg2 ) =
+                            Drbg.bytes 16 drbg1
+
+                        wrapped =
+                            Pairing.wrap code.text { salt = salt, iv = iv } creds.pairing.public
+                    in
+                    query CodeRequest
+                        (\id -> Pairing.hello { id = id, jid = code.jid, wrapped = wrapped, noise = creds.noise.public })
+                        (Client { model | drbg = drbg2 })
+
+                Nothing ->
+                    ( client, [] )
+
+        Device.Paired _ _ ->
+            ( client, [] )
+
+
+{-| The phone took our code: answer with our key bundle and switch to the
+ADV secret we now share, which its `<pair-success>` will be signed with.
+-}
+confirmCode : BinaryNode.Node -> Client -> ( Client, List Out )
+confirmCode node ((Client model) as client) =
+    case ( model.device, Pairing.confirmation node ) of
+        ( Device.Unpaired creds, Just confirmed ) ->
+            case creds.code of
+                Just code ->
+                    let
+                        ( random, drbg1 ) =
+                            Drbg.bytes 32 model.drbg
+
+                        ( salt, drbg2 ) =
+                            Drbg.bytes 32 drbg1
+
+                        ( iv, drbg3 ) =
+                            Drbg.bytes 12 drbg2
+                    in
+                    case Pairing.finish { code = code.text, creds = creds } { random = random, salt = salt, iv = iv } confirmed of
+                        Just finished ->
+                            let
+                                device =
+                                    Device.Unpaired { creds | advSecret = finished.advSecret }
+                            in
+                            query CodeFinish
+                                (\id -> Pairing.finishNode { id = id, jid = code.jid, identity = creds.identity.public, bundle = finished.bundle, ref = confirmed.ref })
+                                (Client { model | device = device, drbg = drbg3 })
+                                |> Tuple.mapSecond ((::) (saveDevice device))
+
+                        Nothing ->
+                            stop (PairingFailed "cannot read the phone's pairing key") client
+
+                Nothing ->
+                    ( client, [] )
+
+        _ ->
+            ( client, [] )
+
+
+
+-- PRESENCE
+
+
+{-| What we last heard about a contact's presence.
+-}
+presence : String -> Client -> Maybe Presence.Presence
+presence jid (Client model) =
+    Dict.get jid model.presences
+
+
+heard : BinaryNode.Node -> Client -> ( Client, List Out )
+heard node ((Client model) as client) =
+    case Presence.parse node of
+        Just ( jid, said ) ->
+            ( Client { model | presences = Dict.insert jid said model.presences }, [] )
+
+        Nothing ->
+            ( client, [] )
+
+
+{-| Tells the server whether we are here, under our push name (there is
+nothing to announce before we have one).
+-}
+announce : Client -> ( Client, List Out )
+announce ((Client model) as client) =
+    whenReady client
+        (\account ->
+            case model.sync.pushName |> Maybe.map Just |> Maybe.withDefault account.name of
+                Just name ->
+                    send (Presence.announce { available = model.visible, name = name }) client
+
+                Nothing ->
+                    ( client, [] )
+        )
+
+
+{-| The user came back to the page, or left it.
+-}
+setVisible : Bool -> Client -> ( Client, List Out )
+setVisible visible ((Client model) as client) =
+    if visible == model.visible then
+        ( client, [] )
+
+    else
+        announce (Client { model | visible = visible })
+
+
+{-| Our push name: what contacts see us as. It goes out with our presence.
+-}
+setName : String -> Client -> ( Client, List Out )
+setName name ((Client model) as client) =
+    case ( model.device, String.trim name ) of
+        ( Device.Paired creds account, trimmed ) ->
+            if trimmed == "" then
+                ( client, [] )
+
+            else
+                let
+                    device =
+                        Device.Paired creds { account | name = Just trimmed }
+
+                    sync =
+                        model.sync
+                in
+                -- the synced push name (shown, and announced) changes too
+                announce (Client { model | device = device, sync = { sync | pushName = Just trimmed } })
+                    |> Tuple.mapSecond ((++) [ saveDevice device, Save [ ( "push-name", Just trimmed ) ] ])
+
+        ( Device.Unpaired _, _ ) ->
+            ( client, [] )
+
+
+{-| Asks to hear whether a contact is online, e.g. when their chat opens.
+-}
+subscribe : String -> Client -> ( Client, List Out )
+subscribe jid client =
+    whenReady client (\_ -> send (Presence.subscribe jid) client)
+
+
+{-| The user is typing in a chat: tell it once (and stop telling the chat
+they were typing in before).
+-}
+compose : String -> Client -> ( Client, List Out )
+compose chat ((Client model) as client) =
+    if model.composing == Just chat then
+        ( client, [] )
+
+    else
+        pause client
+            |> andThen
+                (\((Client paused) as next) ->
+                    whenReady next
+                        (\account ->
+                            send (Presence.chatstate { from = account.jid, to = chat, composing = True }) (Client { paused | composing = Just chat })
+                        )
+                )
+
+
+{-| The user stopped typing (or sent what they typed).
+-}
+pause : Client -> ( Client, List Out )
+pause ((Client model) as client) =
+    case model.composing of
+        Just chat ->
+            let
+                cleared =
+                    Client { model | composing = Nothing }
+            in
+            whenReady cleared (\account -> send (Presence.chatstate { from = account.jid, to = chat, composing = False }) cleared)
+
+        Nothing ->
+            ( client, [] )
+
+
+{-| Runs only once logged in, with our account.
+-}
+whenReady : Client -> (Device.Account -> ( Client, List Out )) -> ( Client, List Out )
+whenReady ((Client model) as client) f =
+    case ( model.session, model.device ) of
+        ( Live connected, Device.Paired _ account ) ->
+            if connected.phase == Ready then
+                f account
+
+            else
+                ( client, [] )
+
+        _ ->
+            ( client, [] )
+
+
+
 -- STATUS
 
 
@@ -2297,7 +2600,12 @@ status (Client model) =
                     Busy "Waiting for a QR code…"
 
                 ( ShowingRef { current }, _ ) ->
-                    ShowQr (qrData (Device.creds model.device) current)
+                    case (Device.creds model.device).code of
+                        Just code ->
+                            ShowCode code.text
+
+                        Nothing ->
+                            ShowQr (qrData (Device.creds model.device) current)
 
                 ( Linked, _ ) ->
                     Busy "Linked, logging in…"
@@ -2340,6 +2648,9 @@ status (Client model) =
 
                     QrTimedOut ->
                         "The QR code expired."
+
+                    CodeTimedOut ->
+                        "The pairing code expired."
                 )
 
 
