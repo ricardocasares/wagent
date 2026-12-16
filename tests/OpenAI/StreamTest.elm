@@ -1,7 +1,6 @@
 module OpenAI.StreamTest exposing (suite)
 
 import Expect
-import Json.Decode as Decode
 import Json.Encode as Encode
 import OpenAI.Client as Client
 import OpenAI.Stream as Stream
@@ -11,58 +10,71 @@ import Test
 suite : Test.Test
 suite =
     Test.describe "OpenAI.Stream"
-        [ Test.test "start sends the URL, headers and body" <|
+        [ Test.test "request has the URL, headers and encoded body" <|
             \() ->
-                Stream.start identity
+                Stream.request
                     { url = "https://api.openai.com", key = Just "secret" }
                     { id = "1", path = "/v1/chat/completions", body = Encode.object [ ( "model", Encode.string "gpt-6-luna" ) ] }
-                    |> Encode.encode 0
-                    |> Expect.equal """{"tag":"Start","id":"1","url":"https://api.openai.com/v1/chat/completions","headers":{"Authorization":"Bearer secret"},"body":{"model":"gpt-6-luna"}}"""
-        , Test.test "start without a key sends no headers, to the page's origin" <|
+                    |> Expect.equal
+                        { id = "1"
+                        , url = "https://api.openai.com/v1/chat/completions"
+                        , method = "POST"
+                        , headers = [ ( "Content-Type", "application/json" ), ( "Authorization", "Bearer secret" ) ]
+                        , body = """{"model":"gpt-6-luna"}"""
+                        }
+        , Test.test "request without a key sends no authorization, to the page's origin" <|
             \() ->
-                Stream.start identity { url = "", key = Nothing } { id = "2", path = "/v1/chat/completions", body = Encode.null }
-                    |> Encode.encode 0
-                    |> Expect.equal """{"tag":"Start","id":"2","url":"/v1/chat/completions","headers":{},"body":null}"""
-        , Test.test "abort hands back the id and controller" <|
+                Stream.request { url = "", key = Nothing } { id = "2", path = "/v1/chat/completions", body = Encode.null }
+                    |> Expect.equal
+                        { id = "2"
+                        , url = "/v1/chat/completions"
+                        , method = "POST"
+                        , headers = [ ( "Content-Type", "application/json" ) ]
+                        , body = "null"
+                        }
+        , Test.test "a chunk can hold several lines" <|
             \() ->
-                Stream.abort identity { id = "1", controller = Encode.object [ ( "opaque", Encode.bool True ) ] }
-                    |> Encode.encode 0
-                    |> Expect.equal """{"tag":"Abort","id":"1","controller":{"opaque":true}}"""
-        , Test.test "decodes Started with its controller" <|
+                received 200 [ "data: 1\n\ndata: 2\n\n" ]
+                    |> Expect.equal (Ok [ "data: 1", "data: 2" ])
+        , Test.test "a line can span chunks" <|
             \() ->
-                case Decode.decodeString Stream.decoder """{"tag":"Started","id":"1","controller":{"opaque":true}}""" of
-                    Ok (Stream.Started started) ->
-                        Expect.equal ( started.id, Encode.encode 0 started.controller ) ( "1", """{"opaque":true}""" )
-
-                    other ->
-                        Expect.fail (Debug.toString other)
-        , Test.test "decodes a Line as the raw string" <|
+                received 200 [ "da", "ta: ", "1\nda", "ta: 2\n" ]
+                    |> Expect.equal (Ok [ "data: 1", "data: 2" ])
+        , Test.test "lines can end in CRLF, also one split between chunks" <|
             \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Line","id":"1","line":"data: {\\"choices\\":[]}"}"""
-                    |> Expect.equal (Ok (Stream.Line { id = "1", line = """data: {"choices":[]}""" }))
-        , Test.test "decodes Ended" <|
+                received 200 [ "data: 1\u{000D}\n\u{000D}\ndata: 2\u{000D}", "\n\u{000D}\n" ]
+                    |> Expect.equal (Ok [ "data: 1", "data: 2" ])
+        , Test.test "a line is read as soon as it's complete" <|
             \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Ended","id":"1"}"""
-                    |> Expect.equal (Ok (Stream.Ended { id = "1" }))
-        , Test.test "decodes Aborted" <|
+                Stream.respond 200
+                    |> Stream.read "data: 1\ndata: 2"
+                    |> Tuple.second
+                    |> Expect.equal [ "data: 1" ]
+        , Test.test "the end completes the last line" <|
             \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Aborted","id":"1"}"""
-                    |> Expect.equal (Ok (Stream.Aborted { id = "1" }))
-        , Test.test "a Failed with a JSON error body carries its message" <|
+                received 200 [ "data: 1\ndata: 2" ]
+                    |> Expect.equal (Ok [ "data: 1", "data: 2" ])
+        , Test.test "an error response with a JSON body carries its message" <|
             \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Failed","id":"1","status":404,"error":"{\\"error\\":\\"model 'nope' not found\\"}"}"""
-                    |> Expect.equal (Ok (Stream.Failed { id = "1", error = Client.BadStatus { status = 404, message = "model 'nope' not found" } }))
-        , Test.test "a Failed with a plain-text body carries the text" <|
+                received 404 [ """{"error":"model 'nope' """, """not found"}""" ]
+                    |> Expect.equal (Err (Client.BadStatus { status = 404, message = "model 'nope' not found" }))
+        , Test.test "an error response with a plain-text body carries the text" <|
             \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Failed","id":"1","status":502,"error":"Bad Gateway"}"""
-                    |> Expect.equal (Ok (Stream.Failed { id = "1", error = Client.BadStatus { status = 502, message = "Bad Gateway" } }))
-        , Test.test "a Failed without a status is a network error" <|
-            \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Failed","id":"1","status":null,"error":"TypeError: fetch failed"}"""
-                    |> Expect.equal (Ok (Stream.Failed { id = "1", error = Client.NetworkError }))
-        , Test.test "rejects an unknown tag" <|
-            \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Paused","id":"1"}"""
-                    |> Result.toMaybe
-                    |> Expect.equal Nothing
+                received 502 [ "Bad\nGateway" ]
+                    |> Expect.equal (Err (Client.BadStatus { status = 502, message = "Bad\nGateway" }))
         ]
+
+
+{-| All the lines of a response with this status, whose body comes in these
+chunks.
+-}
+received : Int -> List String -> Result Client.Error (List String)
+received status chunks =
+    let
+        ( stream, lines ) =
+            List.foldl
+                (\chunk ( before, read ) -> Stream.read chunk before |> Tuple.mapSecond ((++) read))
+                ( Stream.respond status, [] )
+                chunks
+    in
+    Stream.end stream |> Result.map ((++) lines)

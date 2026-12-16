@@ -18,16 +18,25 @@ per call, in the order of the calls:
            , Chat.ToolResult { name = "get_temperature", content = "22°C", images = [] }
            ]
 
-Streaming goes through `OpenAI.Stream`: `stream` starts it, and the app keeps
-a `Progress` in its model, `step`s it with each `Stream.Line` and `end`s it on
-`Stream.Ended`. `Stream.Aborted` and `Stream.Failed` are the app's to handle;
+Streaming goes through `OpenAI.Stream`: `stream` makes the request, and the app
+keeps a `Progress` in its model, `step`s it with each line and `end`s it after
+the last one. Stopping, and a connection that fails, are the app's to handle;
 what arrived until then is in `Streaming`.
 
-    GotStream (Stream.Line { line }) ->
-        { model | reply = Chat.step line model.reply }
+    GotText text ->
+        let
+            ( stream, lines ) =
+                Stream.read text model.stream
+        in
+        { model | stream = stream, reply = List.foldl Chat.step model.reply lines }
 
-    GotStream (Stream.Ended _) ->
-        { model | reply = Chat.end model.reply }
+    GotEnd ->
+        case Stream.end model.stream of
+            Ok lines ->
+                { model | reply = Chat.end (List.foldl Chat.step model.reply lines) }
+
+            Err error ->
+                { model | error = Just error }
 
 
 # Request
@@ -435,13 +444,11 @@ optional name valueDecoder default =
 -- STREAM
 
 
-{-| Start streaming a reply, tagged with the caller's stream `id`. `out` is
-the app's outgoing port.
+{-| The request for a streamed reply, tagged with the caller's stream `id`.
 -}
-stream : (Encode.Value -> cmd) -> Client.Config -> String -> Request -> cmd
-stream out config id req =
-    Stream.start out
-        config
+stream : Client.Config -> String -> Request -> Stream.Request
+stream config id req =
+    Stream.request config
         { id = id
         , path = path
         , body = Encode.object (( "stream", Encode.bool True ) :: fields req)
@@ -465,7 +472,7 @@ started =
     Streaming { content = "", thinking = "", calls = [] }
 
 
-{-| Fold in one `Stream.Line`. Lines that aren't data (comments that keep the
+{-| Fold in one line of the stream. Lines that aren't data (comments that keep the
 connection alive, event names) and lines after the end change nothing.
 -}
 step : String -> Progress -> Progress
@@ -490,7 +497,7 @@ step line progress =
             progress
 
 
-{-| The stream ended (`Stream.Ended`). Still `Streaming` means it never sent a
+{-| The stream ended. Still `Streaming` means it never sent a
 `finish_reason`: the reply is incomplete.
 -}
 end : Progress -> Progress

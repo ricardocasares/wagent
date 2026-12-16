@@ -163,12 +163,22 @@ recording from one that was stopped.
 type Turn
     = Idle
     | Starting String
-    | Arriving { id : String, controller : Json.Decode.Value, partial : OpenAI.Chat.Answer }
+    | Arriving Arrival
     | Confirming { message : Tools.Message, rest : List OpenAI.Chat.Call }
     | Recording { id : Int, jid : String, name : String, text : String, rest : List OpenAI.Chat.Call }
     | Opening { entry : Chat.Entry, stage : Stage, rest : List OpenAI.Chat.Call }
     | Gathering { group : Tools.NewGroup, rest : List OpenAI.Chat.Call }
     | Creating { group : Tools.NewGroup, rest : List OpenAI.Chat.Call }
+
+
+{-| A reply on its way: `partial` is what the lines of `stream` made so far.
+-}
+type alias Arrival =
+    { id : String
+    , controller : Json.Decode.Value
+    , stream : OpenAI.Stream.Stream
+    , partial : OpenAI.Chat.Answer
+    }
 
 
 {-| What a file still needs before a model can take it in: to get here, to be
@@ -223,6 +233,7 @@ type Error
     | SocketFailed String
     | DatabaseFailed String
     | OpenAIFailed OpenAI.Client.Error
+    | AbortFailed String
 
 
 {-| The real navigation key stays out of the model, so `init` and `update` can
@@ -578,8 +589,47 @@ updateApp msg app =
         UrlChanged url ->
             entered { app | route = Route.fromUrl url, edges = resting }
 
-        GotToElm (InteropDefinitions.OpenAIEvent event) ->
-            streamed event app |> Tuple.mapSecond (\effect -> Batch [ effect, MeasureTranscript ])
+        GotToElm (InteropDefinitions.FetchStarted { id, controller }) ->
+            if app.openai.turn == Starting id then
+                ( turned (Arriving { id = id, controller = controller, stream = OpenAI.Stream.open, partial = nothing }) app, MeasureTranscript )
+
+            else
+                ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.FetchResponse { id, status }) ->
+            app |> streamed id (\arrival -> ( turned (Arriving { arrival | stream = OpenAI.Stream.respond status }) app, NoEffect ))
+
+        GotToElm (InteropDefinitions.FetchChunk { id, text }) ->
+            app
+                |> streamed id
+                    (\arrival ->
+                        let
+                            ( stream, lines ) =
+                                OpenAI.Stream.read text arrival.stream
+                        in
+                        progressed { arrival | stream = stream } (List.foldl OpenAI.Chat.step (OpenAI.Chat.Streaming arrival.partial) lines) app
+                    )
+
+        GotToElm (InteropDefinitions.FetchOk { id }) ->
+            app
+                |> streamed id
+                    (\arrival ->
+                        case OpenAI.Stream.end arrival.stream of
+                            Ok lines ->
+                                progressed arrival (OpenAI.Chat.end (List.foldl OpenAI.Chat.step (OpenAI.Chat.Streaming arrival.partial) lines)) app
+
+                            Err error ->
+                                ( broken error arrival.partial app, NoEffect )
+                    )
+
+        GotToElm (InteropDefinitions.FetchErr { id }) ->
+            app |> streamed id (\arrival -> ( broken OpenAI.Client.NetworkError arrival.partial app, NoEffect ))
+
+        GotToElm InteropDefinitions.FetchAbortOk ->
+            ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.FetchAbortErr { error }) ->
+            ( { app | error = Just (AbortFailed error) }, NoEffect )
 
         ChangedToken token ->
             ( { app | form = { token = token } }, NoEffect )
@@ -732,8 +782,9 @@ updateApp msg app =
 
         ClickedStop ->
             case app.openai.turn of
-                Arriving { id, controller } ->
-                    ( app, OpenAI.Stream.abort (InteropDefinitions.StreamOpenAI >> SendToJs) { id = id, controller = controller } )
+                Arriving { controller, partial } ->
+                    -- The turn is over: what still comes of this response is ignored.
+                    ( concluded partial app, Batch [ SendToJs (InteropDefinitions.AbortFetch controller), MeasureTranscript ] )
 
                 Opening { rest } ->
                     ( stopped ("open_file" :: List.map .name rest) app, NoEffect )
@@ -1400,20 +1451,20 @@ ask app =
                     OpenAI.Chat.request selected.name (OpenAI.Chat.System (Tools.system app.clock) :: List.indexedMap (numbered chat.files) chat.history)
             in
             ( { app | openai = { chat | sent = chat.sent + 1, turn = Starting id } }
-            , OpenAI.Chat.stream (InteropDefinitions.StreamOpenAI >> SendToJs)
-                (Settings.config app.settings)
-                id
-                { request
-                    | tools = Tools.all
-                    , effort =
-                        Just
-                            (if chat.think then
-                                OpenAI.Chat.Medium
+            , { request
+                | tools = Tools.all
+                , effort =
+                    Just
+                        (if chat.think then
+                            OpenAI.Chat.Medium
 
-                             else
-                                OpenAI.Chat.Off
-                            )
-                }
+                         else
+                            OpenAI.Chat.Off
+                        )
+              }
+                |> OpenAI.Chat.stream (Settings.config app.settings) id
+                |> InteropDefinitions.Fetch
+                |> SendToJs
             )
 
         _ ->
@@ -1755,100 +1806,74 @@ settled tool result =
     returned { name = tool, content = Tools.report result, images = [] }
 
 
-{-| Fold an event of the reply's stream in. A finished reply joins the
-history; so does what arrived of a stopped or failed one. When the model calls
-tools, what they find goes back to it, until it answers.
+{-| Takes an event of the reply's response in, unless it's from one this page
+already finished with. The transcript may have grown.
 -}
-streamed : OpenAI.Stream.Event -> App -> ( App, Effect )
-streamed event app =
-    let
-        chat =
-            app.openai
-
-        -- Calls nobody will answer would confuse the model later.
-        finish answer error =
-            ( { app
-                | openai =
-                    { chat
-                        | history =
-                            if String.isEmpty answer.content && String.isEmpty answer.thinking then
-                                chat.history
-
-                            else
-                                chat.history ++ [ OpenAI.Chat.Assistant { answer | calls = [] } ]
-                        , turn = Idle
-                    }
-                , error =
-                    case error of
-                        Just failure ->
-                            Just (OpenAIFailed failure)
-
-                        Nothing ->
-                            app.error
-              }
-            , NoEffect
-            )
-
-        progressed replying progress =
-            case progress of
-                OpenAI.Chat.Streaming partial ->
-                    ( { app | openai = { chat | turn = Arriving { replying | partial = partial } } }, NoEffect )
-
-                OpenAI.Chat.Finished reply ->
-                    if List.isEmpty reply.message.calls then
-                        finish reply.message Nothing
-
-                    else
-                        work reply.message.calls { app | openai = { chat | history = chat.history ++ [ OpenAI.Chat.Assistant reply.message ] } }
-
-                OpenAI.Chat.Failed failed ->
-                    finish failed.partial (Just failed.error)
-    in
-    case ( event, chat.turn ) of
-        ( OpenAI.Stream.Started { id, controller }, Starting current ) ->
-            if id == current then
-                ( { app | openai = { chat | turn = Arriving { id = id, controller = controller, partial = nothing } } }, NoEffect )
-
-            else
-                ( app, NoEffect )
-
-        ( OpenAI.Stream.Line { id, line }, Arriving replying ) ->
-            if id == replying.id then
-                progressed replying (OpenAI.Chat.step line (OpenAI.Chat.Streaming replying.partial))
-
-            else
-                ( app, NoEffect )
-
-        ( OpenAI.Stream.Ended { id }, Arriving replying ) ->
-            if id == replying.id then
-                progressed replying (OpenAI.Chat.end (OpenAI.Chat.Streaming replying.partial))
-
-            else
-                ( app, NoEffect )
-
-        ( OpenAI.Stream.Aborted { id }, Arriving replying ) ->
-            if id == replying.id then
-                finish replying.partial Nothing
-
-            else
-                ( app, NoEffect )
-
-        ( OpenAI.Stream.Failed { id, error }, Starting current ) ->
-            if id == current then
-                finish nothing (Just error)
-
-            else
-                ( app, NoEffect )
-
-        ( OpenAI.Stream.Failed { id, error }, Arriving replying ) ->
-            if id == replying.id then
-                finish replying.partial (Just error)
+streamed : String -> (Arrival -> ( App, Effect )) -> App -> ( App, Effect )
+streamed id take app =
+    case app.openai.turn of
+        Arriving arrival ->
+            if id == arrival.id then
+                take arrival |> Tuple.mapSecond (\effect -> Batch [ effect, MeasureTranscript ])
 
             else
                 ( app, NoEffect )
 
         _ ->
             ( app, NoEffect )
+
+
+{-| Goes on with what the stream's lines made of the reply. A finished reply
+joins the history. When the model calls tools, what they find goes back to it,
+until it answers.
+-}
+progressed : Arrival -> OpenAI.Chat.Progress -> App -> ( App, Effect )
+progressed arrival progress app =
+    case progress of
+        OpenAI.Chat.Streaming partial ->
+            ( turned (Arriving { arrival | partial = partial }) app, NoEffect )
+
+        OpenAI.Chat.Finished reply ->
+            if List.isEmpty reply.message.calls then
+                ( concluded reply.message app, NoEffect )
+
+            else
+                let
+                    chat =
+                        app.openai
+                in
+                work reply.message.calls { app | openai = { chat | history = chat.history ++ [ OpenAI.Chat.Assistant reply.message ] } }
+
+        OpenAI.Chat.Failed { error, partial } ->
+            ( broken error partial app, NoEffect )
+
+
+{-| Ends the turn with this answer: a finished one, or what arrived of a
+stopped or failed one. Calls nobody will answer would confuse the model later.
+-}
+concluded : OpenAI.Chat.Answer -> App -> App
+concluded answer app =
+    let
+        chat =
+            app.openai
+    in
+    { app
+        | openai =
+            { chat
+                | history =
+                    if String.isEmpty answer.content && String.isEmpty answer.thinking then
+                        chat.history
+
+                    else
+                        chat.history ++ [ OpenAI.Chat.Assistant { answer | calls = [] } ]
+                , turn = Idle
+            }
+    }
+
+
+broken : OpenAI.Client.Error -> OpenAI.Chat.Answer -> App -> App
+broken error partial app =
+    concluded partial { app | error = Just (OpenAIFailed error) }
 
 
 nothing : OpenAI.Chat.Answer
@@ -2097,6 +2122,9 @@ viewError error =
 
                 OpenAIFailed failure ->
                     ( "OpenAI couldn't answer.", openaiError failure )
+
+                AbortFailed reason ->
+                    ( "Couldn't stop OpenAI's answer.", reason )
     in
     div [ class "fixed inset-x-4 bottom-4 z-50 mx-auto max-w-lg text-foreground" ]
         [ Alert.new

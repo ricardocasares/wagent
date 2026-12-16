@@ -1,6 +1,5 @@
 import { Elm } from "./Main.elm";
 import type { JsonValue } from "./Main.elm";
-import { openai, type OpenAIIn } from "./openai.ts";
 
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const colorScheme = (prefersDark: boolean) => (prefersDark ? "Dark" : "Light");
@@ -35,9 +34,33 @@ darkQuery.addEventListener("change", (event) => {
 
 app.ports.interopFromElm.subscribe(async (msg) => {
   switch (msg.tag) {
-    case "StreamOpenAI": {
-      // Built by `OpenAI.Stream`, whose shape `OpenAIIn` mirrors.
-      void openai(msg.data.message as OpenAIIn, (event) => app.ports.interopToElm.send({ tag: "OpenAIEvent", event }));
+    case "Fetch": {
+      const { id, url, ...init } = msg.data;
+      const controller = new AbortController();
+      // Before the request, so Elm can abort while waiting for the response.
+      app.ports.interopToElm.send({ tag: "FetchStarted", id, controller: controller as unknown as JsonValue });
+      try {
+        const response = await fetch(url, { ...init, signal: controller.signal });
+        app.ports.interopToElm.send({ tag: "FetchResponse", id, status: response.status });
+        const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+        for (let chunk = await reader?.read(); chunk && !chunk.done; chunk = await reader?.read()) {
+          app.ports.interopToElm.send({ tag: "FetchChunk", id, text: chunk.value });
+        }
+        app.ports.interopToElm.send({ tag: "FetchOk", id });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "FetchErr", id, error: String(error) });
+      }
+      break;
+    }
+
+    case "AbortFetch": {
+      try {
+        if (!(msg.data.controller instanceof AbortController)) throw new Error("not an AbortController");
+        msg.data.controller.abort();
+        app.ports.interopToElm.send({ tag: "FetchAbortOk" });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "FetchAbortErr", error: String(error) });
+      }
       break;
     }
 

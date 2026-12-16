@@ -1,4 +1,4 @@
-module OpenAI.Client exposing (Config, Error(..), Option(..), errorDecoder, expectBytes, expectJson, fromResponse, get, headers, options, post)
+module OpenAI.Client exposing (Config, Error(..), Option(..), badStatus, errorDecoder, expectBytes, expectJson, fromResponse, get, headers, options, post)
 
 {-| Where an OpenAI-compatible server lives and how to talk HTTP to it. Endpoint
 modules (`OpenAI.Chat`, `OpenAI.Embed`, …) build their bodies and decoders as
@@ -155,6 +155,8 @@ expectBytes toMsg =
         )
 
 
+{-| An error response, from its status and body.
+-}
 badStatus : Int -> String -> Error
 badStatus status body =
     BadStatus

@@ -140,33 +140,31 @@ openai =
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm"
-                    (message "StreamOpenAI"
-                        (Json.Decode.field "message"
-                            (Json.Decode.map5 (\t url effort asked tools -> { tag = t, url = url, effort = effort, asked = asked, tools = tools })
-                                (Json.Decode.field "tag" Json.Decode.string)
-                                (Json.Decode.field "url" Json.Decode.string)
-                                (Json.Decode.at [ "body", "reasoning_effort" ] Json.Decode.string)
-                                (Json.Decode.at [ "body", "messages" ] (Json.Decode.list (Json.Decode.field "role" Json.Decode.string)))
-                                (Json.Decode.at [ "body", "tools" ] (Json.Decode.list (Json.Decode.at [ "function", "name" ] Json.Decode.string)))
-                            )
+                    (message "Fetch"
+                        (Json.Decode.map5 (\method url effort asked tools -> { method = method, url = url, effort = effort, asked = asked, tools = tools })
+                            (Json.Decode.field "method" Json.Decode.string)
+                            (Json.Decode.field "url" Json.Decode.string)
+                            (body (Json.Decode.field "reasoning_effort" Json.Decode.string))
+                            (body (Json.Decode.field "messages" (Json.Decode.list (Json.Decode.field "role" Json.Decode.string))))
+                            (body (Json.Decode.field "tools" (Json.Decode.list (Json.Decode.at [ "function", "name" ] Json.Decode.string))))
                         )
                     )
                     (List.filterMap identity
-                        >> Expect.equal [ { tag = "Start", url = "/v1/chat/completions", effort = "medium", asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
+                        >> Expect.equal [ { method = "POST", url = "/v1/chat/completions", effort = "medium", asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
                     )
     , Test.test "the reply shows as it arrives, then joins the conversation" <|
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
-                |> streamEvent "Started" [ ( "controller", controller ) ]
+                |> responds 200
                 |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"A greeting."},"finish_reason":null}]}"""
                 |> ProgramTest.ensureViewHas [ Selector.text "Thinking…" ]
                 |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}"""
                 |> ProgramTest.ensureViewHas [ Selector.text "Hello▍" ]
                 |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":" there."},"finish_reason":null}]}"""
                 |> streamLine """data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"""
-                |> streamEvent "Ended" []
+                |> fetchEvent "FetchOk" []
                 |> ProgramTest.ensureViewHas [ Selector.text "Hello there." ]
                 |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Send") ]
     , Test.test "stop aborts the stream and keeps what arrived" <|
@@ -174,21 +172,55 @@ openai =
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
-                |> streamEvent "Started" [ ( "controller", controller ) ]
+                |> responds 200
                 |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"""
                 |> ProgramTest.clickButton "Stop"
                 |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
-                    (message "StreamOpenAI" (Json.Decode.at [ "message", "tag" ] Json.Decode.string))
-                    (List.filterMap identity >> Expect.equal [ "Start", "Abort" ])
-                |> streamEvent "Aborted" []
-                |> ProgramTest.expectViewHas [ Selector.text "Hel" ]
+                    (message "AbortFetch" (Json.Decode.field "controller" Json.Decode.string))
+                    (List.filterMap identity >> Expect.equal [ "AbortController" ])
+                |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"lo"},"finish_reason":null}]}"""
+                |> toElm "FetchAbortOk" []
+                |> fetchEvent "FetchErr" [ ( "error", Json.Encode.string "AbortError: signal is aborted without reason" ) ]
+                |> ProgramTest.ensureViewHas [ Selector.text "Hel" ]
+                |> ProgramTest.ensureViewHasNot [ Selector.text "Hello" ]
+                |> ProgramTest.expectViewHasNot [ Selector.attribute (Html.Attributes.attribute "role" "alert") ]
+    , Test.test "a reply can be stopped before the server responds" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> fetchEvent "FetchStarted" [ ( "controller", controller ) ]
+                |> ProgramTest.clickButton "Stop"
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Send") ]
+    , Test.test "lines split across chunks, and several in one, make the same reply" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> responds 200
+                |> chunk "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel"
+                |> chunk "lo\"},\"finish_reason\":null}]}\u{000D}\n\u{000D}\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" there.\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
+                |> fetchEvent "FetchOk" []
+                |> ProgramTest.ensureViewHas [ Selector.text "Hello there." ]
+                |> ProgramTest.expectViewHasNot [ Selector.attribute (Html.Attributes.attribute "role" "alert") ]
+    , Test.test "a connection that fails keeps what arrived" <|
+        \() ->
+            withModels
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> responds 200
+                |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"""
+                |> fetchEvent "FetchErr" [ ( "error", Json.Encode.string "TypeError: network error" ) ]
+                |> ProgramTest.ensureViewHas [ Selector.text "Hel" ]
+                |> ProgramTest.expectViewHas [ Selector.text "OpenAI couldn't answer." ]
     , Test.test "a failed stream shows the server's error" <|
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
-                |> streamEvent "Started" [ ( "controller", controller ) ]
-                |> streamEvent "Failed" [ ( "status", Json.Encode.int 404 ), ( "error", Json.Encode.string """{"error":{"message":"unknown provider for model gpt-6.2-sol","type":"invalid_request_error"}}""" ) ]
+                |> responds 404
+                |> chunk """{"error":{"message":"unknown provider for model gpt-6.2-sol","type":"invalid_request_error"}}"""
+                |> fetchEvent "FetchOk" []
                 |> ProgramTest.expectViewHas [ Selector.text "HTTP 404: unknown provider for model gpt-6.2-sol" ]
     ]
 
@@ -247,7 +279,11 @@ configuring =
 expectKeys : List (Maybe String) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> Expect.Expectation
 expectKeys expected =
     ProgramTest.expectOutgoingPortValues "interopFromElm"
-        (message "StreamOpenAI" (Json.Decode.maybe (Json.Decode.at [ "message", "headers", "Authorization" ] Json.Decode.string)))
+        (message "Fetch"
+            (Json.Decode.field "headers" (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.index 0 Json.Decode.string) (Json.Decode.index 1 Json.Decode.string)))
+                |> Json.Decode.map (Dict.fromList >> Dict.get "Authorization")
+            )
+        )
         (List.filterMap identity >> Expect.equal expected)
 
 
@@ -270,7 +306,7 @@ replied =
     withModels
         |> ProgramTest.fillIn "" "Message" "Hi"
         |> pressEnter
-        |> streamEvent "Started" [ ( "controller", controller ) ]
+        |> responds 200
         |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}]}"""
 
 
@@ -326,17 +362,43 @@ controller =
     Json.Encode.string "AbortController"
 
 
-{-| An event of the first reply's stream (id "1"), from `src/openai.ts`.
+{-| The JSON a request sends.
 -}
-streamEvent : String -> List ( String, Json.Encode.Value ) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
-streamEvent name fields =
-    toElm "OpenAIEvent"
-        [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string "1" ) :: fields) ) ]
+body : Json.Decode.Decoder a -> Json.Decode.Decoder a
+body decoder =
+    Json.Decode.field "body" Json.Decode.string
+        |> Json.Decode.andThen
+            (\json ->
+                case Json.Decode.decodeString decoder json of
+                    Ok value ->
+                        Json.Decode.succeed value
+
+                    Err error ->
+                        Json.Decode.fail (Json.Decode.errorToString error)
+            )
+
+
+{-| What becomes of the first reply's request (id "1").
+-}
+fetchEvent : String -> List ( String, Json.Encode.Value ) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+fetchEvent name fields =
+    toElm name (( "id", Json.Encode.string "1" ) :: fields)
+
+
+responds : Int -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+responds status =
+    fetchEvent "FetchStarted" [ ( "controller", controller ) ]
+        >> fetchEvent "FetchResponse" [ ( "status", Json.Encode.int status ) ]
+
+
+chunk : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+chunk text =
+    fetchEvent "FetchChunk" [ ( "text", Json.Encode.string text ) ]
 
 
 streamLine : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 streamLine line =
-    streamEvent "Line" [ ( "line", Json.Encode.string line ) ]
+    chunk (line ++ "\n\n")
 
 
 

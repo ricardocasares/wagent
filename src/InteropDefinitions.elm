@@ -36,7 +36,8 @@ type FromElm
     | OpenDatabase { name : String }
     | ReadDatabase Json.Decode.Value
     | WriteDatabase { db : Json.Decode.Value, entries : List { key : String, value : Maybe String } }
-    | StreamOpenAI Json.Decode.Value -- an `OpenAI.Stream` message, for `openai` in src/openai.ts
+    | Fetch OpenAI.Stream.Request
+    | AbortFetch Json.Decode.Value
     | DecodeMedia { key : String, video : Bool, data : Bytes.Bytes }
     | EncodeVoice { id : Int, pcm : Bytes.Bytes } -- 16-bit, mono, 24 kHz, as `OpenAI.Speech` gives it
 
@@ -44,7 +45,7 @@ type FromElm
 fromElm : TsEncode.Encoder FromElm
 fromElm =
     TsEncode.union
-        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vOpenAI vDecode vVoice value ->
+        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vFetch vAbort vDecode vVoice value ->
             case value of
                 ReadLocalStorage key ->
                     vRead key
@@ -70,8 +71,11 @@ fromElm =
                 WriteDatabase request ->
                     vWriteDb request
 
-                StreamOpenAI message ->
-                    vOpenAI message
+                Fetch request ->
+                    vFetch request
+
+                AbortFetch controller ->
+                    vAbort controller
 
                 DecodeMedia file ->
                     vDecode file
@@ -115,8 +119,17 @@ fromElm =
                     )
                 ]
             )
-        |> TsEncode.variantTagged "StreamOpenAI"
-            (TsEncode.object [ TsEncode.required "message" identity TsEncode.value ])
+        |> TsEncode.variantTagged "Fetch"
+            (TsEncode.object
+                [ TsEncode.required "id" .id TsEncode.string
+                , TsEncode.required "url" .url TsEncode.string
+                , TsEncode.required "method" .method TsEncode.string
+                , TsEncode.required "headers" .headers (TsEncode.list (TsEncode.tuple TsEncode.string TsEncode.string))
+                , TsEncode.required "body" .body TsEncode.string
+                ]
+            )
+        |> TsEncode.variantTagged "AbortFetch"
+            (TsEncode.object [ TsEncode.required "controller" identity TsEncode.value ])
         |> TsEncode.variantTagged "DecodeMedia"
             (TsEncode.object
                 [ TsEncode.required "key" .key TsEncode.string
@@ -157,7 +170,13 @@ type ToElm
     | DatabaseReadErr { error : String }
     | DatabaseWriteOk
     | DatabaseWriteErr { error : String }
-    | OpenAIEvent OpenAI.Stream.Event
+    | FetchStarted { id : String, controller : Json.Decode.Value } -- then a response, its text in chunks and `FetchOk`, or `FetchErr` at any point
+    | FetchResponse { id : String, status : Int }
+    | FetchChunk { id : String, text : String }
+    | FetchOk { id : String }
+    | FetchErr { id : String, error : String }
+    | FetchAbortOk
+    | FetchAbortErr { error : String }
     | MediaDecodeOk { key : String, media : Decoded }
     | MediaDecodeErr { key : String, error : String }
     | VoiceEncodeOk { id : Int, packets : List Bytes.Bytes, waveform : Bytes.Bytes } -- Opus, 20 ms each
@@ -217,20 +236,29 @@ toElm =
         , ( "DatabaseReadErr", TsDecode.map (\error -> DatabaseReadErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "DatabaseWriteOk", TsDecode.succeed DatabaseWriteOk )
         , ( "DatabaseWriteErr", TsDecode.map (\error -> DatabaseWriteErr { error = error }) (TsDecode.field "error" TsDecode.string) )
-        , ( "OpenAIEvent"
-          , TsDecode.field "event" TsDecode.value
-                |> TsDecode.andThen
-                    (TsDecode.andThenInit
-                        (\event ->
-                            case Json.Decode.decodeValue OpenAI.Stream.decoder event of
-                                Ok decoded ->
-                                    TsDecode.succeed (OpenAIEvent decoded)
-
-                                Err error ->
-                                    TsDecode.fail (Json.Decode.errorToString error)
-                        )
-                    )
+        , ( "FetchStarted"
+          , TsDecode.map2 (\id controller -> FetchStarted { id = id, controller = controller })
+                (TsDecode.field "id" TsDecode.string)
+                (TsDecode.field "controller" TsDecode.value)
           )
+        , ( "FetchResponse"
+          , TsDecode.map2 (\id status -> FetchResponse { id = id, status = status })
+                (TsDecode.field "id" TsDecode.string)
+                (TsDecode.field "status" TsDecode.int)
+          )
+        , ( "FetchChunk"
+          , TsDecode.map2 (\id text -> FetchChunk { id = id, text = text })
+                (TsDecode.field "id" TsDecode.string)
+                (TsDecode.field "text" TsDecode.string)
+          )
+        , ( "FetchOk", TsDecode.map (\id -> FetchOk { id = id }) (TsDecode.field "id" TsDecode.string) )
+        , ( "FetchErr"
+          , TsDecode.map2 (\id error -> FetchErr { id = id, error = error })
+                (TsDecode.field "id" TsDecode.string)
+                (TsDecode.field "error" TsDecode.string)
+          )
+        , ( "FetchAbortOk", TsDecode.succeed FetchAbortOk )
+        , ( "FetchAbortErr", TsDecode.map (\error -> FetchAbortErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "MediaDecodeOk"
           , TsDecode.map2 (\key media -> MediaDecodeOk { key = key, media = media })
                 (TsDecode.field "key" TsDecode.string)

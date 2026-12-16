@@ -1319,10 +1319,13 @@ pictures run =
     ProgramTest.getOutgoingPortValues "interopFromElm" run.test
         |> Result.withDefault []
         |> List.filterMap
-            (Json.Decode.decodeValue
-                (Json.Decode.at [ "data", "message", "body", "messages" ]
-                    (Json.Decode.list (Json.Decode.oneOf [ Json.Decode.field "content" (Json.Decode.list (Json.Decode.maybe (Json.Decode.at [ "image_url", "url" ] Json.Decode.string))), Json.Decode.succeed [] ]))
-                )
+            (Json.Decode.decodeValue (Json.Decode.at [ "data", "body" ] Json.Decode.string)
+                >> Result.andThen
+                    (Json.Decode.decodeString
+                        (Json.Decode.field "messages"
+                            (Json.Decode.list (Json.Decode.oneOf [ Json.Decode.field "content" (Json.Decode.list (Json.Decode.maybe (Json.Decode.at [ "image_url", "url" ] Json.Decode.string))), Json.Decode.succeed [] ]))
+                        )
+                    )
                 >> Result.toMaybe
             )
         |> List.head
@@ -1518,19 +1521,20 @@ replies : String -> String -> List ( String, Json.Encode.Value ) -> Run -> Run
 replies id reason delta =
     let
         event name fields =
-            toElm "OpenAIEvent" [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string id ) :: fields) ) ]
+            toElm name (( "id", Json.Encode.string id ) :: fields)
 
         line data =
-            event "Line" [ ( "line", Json.Encode.string ("data: " ++ data) ) ]
+            event "FetchChunk" [ ( "text", Json.Encode.string ("data: " ++ data ++ "\n\n") ) ]
 
         choice fields finished =
             line (Json.Encode.encode 0 (Json.Encode.object [ ( "choices", Json.Encode.list Json.Encode.object [ [ ( "index", Json.Encode.int 0 ), ( "delta", Json.Encode.object fields ), ( "finish_reason", finished ) ] ] ) ]))
     in
-    event "Started" [ ( "controller", Json.Encode.string "AbortController" ) ]
+    event "FetchStarted" [ ( "controller", Json.Encode.string "AbortController" ) ]
+        >> event "FetchResponse" [ ( "status", Json.Encode.int 200 ) ]
         >> choice (( "role", Json.Encode.string "assistant" ) :: delta) Json.Encode.null
         >> choice [] (Json.Encode.string reason)
         >> line "[DONE]"
-        >> event "Ended" []
+        >> event "FetchOk" []
         >> pump
 
 
@@ -1570,10 +1574,13 @@ asked run =
     ProgramTest.getOutgoingPortValues "interopFromElm" run.test
         |> Result.withDefault []
         |> List.filterMap
-            (Json.Decode.decodeValue
-                (Json.Decode.at [ "data", "message", "body", "messages" ]
-                    (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "role" Json.Decode.string) (Json.Decode.field "content" textOf)))
-                )
+            (Json.Decode.decodeValue (Json.Decode.at [ "data", "body" ] Json.Decode.string)
+                >> Result.andThen
+                    (Json.Decode.decodeString
+                        (Json.Decode.field "messages"
+                            (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "role" Json.Decode.string) (Json.Decode.field "content" textOf)))
+                        )
+                    )
                 >> Result.toMaybe
             )
         |> List.head
