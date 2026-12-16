@@ -1135,7 +1135,7 @@ query pending build ((Client model) as client) =
         Live connected ->
             let
                 id =
-                    "ollapp." ++ String.fromInt connected.nextId
+                    "wagent." ++ String.fromInt connected.nextId
             in
             send (build id)
                 (Client { model | session = Live { connected | nextId = connected.nextId + 1, pending = Dict.insert id pending connected.pending } })

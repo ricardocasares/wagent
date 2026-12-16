@@ -75,7 +75,7 @@ These override everything else in this file:
 - Routes live in `src/Route.elm`, in the URL's fragment (`#/chat`): GitHub Pages serves the app under `/wagent/` and has no rewrites, so asset paths are relative too (`base` in `vite.config.ts`).
 - Theme (`src/Theme.elm`):
   - The OS scheme comes from `matchMedia("(prefers-color-scheme: dark)")`, as a flag and through `SystemColorSchemeChanged`.
-  - The user's choice is `Fixed Light | Fixed Dark | System` (default `System`). Loaded with `ReadLocalStorage` on init, saved on pick, under `ollapp.theme`.
+  - The user's choice is `Fixed Light | Fixed Dark | System` (default `System`). Loaded with `ReadLocalStorage` on init, saved on pick, under `wagent.theme`.
   - Elm sets `.dark` on its root element; `@custom-variant dark` in `src/main.css` makes Tailwind's `dark:` follow it.
 - Tailwind scans `.elm` files via `@source` in `src/main.css`.
 - UI: elmcn components in `src/UI/`, as installed (`bunx --bun shadcn@latest add ricardocasares/elmcn/<name>`): restyle at the call site with `class "…!"`, don't edit them. Full-height panes, 13px text, rows under 50px. Colors are tokens in `src/main.css` (`bg-wallpaper`, `bg-bubble`, `bg-bubble-own`, `text-tick` are the app's own), not hex values.

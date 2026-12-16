@@ -389,7 +389,7 @@ init server flagsJson url () =
                     (\effect ->
                         Batch
                             [ SendToJs (InteropDefinitions.ReadLocalStorage themeStorageKey)
-                            , SendToJs (InteropDefinitions.OpenDatabase { name = "ollapp.whatsapp" })
+                            , SendToJs (InteropDefinitions.OpenDatabase { name = "wagent.whatsapp" })
                             , effect
                             ]
                     )
@@ -421,7 +421,7 @@ page =
 
 themeStorageKey : String
 themeStorageKey =
-    "ollapp.theme"
+    "wagent.theme"
 
 
 initApp : Client.Server -> InteropDefinitions.Flags -> Url.Url -> App
@@ -1732,12 +1732,12 @@ view : Model -> Browser.Document Msg
 view model =
     case model of
         Running app ->
-            { title = "ollapp"
+            { title = "wagent"
             , body = [ viewApp app ]
             }
 
         FailedToBoot error ->
-            { title = "ollapp – failed to start"
+            { title = "wagent – failed to start"
             , body = [ viewBootError error ]
             }
 
@@ -2029,7 +2029,7 @@ viewPage app =
         Route.About ->
             [ Empty.new
                 |> Empty.icon (icon Phosphor.chatsCircle)
-                |> Empty.title [ text "ollapp" ]
+                |> Empty.title [ text "wagent" ]
                 |> Empty.description [ text "A WhatsApp Web client written in Elm, with an assistant that runs on Chrome's built-in model. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
                 |> Empty.toHtml []
             ]
@@ -2184,7 +2184,7 @@ viewLinking status phone =
     div [ class "grid flex-1 place-content-center bg-wallpaper p-4" ]
         [ Card.new
             |> Card.title [ text "Link a device" ]
-            |> Card.description [ text "ollapp connects to your account like WhatsApp Web does. Your keys and messages stay in this browser." ]
+            |> Card.description [ text "wagent connects to your account like WhatsApp Web does. Your keys and messages stay in this browser." ]
             |> Card.content [ class "grid justify-items-center gap-4 py-4 text-center" ] content
             |> Card.toHtml [ class "w-full max-w-lg" ]
         ]
@@ -3620,7 +3620,7 @@ viewAssistant whatsapp chat edges =
 
         Checked LanguageModel.Unsupported ->
             hurdle "This browser has no built-in model"
-                [ text "The assistant runs on the one in Chrome: open ollapp in Chrome 148 or later, on a computer." ]
+                [ text "The assistant runs on the one in Chrome: open wagent in Chrome 148 or later, on a computer." ]
                 []
 
         Checked LanguageModel.Toolless ->

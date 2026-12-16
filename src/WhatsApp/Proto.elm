@@ -213,7 +213,7 @@ userAgent =
 deviceProps : Encode.Encoder
 deviceProps =
     Encode.message
-        [ ( 1, Encode.string "Ollapp" )
+        [ ( 1, Encode.string "Wagent" )
         , ( 2, appVersion { primary = 10, secondary = 15, tertiary = 7 } )
         , ( 3, Encode.int32 chrome )
         , ( 4, Encode.bool False )

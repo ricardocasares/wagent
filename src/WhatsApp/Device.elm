@@ -139,7 +139,7 @@ pairingDecoder =
                 (\noise ->
                     let
                         private =
-                            Crypto.hkdf { salt = Bytes.Encode.encode (Bytes.Encode.sequence []), info = Bytes.Encode.encode (Bytes.Encode.string "ollapp pairing key"), length = 32 } noise.private
+                            Crypto.hkdf { salt = Bytes.Encode.encode (Bytes.Encode.sequence []), info = Bytes.Encode.encode (Bytes.Encode.string "wagent pairing key"), length = 32 } noise.private
                     in
                     case Curve25519.publicKey private of
                         Just public ->

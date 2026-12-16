@@ -121,7 +121,7 @@ hello r =
                     [ leaf "link_code_pairing_wrapped_companion_ephemeral_pub" r.wrapped
                     , leaf "companion_server_auth_key_pub" r.noise
                     , textLeaf "companion_platform_id" "1"
-                    , textLeaf "companion_platform_display" "Chrome (Ollapp)"
+                    , textLeaf "companion_platform_display" "Chrome (Wagent)"
                     , textLeaf "link_code_pairing_nonce" "0"
                     ]
           }

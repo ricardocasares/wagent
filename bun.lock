@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "ollapp",
+      "name": "wagent",
       "devDependencies": {
         "@tailwindcss/vite": "^4.3.5",
         "elm": "^0.19.3-0",

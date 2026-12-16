@@ -82,7 +82,7 @@ suite =
                             [ ( "link_code_pairing_wrapped_companion_ephemeral_pub", Hex.fromBytes (filled 80 9) )
                             , ( "companion_server_auth_key_pub", Hex.fromBytes (filled 32 1) )
                             , ( "companion_platform_id", "1" )
-                            , ( "companion_platform_display", "Chrome (Ollapp)" )
+                            , ( "companion_platform_display", "Chrome (Wagent)" )
                             , ( "link_code_pairing_nonce", "0" )
                             ]
                         )
