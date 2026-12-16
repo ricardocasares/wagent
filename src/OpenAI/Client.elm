@@ -1,12 +1,8 @@
-module Ollama.Client exposing (Config, Error(..), KeepAlive(..), Option(..), cloud, encodeKeepAlive, errorDecoder, expectBytes, expectJson, fromResponse, get, headers, local, options, post)
+module OpenAI.Client exposing (Config, Error(..), Option(..), errorDecoder, expectBytes, expectJson, fromResponse, get, headers, options, post)
 
-{-| Where an Ollama server lives and how to talk HTTP to it. Endpoint modules
-(`Ollama.Chat`, `Ollama.Embed`, …) build their bodies and decoders as pure
-functions and send them through `post`.
-
-The native API is under `/api`, the OpenAI-compatible one under `/v1`: paths
-passed to `post` include that prefix.
-
+{-| Where an OpenAI-compatible server lives and how to talk HTTP to it. Endpoint
+modules (`OpenAI.Chat`, `OpenAI.Embed`, …) build their bodies and decoders as
+pure functions and send them through `post`. Paths include the `/v1` prefix.
 -}
 
 import Bytes
@@ -16,23 +12,13 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 
 
-{-| `url` has no trailing slash. `key` goes out as a bearer token: ollama.com
-needs one, a local server does not.
+{-| `url` has no trailing slash, and is empty for the page's own origin. `key`
+goes out as a bearer token.
 -}
 type alias Config =
     { url : String
     , key : Maybe String
     }
-
-
-local : Config
-local =
-    { url = "http://localhost:11434", key = Nothing }
-
-
-cloud : String -> Config
-cloud key =
-    { url = "https://ollama.com", key = Just key }
 
 
 {-| Why a call failed. `BadStatus` carries the server's own `error` message
@@ -48,81 +34,40 @@ type Error
     | Interrupted String
 
 
-{-| How long the model stays loaded after a request (`keep_alive`; the server's
-default, 5 minutes unless configured, when left out). `Seconds` is positive:
-zero is `Unload`, a negative number `Forever`.
--}
-type KeepAlive
-    = Seconds Int
-    | Forever
-    | Unload
-
-
-encodeKeepAlive : KeepAlive -> Encode.Value
-encodeKeepAlive keepAlive =
-    case keepAlive of
-        Seconds seconds ->
-            Encode.int seconds
-
-        Forever ->
-            Encode.int -1
-
-        Unload ->
-            Encode.int 0
-
-
-{-| Runtime model options (the documented ones). Only those listed are sent;
-the rest keep the model's defaults. `NumCtx` is the context length and
-`NumPredict` the maximum number of tokens to generate.
+{-| Generation settings. Only those listed are sent; the rest keep the model's
+defaults. `MaxTokens` counts the thinking too. Reasoning models may refuse
+`Temperature` and `TopP`.
 -}
 type Option
     = Seed Int
     | Temperature Float
-    | TopK Int
     | TopP Float
-    | MinP Float
     | Stop (List String)
-    | NumCtx Int
-    | NumPredict Int
+    | MaxTokens Int
 
 
-{-| The `options` field of a request body: nothing when the list is empty.
+{-| The request body's fields for these options.
 -}
 options : List Option -> List ( String, Encode.Value )
-options list =
-    if List.isEmpty list then
-        []
+options =
+    List.map
+        (\option ->
+            case option of
+                Seed seed ->
+                    ( "seed", Encode.int seed )
 
-    else
-        [ ( "options", Encode.object (List.map encodeOption list) ) ]
+                Temperature temperature ->
+                    ( "temperature", Encode.float temperature )
 
+                TopP p ->
+                    ( "top_p", Encode.float p )
 
-encodeOption : Option -> ( String, Encode.Value )
-encodeOption option =
-    case option of
-        Seed seed ->
-            ( "seed", Encode.int seed )
+                Stop sequences ->
+                    ( "stop", Encode.list Encode.string sequences )
 
-        Temperature temperature ->
-            ( "temperature", Encode.float temperature )
-
-        TopK k ->
-            ( "top_k", Encode.int k )
-
-        TopP p ->
-            ( "top_p", Encode.float p )
-
-        MinP p ->
-            ( "min_p", Encode.float p )
-
-        Stop sequences ->
-            ( "stop", Encode.list Encode.string sequences )
-
-        NumCtx tokens ->
-            ( "num_ctx", Encode.int tokens )
-
-        NumPredict tokens ->
-            ( "num_predict", Encode.int tokens )
+                MaxTokens tokens ->
+                    ( "max_completion_tokens", Encode.int tokens )
+        )
 
 
 headers : Config -> List ( String, String )
@@ -218,9 +163,8 @@ badStatus status body =
         }
 
 
-{-| The message in an error body: native routes send `{"error": "…"}`, the
-OpenAI-compatible ones `{"error": {"message": "…"}}`. Mid-stream errors arrive
-as an NDJSON line of the first shape.
+{-| The message in an error body: `{"error": {"message": "…"}}`, also as an event
+in the middle of a stream. Proxies may send a bare `{"error": "…"}`.
 -}
 errorDecoder : Decode.Decoder String
 errorDecoder =

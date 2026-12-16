@@ -9,8 +9,8 @@ import Url.Parser as Parser
 type Route
     = Home
     | About
-    | Ollama
-    | Decide
+    | OpenAI
+    | Settings
     | NotFound
 
 
@@ -25,8 +25,8 @@ parser =
     Parser.oneOf
         [ Parser.map Home Parser.top
         , Parser.map About (Parser.s "about")
-        , Parser.map Ollama (Parser.s "chat")
-        , Parser.map Decide (Parser.s "decide")
+        , Parser.map OpenAI (Parser.s "chat")
+        , Parser.map Settings (Parser.s "settings")
         ]
 
 
@@ -44,11 +44,11 @@ toPath route =
         About ->
             "/about"
 
-        Ollama ->
+        OpenAI ->
             "/chat"
 
-        Decide ->
-            "/decide"
+        Settings ->
+            "/settings"
 
         NotFound ->
             "/404"

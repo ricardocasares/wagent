@@ -9,10 +9,10 @@ import InteropPorts
 import Json.Decode
 import Json.Encode
 import Main
-import Ollama.Client
-import Ollama.Decision
-import Ollama.Models
+import OpenAI.Client
+import OpenAI.Models
 import ProgramTest
+import Settings
 import SimulatedEffect.Cmd
 import SimulatedEffect.Http
 import SimulatedEffect.Navigation
@@ -28,10 +28,10 @@ import WhatsApp.Client as Client
 suite : Test.Test
 suite =
     Test.describe "Main"
-        [ Test.test "boots by reading the theme and the model, and opening the database" <|
+        [ Test.test "boots by reading the theme, the model and the settings, and opening the database" <|
             \() ->
                 start flags
-                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "ReadLocalStorage", "OpenDatabase" ])
+                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "ReadLocalStorage", "ReadLocalStorage", "OpenDatabase" ])
         , Test.test "bad flags are a boot error, not placeholder values" <|
             \() ->
                 start (Json.Encode.object [ ( "scheme", Json.Encode.string "Light" ), ( "seed", Json.Encode.string "too short" ) ])
@@ -52,7 +52,7 @@ suite =
             \() ->
                 start flags
                     |> toElm "DatabaseOpenOk" [ ( "db", db ) ]
-                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "ReadLocalStorage", "OpenDatabase", "ReadDatabase" ])
+                    |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "ReadLocalStorage", "ReadLocalStorage", "ReadLocalStorage", "OpenDatabase", "ReadDatabase" ])
         , Test.test "a fresh database gets new device keys and a link button" <|
             \() ->
                 loaded
@@ -80,8 +80,8 @@ suite =
                             -- "WA\u{6}\u{3}" then a 3-byte length: base64 "V0EGAw"
                             >> Expect.equal [ "V0EGAw" ]
                         )
-        , Test.describe "Ollama" ollama
-        , Test.describe "Decisions" decisions
+        , Test.describe "OpenAI" openai
+        , Test.describe "Settings" configuring
         , Test.test "a socket the app didn't ask for is closed" <|
             \() ->
                 loaded
@@ -90,81 +90,69 @@ suite =
         ]
 
 
-ollama : List Test.Test
-ollama =
+openai : List Test.Test
+openai =
     [ Test.test "lists the server's chat models when the page opens" <|
         \() ->
             withModels
-                |> ProgramTest.ensureViewHas [ Selector.tag "option", Selector.text "qwen4:35b-a3b-nvfp4" ]
-                |> ProgramTest.expectViewHasNot [ Selector.tag "option", Selector.text "embeddinggemma" ]
+                |> ProgramTest.ensureViewHas [ Selector.tag "option", Selector.text "gpt-6.2-sol" ]
+                |> ProgramTest.expectViewHasNot [ Selector.tag "option", Selector.text "gpt-image-2" ]
     , Test.test "a picked model is saved" <|
         \() ->
             withSaved Nothing
-                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
-                |> ProgramTest.ensureViewHas [ Selector.text "Ask qwen4 anything." ]
-                |> ProgramTest.simulateDomEvent (Query.find [ Selector.tag "select" ]) ( "input", Json.Encode.object [ ( "target", Json.Encode.object [ ( "value", Json.Encode.string "gemma4" ) ] ) ] )
-                |> ProgramTest.ensureViewHas [ Selector.text "Ask gemma4 anything." ]
-                |> expectStored [ ( "ollapp.model", Just "gemma4" ) ]
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gpt-6.2-sol anything." ]
+                |> ProgramTest.simulateDomEvent (Query.find [ Selector.tag "select" ]) ( "input", Json.Encode.object [ ( "target", Json.Encode.object [ ( "value", Json.Encode.string "gpt-6-luna" ) ] ) ] )
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gpt-6-luna anything." ]
+                |> expectStored [ ( "ollapp.model", Just "gpt-6-luna" ) ]
     , Test.test "the saved model is selected again" <|
         \() ->
-            withSaved (Just "gemma4")
-                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
-                |> ProgramTest.ensureViewHas [ Selector.text "Ask gemma4 anything." ]
+            withSaved (Just "gpt-6-luna")
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gpt-6-luna anything." ]
                 |> expectStored []
     , Test.test "a saved model the server no longer has is forgotten" <|
         \() ->
-            withSaved (Just "llama3")
-                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
-                |> ProgramTest.ensureViewHas [ Selector.text "Ask qwen4 anything." ]
+            withSaved (Just "gpt-4o")
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gpt-6.2-sol anything." ]
                 |> expectStored [ ( "ollapp.model", Nothing ) ]
     , Test.test "the saved model outlives a server that can't be reached" <|
         \() ->
-            withSaved (Just "gemma4")
-                |> ProgramTest.simulateHttpResponse "GET" "/api/tags" Http.NetworkError_
+            withSaved (Just "gpt-6-luna")
+                |> ProgramTest.simulateHttpResponse "GET" "/v1/models" Http.NetworkError_
                 |> ProgramTest.clickButton "Retry"
-                |> ProgramTest.simulateHttpOk "GET" "/api/tags" twoModels
-                |> ProgramTest.ensureViewHas [ Selector.text "Ask gemma4 anything." ]
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" twoModels
+                |> ProgramTest.ensureViewHas [ Selector.text "Ask gpt-6-luna anything." ]
                 |> expectStored []
     , Test.test "an unreachable server can be retried" <|
         \() ->
             start flags
-                |> ProgramTest.clickLink "Ollama" "/chat"
-                |> ProgramTest.simulateHttpResponse "GET" "/api/tags" Http.NetworkError_
-                |> ProgramTest.ensureViewHas [ Selector.text "Couldn't reach Ollama. Is it running?" ]
+                |> ProgramTest.clickLink "OpenAI" "/chat"
+                |> ProgramTest.simulateHttpResponse "GET" "/v1/models" Http.NetworkError_
+                |> ProgramTest.ensureViewHas [ Selector.text "Couldn't reach the server." ]
                 |> ProgramTest.clickButton "Retry"
-                |> ProgramTest.simulateHttpOk "GET" "/api/tags" tags
-                |> ProgramTest.expectViewHas [ Selector.text "Ask qwen4:35b-a3b-nvfp4 anything." ]
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" tags
+                |> ProgramTest.expectViewHas [ Selector.text "Ask gpt-6.2-sol anything." ]
     , Test.test "sending a prompt streams the conversation, with thinking on and the WhatsApp tools" <|
         \() ->
             withModels
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm"
-                    (message "StreamOllama"
+                    (message "StreamOpenAI"
                         (Json.Decode.field "message"
-                            (Json.Decode.map5 (\t url think asked tools -> { tag = t, url = url, think = think, asked = asked, tools = tools })
+                            (Json.Decode.map5 (\t url effort asked tools -> { tag = t, url = url, effort = effort, asked = asked, tools = tools })
                                 (Json.Decode.field "tag" Json.Decode.string)
                                 (Json.Decode.field "url" Json.Decode.string)
-                                (Json.Decode.at [ "body", "think" ] Json.Decode.bool)
+                                (Json.Decode.at [ "body", "reasoning_effort" ] Json.Decode.string)
                                 (Json.Decode.at [ "body", "messages" ] (Json.Decode.list (Json.Decode.field "role" Json.Decode.string)))
                                 (Json.Decode.at [ "body", "tools" ] (Json.Decode.list (Json.Decode.at [ "function", "name" ] Json.Decode.string)))
                             )
                         )
                     )
                     (List.filterMap identity
-                        >> Expect.equal [ { tag = "Start", url = "/api/chat", think = True, asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
-                    )
-    , Test.test "a cloud model gets neither the WhatsApp tools nor the system prompt" <|
-        \() ->
-            start flags
-                |> ProgramTest.clickLink "Ollama" "/chat"
-                |> ProgramTest.simulateHttpOk "GET" "/api/tags" """{"models":[{"name":"gpt-oss:120b-cloud","remote_host":"https://ollama.com:443","size":384,"capabilities":["completion","tools"]}]}"""
-                |> ProgramTest.fillIn "" "Message" "Hi"
-                |> pressEnter
-                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
-                    (message "StreamOllama" (Json.Decode.at [ "message", "body" ] (Json.Decode.map (Json.Encode.encode 0) Json.Decode.value)))
-                    (List.filterMap identity
-                        >> Expect.equal [ """{"stream":true,"model":"gpt-oss:120b-cloud","messages":[{"role":"user","content":"Hi"}]}""" ]
+                        >> Expect.equal [ { tag = "Start", url = "/v1/chat/completions", effort = "medium", asked = [ "system", "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
                     )
     , Test.test "the reply shows as it arrives, then joins the conversation" <|
         \() ->
@@ -172,12 +160,12 @@ ollama =
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
                 |> streamEvent "Started" [ ( "controller", controller ) ]
-                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"","thinking":"A greeting."},"done":false}"""
+                |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"A greeting."},"finish_reason":null}]}"""
                 |> ProgramTest.ensureViewHas [ Selector.text "Thinking…" ]
-                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"Hello"},"done":false}"""
+                |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}"""
                 |> ProgramTest.ensureViewHas [ Selector.text "Hello▍" ]
-                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":" there."},"done":false}"""
-                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","eval_count":3}"""
+                |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":" there."},"finish_reason":null}]}"""
+                |> streamLine """data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"""
                 |> streamEvent "Ended" []
                 |> ProgramTest.ensureViewHas [ Selector.text "Hello there." ]
                 |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Send") ]
@@ -187,10 +175,10 @@ ollama =
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
                 |> streamEvent "Started" [ ( "controller", controller ) ]
-                |> streamLine """{"model":"qwen4","created_at":"2026-12-14T00:00:00Z","message":{"role":"assistant","content":"Hel"},"done":false}"""
+                |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"""
                 |> ProgramTest.clickButton "Stop"
                 |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
-                    (message "StreamOllama" (Json.Decode.at [ "message", "tag" ] Json.Decode.string))
+                    (message "StreamOpenAI" (Json.Decode.at [ "message", "tag" ] Json.Decode.string))
                     (List.filterMap identity >> Expect.equal [ "Start", "Abort" ])
                 |> streamEvent "Aborted" []
                 |> ProgramTest.expectViewHas [ Selector.text "Hel" ]
@@ -200,68 +188,90 @@ ollama =
                 |> ProgramTest.fillIn "" "Message" "Hi"
                 |> pressEnter
                 |> streamEvent "Started" [ ( "controller", controller ) ]
-                |> streamEvent "Failed" [ ( "status", Json.Encode.int 404 ), ( "error", Json.Encode.string """{"error":"model 'qwen4' not found"}""" ) ]
-                |> ProgramTest.expectViewHas [ Selector.text "HTTP 404: model 'qwen4' not found" ]
+                |> streamEvent "Failed" [ ( "status", Json.Encode.int 404 ), ( "error", Json.Encode.string """{"error":{"message":"unknown provider for model gpt-6.2-sol","type":"invalid_request_error"}}""" ) ]
+                |> ProgramTest.expectViewHas [ Selector.text "HTTP 404: unknown provider for model gpt-6.2-sol" ]
     ]
 
 
-decisions : List Test.Test
-decisions =
-    [ Test.test "opening the page asks Clef about the first sample only" <|
+configuring : List Test.Test
+configuring =
+    [ Test.test "saving keeps the key, without the spaces around it" <|
         \() ->
-            start flags
-                |> ProgramTest.clickLink "Decide" "/decide"
-                |> ProgramTest.expectHttpRequest "POST"
-                    "/v1/systemone"
-                    (.body
-                        >> Json.Decode.decodeString
-                            (Json.Decode.map3 (\model state questions -> ( model, String.left 32 state, questions ))
-                                (Json.Decode.field "model" Json.Decode.string)
-                                (Json.Decode.field "state" Json.Decode.string)
-                                (Json.Decode.field "questions" (Json.Decode.keyValuePairs Json.Decode.value |> Json.Decode.map (List.map Tuple.first)))
-                            )
-                        >> Expect.equal (Ok ( "clef", "From: dana@brightloop.example\nSu", [ "category", "priority", "needs_reply", "sentiment" ] ))
-                    )
-    , Test.test "an answer shows typed, then the next sample is asked" <|
+            onSettings
+                |> ProgramTest.fillIn "token" "API key" " secret "
+                |> ProgramTest.clickButton "Save"
+                |> expectStored [ ( "ollapp.settings", Just """{"token":"secret"}""" ) ]
+    , Test.test "nothing changes until it's saved" <|
         \() ->
-            start flags
-                |> ProgramTest.clickLink "Decide" "/decide"
-                |> ProgramTest.simulateHttpOk "POST" "/v1/systemone" triage
-                |> ProgramTest.ensureViewHas [ Selector.text "High · Technical Issue" ]
-                |> ProgramTest.ensureViewHas [ Selector.text "confidence 100%" ]
-                |> ProgramTest.ensureViewHas [ Selector.text "score 2.30 / 3" ]
-                |> ProgramTest.ensureViewHas [ Selector.text "p(yes) 28%" ]
-                |> ProgramTest.expectHttpRequest "POST"
-                    "/v1/systemone"
-                    (.body
-                        >> Json.Decode.decodeString (Json.Decode.field "state" Json.Decode.string)
-                        >> Result.map (String.contains "Guest post opportunity")
-                        >> Expect.equal (Ok True)
-                    )
-    , Test.test "a missing model stops the pass and says how to pull it" <|
+            onSettings
+                |> ProgramTest.fillIn "token" "API key" "secret"
+                |> ProgramTest.clickLink "OpenAI" "/chat"
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" tags
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> expectKeys [ Nothing ]
+    , Test.test "the page opened first waits for the saved settings" <|
         \() ->
-            start flags
-                |> ProgramTest.clickLink "Decide" "/decide"
-                |> ProgramTest.simulateHttpResponse "POST"
-                    "/v1/systemone"
-                    (Http.BadStatus_ { url = "/v1/systemone", statusCode = 404, statusText = "Not Found", headers = Dict.empty } """{"error":"model 'clef' not found"}""")
-                |> ProgramTest.ensureViewHas [ Selector.text "HTTP 404: model 'clef' not found. Pull it with “ollama pull clef”." ]
-                |> ProgramTest.expectHttpRequests "POST" "/v1/systemone" (List.length >> Expect.equal 0)
-    , Test.test "another scenario asks about its own samples" <|
+            startAt "/chat"
+                |> ProgramTest.ensureHttpRequests "GET" "/v1/models" (List.length >> Expect.equal 0)
+                |> stored (Just """{"token":"secret"}""")
+                |> ProgramTest.expectHttpRequestWasMade "GET" "/v1/models"
+    , Test.test "settings that don't decode are an error, and it asks without a key" <|
         \() ->
-            start flags
-                |> ProgramTest.clickLink "Decide" "/decide"
-                |> ProgramTest.simulateHttpResponse "POST"
-                    "/v1/systemone"
-                    (Http.BadStatus_ { url = "/v1/systemone", statusCode = 404, statusText = "Not Found", headers = Dict.empty } """{"error":"model 'clef' not found"}""")
-                |> ProgramTest.clickButton "Comment moderation"
-                |> ProgramTest.expectHttpRequest "POST"
-                    "/v1/systemone"
-                    (.body
-                        >> Json.Decode.decodeString (Json.Decode.field "questions" (Json.Decode.keyValuePairs Json.Decode.value |> Json.Decode.map (List.map Tuple.first)))
-                        >> Expect.equal (Ok [ "action", "sentiment", "spam", "attack" ])
-                    )
+            startAt "/chat"
+                |> stored (Just "nonsense")
+                |> ProgramTest.ensureViewHas [ Selector.attribute (Html.Attributes.attribute "role" "alert") ]
+                |> ProgramTest.expectHttpRequestWasMade "GET" "/v1/models"
+    , Test.test "chats go out with the key, also one saved next to a host" <|
+        \() ->
+            startAt "/chat"
+                |> stored (Just """{"host":"Cloud","token":"secret"}""")
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" tags
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> expectKeys [ Just "Bearer secret" ]
+    , Test.test "another key keeps the chat and lists the models again" <|
+        \() ->
+            replied
+                |> ProgramTest.clickLink "Settings" "/settings"
+                |> ProgramTest.fillIn "token" "API key" "secret"
+                |> ProgramTest.clickButton "Save"
+                |> ProgramTest.clickLink "OpenAI" "/chat"
+                |> ProgramTest.simulateHttpOk "GET" "/v1/models" tags
+                |> ProgramTest.expectViewHas [ Selector.text "Hello there" ]
     ]
+
+
+{-| The `Authorization` of each chat request.
+-}
+expectKeys : List (Maybe String) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> Expect.Expectation
+expectKeys expected =
+    ProgramTest.expectOutgoingPortValues "interopFromElm"
+        (message "StreamOpenAI" (Json.Decode.maybe (Json.Decode.at [ "message", "headers", "Authorization" ] Json.Decode.string)))
+        (List.filterMap identity >> Expect.equal expected)
+
+
+onSettings : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+onSettings =
+    start flags |> ProgramTest.clickLink "Settings" "/settings"
+
+
+{-| What localStorage has under the settings' key.
+-}
+stored : Maybe String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+stored value =
+    toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string "ollapp.settings" ), ( "value", Maybe.withDefault Json.Encode.null (Maybe.map Json.Encode.string value) ) ]
+
+
+{-| A chat with one answer in it.
+-}
+replied : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+replied =
+    withModels
+        |> ProgramTest.fillIn "" "Message" "Hi"
+        |> pressEnter
+        |> streamEvent "Started" [ ( "controller", controller ) ]
+        |> streamLine """data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}]}"""
 
 
 {-| In the composer, not while an input method is composing.
@@ -274,34 +284,27 @@ pressEnter =
         )
 
 
-{-| Clef's answers about the first email, in the documented response shape.
--}
-triage : String
-triage =
-    """{"model":"clef","answers":{"category":{"type":"choice","choice":"technical_issue","probabilities":{"technical_issue":0.998,"sales_inquiry":0.001,"newsletter_or_spam":0.0,"billing":0.001,"partnership":0.0},"confidence":0.997},"priority":{"type":"score","score":2.3,"legend":["low","medium","high","urgent"],"probabilities":{"0":0.09,"1":0.17,"2":0.1,"3":0.65},"confidence":0.41},"needs_reply":{"type":"noul","noul":0.28},"sentiment":{"type":"score","score":0.42,"legend":["upset","neutral","pleased"],"probabilities":{"0":0.6,"1":0.38,"2":0.02},"confidence":0.3}},"usage":{"input_tokens":212,"output_tokens":4}}"""
-
-
-{-| On the Ollama page, with one chat model and one embedding model listed.
+{-| On the OpenAI page, with one chat model and one image model listed.
 -}
 withModels : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 withModels =
     start flags
-        |> ProgramTest.clickLink "Ollama" "/chat"
-        |> ProgramTest.simulateHttpOk "GET" "/api/tags" tags
+        |> ProgramTest.clickLink "OpenAI" "/chat"
+        |> ProgramTest.simulateHttpOk "GET" "/v1/models" tags
 
 
-{-| On the Ollama page, with this model saved and the list still to come.
+{-| On the OpenAI page, with this model saved and the list still to come.
 -}
 withSaved : Maybe String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 withSaved name =
     start flags
         |> toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string "ollapp.model" ), ( "value", Maybe.withDefault Json.Encode.null (Maybe.map Json.Encode.string name) ) ]
-        |> ProgramTest.clickLink "Ollama" "/chat"
+        |> ProgramTest.clickLink "OpenAI" "/chat"
 
 
 twoModels : String
 twoModels =
-    """{"models":[{"name":"qwen4","size":1,"capabilities":["completion"]},{"name":"gemma4","size":1,"capabilities":["completion"]}]}"""
+    """{"object":"list","data":[{"id":"gpt-6-luna","object":"model","created":1790035200,"owned_by":"openai"},{"id":"gpt-6.2-sol","object":"model","created":1794942000,"owned_by":"openai"}]}"""
 
 
 {-| What went to localStorage: a key without a value is deleted.
@@ -315,7 +318,7 @@ expectStored expected =
 
 tags : String
 tags =
-    """{"models":[{"name":"qwen4:35b-a3b-nvfp4","size":35891786705,"capabilities":["completion","vision","tools","thinking"]},{"name":"embeddinggemma","size":621875417,"capabilities":["embedding"]}]}"""
+    """{"object":"list","data":[{"id":"gpt-image-2","object":"model","created":1704067200,"owned_by":"openai"},{"id":"gpt-6.2-sol","object":"model","created":1794942000,"owned_by":"openai"}]}"""
 
 
 controller : Json.Encode.Value
@@ -323,11 +326,11 @@ controller =
     Json.Encode.string "AbortController"
 
 
-{-| An event of the first reply's stream (id "1"), from `src/ollama.ts`.
+{-| An event of the first reply's stream (id "1"), from `src/openai.ts`.
 -}
 streamEvent : String -> List ( String, Json.Encode.Value ) -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 streamEvent name fields =
-    toElm "OllamaEvent"
+    toElm "OpenAIEvent"
         [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string "1" ) :: fields) ) ]
 
 
@@ -341,7 +344,17 @@ streamLine line =
 
 
 start : Json.Encode.Value -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
-start appFlags =
+start =
+    startOn "/"
+
+
+startAt : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+startAt path =
+    startOn path flags
+
+
+startOn : String -> Json.Encode.Value -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+startOn path appFlags =
     ProgramTest.createApplication
         { init = Main.init Client.whatsApp
         , update = Main.update
@@ -349,7 +362,7 @@ start appFlags =
         , onUrlRequest = Main.ClickedLink
         , onUrlChange = Main.UrlChanged
         }
-        |> ProgramTest.withBaseUrl "http://localhost:5173/"
+        |> ProgramTest.withBaseUrl ("http://localhost:5173" ++ path)
         |> ProgramTest.withSimulatedEffects simulateEffects
         |> ProgramTest.withSimulatedSubscriptions (\_ -> SimulatedEffect.Ports.subscribe "interopToElm" Json.Decode.value Main.fromJs)
         |> ProgramTest.start appFlags
@@ -382,13 +395,13 @@ simulateEffects effect =
         Main.ReadFile _ ->
             SimulatedEffect.Cmd.none
 
-        Main.ListOllamaModels ->
+        Main.ListOpenAIModels settings ->
             SimulatedEffect.Http.get
-                { url = "/api/tags"
-                , expect = SimulatedEffect.Http.expectStringResponse Main.GotOllamaModels (Ollama.Client.fromResponse Ollama.Models.decoder)
+                { url = (Settings.config settings).url ++ "/v1/models"
+                , expect = SimulatedEffect.Http.expectStringResponse (Main.GotOpenAIModels settings) (OpenAI.Client.fromResponse OpenAI.Models.decoder)
                 }
 
-        Main.SelectAttachments _ ->
+        Main.SelectAttachments ->
             SimulatedEffect.Cmd.none
 
         Main.ReadAttachments _ ->
@@ -408,17 +421,6 @@ simulateEffects effect =
 
         Main.Focus _ ->
             SimulatedEffect.Cmd.none
-
-        Main.Decide { pass, index, request } ->
-            SimulatedEffect.Http.post
-                { url = "/v1/systemone"
-                , body = SimulatedEffect.Http.jsonBody (Ollama.Decision.encode request)
-                , expect =
-                    SimulatedEffect.Http.expectStringResponse (Main.Decided pass index)
-                        (Ollama.Client.fromResponse (Ollama.Decision.decoder request.questions)
-                            >> Result.map (\response -> { response = response, ms = 100 + 10 * index })
-                        )
-                }
 
         Main.Speak _ ->
             SimulatedEffect.Cmd.none

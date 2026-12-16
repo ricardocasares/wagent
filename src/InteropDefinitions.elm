@@ -3,7 +3,7 @@ module InteropDefinitions exposing (Decoded, Flags, FromElm(..), ToElm(..), inte
 import Base64
 import Bytes
 import Json.Decode
-import Ollama.Stream
+import OpenAI.Stream
 import Theme
 import Time
 import TsJson.Decode as TsDecode
@@ -36,15 +36,15 @@ type FromElm
     | OpenDatabase { name : String }
     | ReadDatabase Json.Decode.Value
     | WriteDatabase { db : Json.Decode.Value, entries : List { key : String, value : Maybe String } }
-    | StreamOllama Json.Decode.Value -- an `Ollama.Stream` message, for `ollama` in src/ollama.ts
+    | StreamOpenAI Json.Decode.Value -- an `OpenAI.Stream` message, for `openai` in src/openai.ts
     | DecodeMedia { key : String, video : Bool, data : Bytes.Bytes }
-    | EncodeVoice { id : Int, pcm : Bytes.Bytes } -- 16-bit, mono, 24 kHz, as `Ollama.Speech` gives it
+    | EncodeVoice { id : Int, pcm : Bytes.Bytes } -- 16-bit, mono, 24 kHz, as `OpenAI.Speech` gives it
 
 
 fromElm : TsEncode.Encoder FromElm
 fromElm =
     TsEncode.union
-        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vOllama vDecode vVoice value ->
+        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vOpenAI vDecode vVoice value ->
             case value of
                 ReadLocalStorage key ->
                     vRead key
@@ -70,8 +70,8 @@ fromElm =
                 WriteDatabase request ->
                     vWriteDb request
 
-                StreamOllama message ->
-                    vOllama message
+                StreamOpenAI message ->
+                    vOpenAI message
 
                 DecodeMedia file ->
                     vDecode file
@@ -115,7 +115,7 @@ fromElm =
                     )
                 ]
             )
-        |> TsEncode.variantTagged "StreamOllama"
+        |> TsEncode.variantTagged "StreamOpenAI"
             (TsEncode.object [ TsEncode.required "message" identity TsEncode.value ])
         |> TsEncode.variantTagged "DecodeMedia"
             (TsEncode.object
@@ -157,7 +157,7 @@ type ToElm
     | DatabaseReadErr { error : String }
     | DatabaseWriteOk
     | DatabaseWriteErr { error : String }
-    | OllamaEvent Ollama.Stream.Event
+    | OpenAIEvent OpenAI.Stream.Event
     | MediaDecodeOk { key : String, media : Decoded }
     | MediaDecodeErr { key : String, error : String }
     | VoiceEncodeOk { id : Int, packets : List Bytes.Bytes, waveform : Bytes.Bytes } -- Opus, 20 ms each
@@ -217,14 +217,14 @@ toElm =
         , ( "DatabaseReadErr", TsDecode.map (\error -> DatabaseReadErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "DatabaseWriteOk", TsDecode.succeed DatabaseWriteOk )
         , ( "DatabaseWriteErr", TsDecode.map (\error -> DatabaseWriteErr { error = error }) (TsDecode.field "error" TsDecode.string) )
-        , ( "OllamaEvent"
+        , ( "OpenAIEvent"
           , TsDecode.field "event" TsDecode.value
                 |> TsDecode.andThen
                     (TsDecode.andThenInit
                         (\event ->
-                            case Json.Decode.decodeValue Ollama.Stream.decoder event of
+                            case Json.Decode.decodeValue OpenAI.Stream.decoder event of
                                 Ok decoded ->
-                                    TsDecode.succeed (OllamaEvent decoded)
+                                    TsDecode.succeed (OpenAIEvent decoded)
 
                                 Err error ->
                                     TsDecode.fail (Json.Decode.errorToString error)

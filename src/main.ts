@@ -1,6 +1,6 @@
 import { Elm } from "./Main.elm";
 import type { JsonValue } from "./Main.elm";
-import { ollama, type OllamaIn } from "./ollama.ts";
+import { openai, type OpenAIIn } from "./openai.ts";
 
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const colorScheme = (prefersDark: boolean) => (prefersDark ? "Dark" : "Light");
@@ -35,9 +35,9 @@ darkQuery.addEventListener("change", (event) => {
 
 app.ports.interopFromElm.subscribe(async (msg) => {
   switch (msg.tag) {
-    case "StreamOllama": {
-      // Built by `Ollama.Stream`, whose shape `OllamaIn` mirrors.
-      void ollama(msg.data.message as OllamaIn, (event) => app.ports.interopToElm.send({ tag: "OllamaEvent", event }));
+    case "StreamOpenAI": {
+      // Built by `OpenAI.Stream`, whose shape `OpenAIIn` mirrors.
+      void openai(msg.data.message as OpenAIIn, (event) => app.ports.interopToElm.send({ tag: "OpenAIEvent", event }));
       break;
     }
 

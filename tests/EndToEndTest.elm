@@ -24,11 +24,12 @@ import Json.Decode
 import Json.Encode
 import Main
 import Ogg
-import Ollama.Client
-import Ollama.Models
-import Ollama.Speech
+import OpenAI.Client
+import OpenAI.Models
+import OpenAI.Speech
 import ProgramTest
 import Protobuf.Encode
+import Settings
 import SimulatedEffect.Cmd
 import SimulatedEffect.Http
 import SimulatedEffect.Navigation
@@ -855,7 +856,7 @@ tools =
                 linked
                     |> contactSends "hola!"
                     |> asking "?"
-                    |> replies "1" """{"role":"assistant","content":"","tool_calls":[{"function":{"name":"send_message","arguments":{"chat":"Ana","text":"one"}}},{"function":{"name":"send_message","arguments":{"chat":"+1 (555) 000-9999","text":"two"}}}]}"""
+                    |> callsAll "1" [ ( "send_message", """{"chat":"Ana","text":"one"}""" ), ( "send_message", """{"chat":"+1 (555) 000-9999","text":"two"}""" ) ]
                     |> clickButton "Send message"
                     |> Expect.all
                         [ expectView [ Selector.text "Send this to +15550009999?" ]
@@ -881,15 +882,7 @@ tools =
                     , \() -> to "ana" |> expectView [ Selector.text "Send this to Ana?" ]
                     ]
                     ()
-        , Test.test "once messages were looked up, the conversation can't move to a cloud model" <|
-            \() ->
-                linked
-                    |> contactSends "hola!"
-                    |> asking "?"
-                    |> calls "1" "list_chats" "{}"
-                    |> answers "2" "hola!"
-                    |> expectView [ Selector.tag "option", Selector.disabled True, Selector.text "gpt-oss:120b-cloud (cloud: needs a new chat)" ]
-        , Test.test "attached files are listed to the model by number, and pictures shown to one that sees" <|
+        , Test.test "attached files are listed to the model by number, and pictures shown to it" <|
             \() ->
                 linked
                     |> contactSends "hola!"
@@ -962,23 +955,6 @@ tools =
                         , sends "0" >> errors >> Expect.equal [ "There is no attached file number 0: the user attached 2." ]
                         , answers "2" "ok" >> clickButton "New chat" >> prompts "three" >> calls "3" "send_message" """{"chat":"Ana","files":[1]}""" >> errors >> Expect.equal [ "There is no attached file number 1: the user attached 0." ]
                         ]
-        , Test.test "any file can be attached for a model that can send it, only pictures for another" <|
-            \() ->
-                [ [ sharp ], [ { sharp | remote = True } ] ]
-                    |> List.map
-                        (\models ->
-                            linked
-                                |> askingAmong models "hi"
-                                |> clickButton
-                                    (if List.any .remote models then
-                                        "Attach images"
-
-                                     else
-                                        "Attach files"
-                                    )
-                                |> (\run -> ProgramTest.getOutgoingPortValues "select" run.test |> Result.withDefault [] |> List.map (Json.Encode.encode 0))
-                        )
-                    |> Expect.equal [ [ "[]" ], [ """["image/*"]""" ] ]
         , Test.test "a voice message is spoken, can be heard first, and goes out as one once approved" <|
             \() ->
                 let
@@ -990,7 +966,7 @@ tools =
                 in
                 Expect.all
                     [ \() -> recording |> expectView [ Selector.text "Recording the voice message…" ]
-                    , \() -> recording |> toSpeak |> Expect.equal [ """{"model":"phonon","input":"On my way","response_format":"pcm"}""" ]
+                    , \() -> recording |> toSpeak |> Expect.equal [ """{"model":"gpt-4o-mini-tts","input":"On my way","voice":"alloy","response_format":"pcm"}""" ]
                     , \() -> heard |> expectView [ Selector.tag "audio" ]
                     , \() -> heard |> expectView [ Selector.text "“On my way”" ]
                     , \() -> heard |> anaGot |> Expect.equal []
@@ -1015,8 +991,8 @@ tools =
                         linked |> contactSends "hola!" |> dictates [ sharp, voice ]
                 in
                 Expect.all
-                    [ \() -> linked |> contactSends "hola!" |> dictates [ sharp, { voice | remote = True } ] |> errors |> Expect.equal [ "Not sent: there is no speech model on the user's Ollama. They could install one, such as phonon:multilingual." ]
-                    , \() -> recording |> spoke (Err (Ollama.Client.BadStatus { status = 400, message = "no speakable text" })) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: HTTP 400: no speakable text" ]
+                    [ \() -> linked |> contactSends "hola!" |> dictates [ sharp ] |> errors |> Expect.equal [ "Not sent: the user's server has no speech model." ]
+                    , \() -> recording |> spoke (Err (OpenAI.Client.BadStatus { status = 400, message = "no speakable text" })) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: HTTP 400: no speakable text" ]
                     , \() -> recording |> speaks |> (\run -> toElm "VoiceEncodeErr" [ ( "id", Json.Encode.int (speaking run) ), ( "error", Json.Encode.string "no Opus" ) ] run) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: the browser can't encode it: no Opus" ]
                     , \() -> recording |> speaks |> records [] |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: the speech model made no sound." ]
                     , \() -> linked |> contactSends "hola!" |> askingWith [ song ] [ sharp, voice ] "?" |> calls "1" "send_message" """{"chat":"Ana","text":"hi","voice":true,"files":[1]}""" |> errors |> Expect.equal [ "A voice message can't bring files. Send them in a message of their own, without voice." ]
@@ -1051,7 +1027,7 @@ tools =
                 in
                 List.map found [ "photo", "audio", "any", "video" ]
                     |> Expect.equal [ 1, 1, 2, 0 ]
-        , Test.test "a photo is downloaded and goes to a model that sees" <|
+        , Test.test "a photo is downloaded and goes to the model" <|
             \() ->
                 opening [ sharp ] Message.Image
                     |> Expect.all
@@ -1059,40 +1035,33 @@ tools =
                         , pictures >> Expect.equal [ Base64.fromBytes picture ]
                         , expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "What the model saw") ]
                         ]
-        , Test.test "a model that can't see hears so, and gets no picture" <|
+        , Test.test "an audio is decoded, and transcribed by the model that listens" <|
             \() ->
-                opening [ { sharp | capabilities = [ Ollama.Models.Completion, Ollama.Models.Tools ] } ] Message.Image
-                    |> Expect.all
-                        [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"note":"You can't see pictures. The user could pick a model with vision."}""" ]
-                        , pictures >> Expect.equal []
-                        ]
-        , Test.test "an audio is decoded, and transcribed by the local model that listens, never a cloud one" <|
-            \() ->
-                opening [ sharp, { ears | name = "cloud", remote = True }, ears ] Message.Audio
+                opening [ sharp, ears ] Message.Audio
                     |> Expect.all
                         [ expectView [ Selector.text "Opening the file…" ]
                         , toDecode >> Expect.equal [ ( False, Base64.fromBytes picture ) ]
                         , decodes { seconds = 4.2, frames = [], audio = Just "UklGRg==" }
                             >> Expect.all
                                 [ expectView [ Selector.text "Listening…" ]
-                                , toTranscribe >> List.map (List.drop 1) >> Expect.equal [ [ "gemma4", "UklGRg==" ] ]
+                                , toTranscribe >> List.map (List.drop 1) >> Expect.equal [ [ "gpt-4o-transcribe", "UklGRg==" ] ]
                                 , transcribes (Ok "see you at 8:40")
                                     >> Expect.all
                                         [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"seconds":4,"transcript":"see you at 8:40"}""" ]
                                         , expectView [ Selector.text "“see you at 8:40”" ]
                                         ]
-                                , transcribes (Err Ollama.Client.Timeout)
+                                , transcribes (Err OpenAI.Client.Timeout)
                                     >> notes
                                     >> Expect.equal [ "Its sound couldn't be transcribed: The request timed out." ]
                                 ]
                         ]
-        , Test.test "without a local model that listens, the model hears what is missing" <|
+        , Test.test "without a model that listens, the model hears what is missing" <|
             \() ->
-                opening [ sharp, { ears | remote = True } ] Message.Audio
+                opening [ sharp ] Message.Audio
                     |> decodes { seconds = 4, frames = [], audio = Just "UklGRg==" }
                     |> Expect.all
                         [ toTranscribe >> Expect.equal []
-                        , notes >> Expect.equal [ "Its sound couldn't be transcribed: none of the user's local models can listen. They could install one that takes audio, such as gemma4." ]
+                        , notes >> Expect.equal [ "Its sound couldn't be transcribed: the user's server has no model that transcribes." ]
                         ]
         , Test.test "a video becomes stills and a transcript" <|
             \() ->
@@ -1161,9 +1130,9 @@ report =
     { name = "report.pdf", mimetype = "application/pdf", content = picture }
 
 
-voice : Ollama.Models.Model
+voice : OpenAI.Models.Model
 voice =
-    { name = "phonon", size = 1, capabilities = [ Ollama.Models.Speech ], remote = False }
+    { name = "gpt-4o-mini-tts", kind = OpenAI.Models.Speech }
 
 
 attaches : List Tools.Attached -> Run -> Run
@@ -1171,7 +1140,7 @@ attaches files run =
     { run | test = ProgramTest.update (Main.LoadedAttachments files) run.test }
 
 
-askingWith : List Tools.Attached -> List Ollama.Models.Model -> String -> Run -> Run
+askingWith : List Tools.Attached -> List OpenAI.Models.Model -> String -> Run -> Run
 askingWith files models prompt =
     attaches files >> askingAmong models prompt
 
@@ -1196,7 +1165,7 @@ anaGot run =
 
 {-| The model wants to say "On my way" to Ana.
 -}
-dictates : List Ollama.Models.Model -> Run -> Run
+dictates : List OpenAI.Models.Model -> Run -> Run
 dictates models =
     askingAmong models "Tell Ana I'm on my way, in a voice message"
         >> calls "1" "send_message" """{"chat":"Ana","text":"On my way","voice":true}"""
@@ -1207,7 +1176,7 @@ speaks =
     spoke (Ok picture)
 
 
-spoke : Result Ollama.Client.Error Bytes.Bytes -> Run -> Run
+spoke : Result OpenAI.Client.Error Bytes.Bytes -> Run -> Run
 spoke result run =
     { run | test = ProgramTest.update (Main.Spoke (speaking run) result) run.test } |> pump
 
@@ -1241,16 +1210,14 @@ toSpeak run =
         |> List.map (Json.Encode.encode 0)
 
 
-{-| A local model that sees but can't listen.
--}
-sharp : Ollama.Models.Model
+sharp : OpenAI.Models.Model
 sharp =
-    { name = "qwen4", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Vision, Ollama.Models.Tools ], remote = False }
+    { name = "gpt-6.2-sol", kind = OpenAI.Models.Chat }
 
 
-ears : Ollama.Models.Model
+ears : OpenAI.Models.Model
 ears =
-    { name = "gemma4", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Audio ], remote = False }
+    { name = "gpt-4o-transcribe", kind = OpenAI.Models.Transcription }
 
 
 attached : Message.Kind -> { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String }
@@ -1260,12 +1227,12 @@ attached kind =
 
 {-| Ana sent a file, and the model found it and opens it.
 -}
-opening : List Ollama.Models.Model -> Message.Kind -> Run
+opening : List OpenAI.Models.Model -> Message.Kind -> Run
 opening models kind =
     linked |> contactSendsMedia (attached kind) |> opens models
 
 
-opens : List Ollama.Models.Model -> Run -> Run
+opens : List OpenAI.Models.Model -> Run -> Run
 opens models run =
     let
         reading =
@@ -1287,7 +1254,7 @@ decodes media run =
             ]
 
 
-transcribes : Result Ollama.Client.Error String -> Run -> Run
+transcribes : Result OpenAI.Client.Error String -> Run -> Run
 transcribes result run =
     { run | test = ProgramTest.update (Main.Transcribed (decoding run) result) run.test } |> pump
 
@@ -1345,7 +1312,7 @@ notes =
     asked >> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "note" Json.Decode.string) >> Result.toMaybe)
 
 
-{-| The images that go with what tools returned, in the latest request.
+{-| The images in the latest request.
 -}
 pictures : Run -> List String
 pictures run =
@@ -1354,13 +1321,14 @@ pictures run =
         |> List.filterMap
             (Json.Decode.decodeValue
                 (Json.Decode.at [ "data", "message", "body", "messages" ]
-                    (Json.Decode.list (Json.Decode.oneOf [ Json.Decode.field "images" (Json.Decode.list Json.Decode.string), Json.Decode.succeed [] ]))
+                    (Json.Decode.list (Json.Decode.oneOf [ Json.Decode.field "content" (Json.Decode.list (Json.Decode.maybe (Json.Decode.at [ "image_url", "url" ] Json.Decode.string))), Json.Decode.succeed [] ]))
                 )
                 >> Result.toMaybe
             )
         |> List.head
         |> Maybe.withDefault []
         |> List.concat
+        |> List.filterMap (Maybe.map (String.replace "data:image/png;base64," ""))
 
 
 {-| Ana wrote, and the model has a message for her.
@@ -1485,23 +1453,20 @@ secrets run =
     FakeWhatsApp.polls FakeWhatsApp.anaJid run.world.server |> List.filterMap .secret
 
 
-{-| On the Ollama page, with a local and a cloud model, the prompt sent.
+{-| On the OpenAI page, with a chat model, the prompt sent.
 -}
 asking : String -> Run -> Run
 asking =
-    askingAmong
-        [ { name = "qwen4", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Tools ], remote = False }
-        , { name = "gpt-oss:120b-cloud", size = 1, capabilities = [ Ollama.Models.Completion, Ollama.Models.Tools ], remote = True }
-        ]
+    askingAmong [ sharp ]
 
 
-askingAmong : List Ollama.Models.Model -> String -> Run -> Run
+askingAmong : List OpenAI.Models.Model -> String -> Run -> Run
 askingAmong models prompt run =
     { run
         | test =
             run.test
-                |> ProgramTest.clickLink "Ollama" "/chat"
-                |> ProgramTest.update (Main.GotOllamaModels (Ok models))
+                |> ProgramTest.clickLink "OpenAI" "/chat"
+                |> ProgramTest.update (Main.GotOpenAIModels Settings.default (Ok models))
     }
         |> prompts prompt
 
@@ -1521,26 +1486,50 @@ prompts prompt run =
 -}
 calls : String -> String -> String -> Run -> Run
 calls id name arguments =
-    replies id ("""{"role":"assistant","content":"","tool_calls":[{"function":{"name":\"""" ++ name ++ """","arguments":""" ++ arguments ++ "}}]}")
+    callsAll id [ ( name, arguments ) ]
+
+
+callsAll : String -> List ( String, String ) -> Run -> Run
+callsAll id made =
+    replies id
+        "tool_calls"
+        [ ( "tool_calls"
+          , made
+                |> List.indexedMap
+                    (\index ( name, arguments ) ->
+                        Json.Encode.object
+                            [ ( "index", Json.Encode.int index )
+                            , ( "id", Json.Encode.string ("call_" ++ id ++ "_" ++ String.fromInt index) )
+                            , ( "type", Json.Encode.string "function" )
+                            , ( "function", Json.Encode.object [ ( "name", Json.Encode.string name ), ( "arguments", Json.Encode.string arguments ) ] )
+                            ]
+                    )
+                |> Json.Encode.list identity
+          )
+        ]
 
 
 answers : String -> String -> Run -> Run
 answers id text =
-    replies id ("""{"role":"assistant","content":\"""" ++ text ++ "\"}")
+    replies id "stop" [ ( "content", Json.Encode.string text ) ]
 
 
-replies : String -> String -> Run -> Run
-replies id reply =
+replies : String -> String -> List ( String, Json.Encode.Value ) -> Run -> Run
+replies id reason delta =
     let
         event name fields =
-            toElm "OllamaEvent" [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string id ) :: fields) ) ]
+            toElm "OpenAIEvent" [ ( "event", Json.Encode.object (( "tag", Json.Encode.string name ) :: ( "id", Json.Encode.string id ) :: fields) ) ]
 
-        line json =
-            event "Line" [ ( "line", Json.Encode.string json ) ]
+        line data =
+            event "Line" [ ( "line", Json.Encode.string ("data: " ++ data) ) ]
+
+        choice fields finished =
+            line (Json.Encode.encode 0 (Json.Encode.object [ ( "choices", Json.Encode.list Json.Encode.object [ [ ( "index", Json.Encode.int 0 ), ( "delta", Json.Encode.object fields ), ( "finish_reason", finished ) ] ] ) ]))
     in
     event "Started" [ ( "controller", Json.Encode.string "AbortController" ) ]
-        >> line ("""{"message":""" ++ reply ++ ""","done":false}""")
-        >> line """{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}"""
+        >> choice (( "role", Json.Encode.string "assistant" ) :: delta) Json.Encode.null
+        >> choice [] (Json.Encode.string reason)
+        >> line "[DONE]"
         >> event "Ended" []
         >> pump
 
@@ -1574,7 +1563,7 @@ roles =
     asked >> List.map Tuple.first
 
 
-{-| The role and content of the messages in the latest request to Ollama.
+{-| The role and content of the messages in the latest request to OpenAI.
 -}
 asked : Run -> List ( String, String )
 asked run =
@@ -1583,12 +1572,19 @@ asked run =
         |> List.filterMap
             (Json.Decode.decodeValue
                 (Json.Decode.at [ "data", "message", "body", "messages" ]
-                    (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "role" Json.Decode.string) (Json.Decode.field "content" Json.Decode.string)))
+                    (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "role" Json.Decode.string) (Json.Decode.field "content" textOf)))
                 )
                 >> Result.toMaybe
             )
         |> List.head
         |> Maybe.withDefault []
+
+
+{-| With images, the content is in parts, the text first.
+-}
+textOf : Json.Decode.Decoder String
+textOf =
+    Json.Decode.oneOf [ Json.Decode.string, Json.Decode.index 0 (Json.Decode.field "text" Json.Decode.string) ]
 
 
 chatting : Test.Test
@@ -1675,7 +1671,7 @@ chatting =
                         linked
                             |> contactSends "one"
                             |> openChat "Ana"
-                            |> follow "Ollama" "/chat"
+                            |> follow "OpenAI" "/chat"
                             |> contactSends "two"
                 in
                 away
@@ -2454,11 +2450,11 @@ simulateEffects effect =
         Main.ReadFile _ ->
             SimulatedEffect.Cmd.none
 
-        Main.ListOllamaModels ->
+        Main.ListOpenAIModels _ ->
             SimulatedEffect.Cmd.none
 
-        Main.SelectAttachments types ->
-            SimulatedEffect.Ports.send "select" (Json.Encode.list Json.Encode.string types)
+        Main.SelectAttachments ->
+            SimulatedEffect.Cmd.none
 
         Main.ReadAttachments _ ->
             SimulatedEffect.Cmd.none
@@ -2478,11 +2474,8 @@ simulateEffects effect =
         Main.Focus _ ->
             SimulatedEffect.Cmd.none
 
-        Main.Decide _ ->
-            SimulatedEffect.Cmd.none
-
         Main.Speak { id, request } ->
-            SimulatedEffect.Ports.send "speak" (Json.Encode.list identity [ Json.Encode.int id, Ollama.Speech.encode request ])
+            SimulatedEffect.Ports.send "speak" (Json.Encode.list identity [ Json.Encode.int id, OpenAI.Speech.encode request ])
 
         Main.Transcribe { key, request } ->
             SimulatedEffect.Ports.send "transcribe" (Json.Encode.list Json.Encode.string [ key, request.model, Base64.fromBytes request.audio ])

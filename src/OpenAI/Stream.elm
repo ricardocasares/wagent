@@ -1,16 +1,16 @@
-module Ollama.Stream exposing (Event(..), abort, decoder, start)
+module OpenAI.Stream exposing (Event(..), abort, decoder, start)
 
-{-| Streamed responses (NDJSON) over a port. elm/http only hands Elm a whole
-body, so `src/ollama.ts` does the `fetch`, splits the body into lines and
+{-| Streamed responses (server-sent events) over a port. elm/http only hands Elm a whole
+body, so `src/openai.ts` does the `fetch`, splits the body into lines and
 sends each one back; this module is the Elm half of that protocol.
 
 Both halves take the port from the app, so they work with any port setup:
 
     -- Elm: `send` is any `Json.Encode.Value -> cmd`, e.g. an outgoing port
-    Stream.start send Client.local { id = "1", path = "/api/chat", body = body }
+    Stream.start send config { id = "1", path = "/v1/chat/completions", body = body }
 
     // TS: hand each message to the wrapper with the port's `send`
-    app.ports.ollamaOut.subscribe((msg) => ollama(msg, app.ports.ollamaIn.send));
+    app.ports.openaiOut.subscribe((msg) => openai(msg, app.ports.openaiIn.send));
 
 Every `Start` gets `Started` (with the `AbortController`, kept in Elm as an
 opaque value), then `Line`s, then exactly one of `Ended`, `Aborted` or
@@ -20,15 +20,15 @@ opaque value), then `Line`s, then exactly one of `Ended`, `Aborted` or
 `Failed` (as a `NetworkError`) for its `id`: drop the stream on its first
 `Ended`, `Aborted` or `Failed`, and ignore anything else for that `id`.
 
-A line may itself be an error (`{"error": "…"}`): decoding lines is
-up to the endpoint module (`Ollama.Chat`), as is noticing a stream that ended
-without `"done": true`.
+Lines are those of the event stream (`data: …`): decoding them is up to the
+endpoint module (`OpenAI.Chat`), as is noticing an error among them, or a stream
+that ended before its reply did.
 
 -}
 
 import Json.Decode as Decode
 import Json.Encode as Encode
-import Ollama.Client as Client
+import OpenAI.Client as Client
 
 
 type Event

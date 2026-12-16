@@ -3,7 +3,7 @@ module WhatsApp.Tools exposing
     , describe, proposer, sent, heard
     )
 
-{-| What a model may do in the user's WhatsApp, as Ollama tools. It reads what
+{-| What a model may do in the user's WhatsApp, as tools for OpenAI's models. It reads what
 this device has, without marking anything as read. It can't send or create: it
 proposes a message or a group, which goes out only if the user says so.
 
@@ -16,7 +16,7 @@ import Bytes
 import Dict
 import Json.Decode as Decode
 import Json.Encode as Encode
-import Ollama.Chat
+import OpenAI.Chat
 import Set
 import Time
 import WhatsApp.Chat as Chat
@@ -48,7 +48,7 @@ system clock =
         ]
 
 
-all : List Ollama.Chat.Tool
+all : List OpenAI.Chat.Tool
 all =
     [ { name = "list_chats"
       , description = "List the user's WhatsApp chats, the most recently active first, each with its latest message and how many are unread. The first chat's latest message is the last message on the user's WhatsApp."
@@ -201,11 +201,11 @@ type alias Attached =
     { name : String, mimetype : String, content : Bytes.Bytes }
 
 
-parse : Ollama.Chat.Call -> Result String Query
+parse : OpenAI.Chat.Call -> Result String Query
 parse call =
     let
         arguments decoder =
-            Decode.decodeValue decoder call.arguments |> Result.mapError Decode.errorToString
+            Decode.decodeString decoder call.arguments |> Result.mapError Decode.errorToString
 
         limit default most =
             argument "limit" Decode.int |> Decode.map (Maybe.withDefault default >> clamp 1 most)
@@ -382,7 +382,7 @@ moment =
 
 {-| A call in the user's words.
 -}
-describe : Ollama.Chat.Call -> String
+describe : OpenAI.Chat.Call -> String
 describe call =
     case parse call of
         Ok (ListChats { unread, senders }) ->
@@ -438,7 +438,7 @@ describe call =
 pass on when the call was wrong or there is no WhatsApp to use (`Err` says
 why). `files` are those the user attached, the first of which is number 1.
 -}
-run : When.Clock -> List Attached -> Result String Client.Client -> Ollama.Chat.Call -> Outcome
+run : When.Clock -> List Attached -> Result String Client.Client -> OpenAI.Chat.Call -> Outcome
 run clock files source call =
     let
         numbered number =

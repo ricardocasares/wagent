@@ -1,8 +1,8 @@
 import type { JsonValue } from "./Main.elm";
 
-// The TS half of `Ollama.Stream`: streams an NDJSON response back to Elm line by line,
+// The TS half of `OpenAI.Stream`: streams a response (server-sent events) back to Elm line by line,
 // since elm/http only hands Elm a whole body. Wire it to any pair of ports:
-//   app.ports.ollamaOut.subscribe((msg) => ollama(msg, app.ports.ollamaIn.send));
+//   app.ports.openaiOut.subscribe((msg) => openai(msg, app.ports.openaiIn.send));
 //
 // Each `Start` gets `Started` (with its `AbortController`, which Elm keeps as an opaque value),
 // then a `Line` per non-empty line, then exactly one of `Ended`, `Aborted` or `Failed`.
@@ -12,18 +12,18 @@ import type { JsonValue } from "./Main.elm";
 // Aborting a stream that already ended does nothing. An `Abort` whose `controller` is not an
 // `AbortController` stops nothing and gets `Failed` (`status: null`) for its `id`.
 
-export type OllamaIn =
+export type OpenAIIn =
   | { tag: "Start"; id: string; url: string; headers: Record<string, string>; body: JsonValue }
   | { tag: "Abort"; id: string; controller: JsonValue };
 
-export type OllamaOut =
+export type OpenAIOut =
   | { tag: "Started"; id: string; controller: JsonValue }
   | { tag: "Line"; id: string; line: string }
   | { tag: "Ended"; id: string }
   | { tag: "Aborted"; id: string }
   | { tag: "Failed"; id: string; status: number | null; error: string };
 
-export async function ollama(msg: OllamaIn, send: (msg: OllamaOut) => void): Promise<void> {
+export async function openai(msg: OpenAIIn, send: (msg: OpenAIOut) => void): Promise<void> {
   switch (msg.tag) {
     case "Start": {
       const controller = new AbortController();

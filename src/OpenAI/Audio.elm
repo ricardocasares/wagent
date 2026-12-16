@@ -1,26 +1,22 @@
-module Ollama.Audio exposing (Request, decoder, fields, transcribe)
+module OpenAI.Audio exposing (Request, decoder, fields, transcribe)
 
-{-| Speech to text through the OpenAI-compatible `POST /v1/audio/transcriptions`,
-for models that accept audio input (`gemma4:e2b`, …).
+{-| Speech to text through `POST /v1/audio/transcriptions`, for transcription
+models (`gpt-4o-transcribe`, `whisper-1`, …).
 
 Only the `json` response format is used: `text` carries the same transcript
-without the wrapper, and `verbose_json` adds segments whose shape the docs
-don't pin down. Streaming (server-sent `transcript.text.delta` events) isn't
-covered.
+without the wrapper. Streaming isn't covered.
 
 -}
 
 import Bytes
 import Http
 import Json.Decode as Decode
-import Ollama.Client as Client
+import OpenAI.Client as Client
 
 
-{-| `audio` is a WAV file (up to 384 kHz, 512 MB and 2 hours; longer than 30
-seconds is split at pauses by the server). `language` is an ISO 639-1 code
-such as `"fr"` or an English language name; without one the model detects it.
-`prompt` only reaches models without speech-specific instructions.
-`temperature` defaults to 0 on the server.
+{-| `audio` is a WAV file of up to 25 MB. `language` is an ISO 639-1 code such as
+`"fr"`; without one the model detects it. `prompt` guides the model's style or
+spelling. `temperature` defaults to 0 on the server.
 -}
 type alias Request =
     { model : String

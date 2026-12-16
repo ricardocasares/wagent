@@ -20,19 +20,18 @@ import InteropPorts
 import Json.Decode
 import Json.Encode
 import Ogg
-import Ollama.Audio
-import Ollama.Chat
-import Ollama.Client
-import Ollama.Decision
-import Ollama.Models
-import Ollama.Speech
-import Ollama.Stream
+import OpenAI.Audio
+import OpenAI.Chat
+import OpenAI.Client
+import OpenAI.Models
+import OpenAI.Speech
+import OpenAI.Stream
 import Phosphor
 import Process
 import QRCode
 import Route
-import Scenario
 import Set
+import Settings
 import Svg.Attributes
 import Task
 import Theme
@@ -101,8 +100,9 @@ type alias App =
     , phone : String
     , name : String
     , edits : Int
-    , ollama : OllamaChat
-    , decide : Deciding
+    , settings : Settings.Settings
+    , form : Settings.Settings -- the settings page's, until they're saved
+    , openai : OpenAIChat
     }
 
 
@@ -122,39 +122,16 @@ type alias Edges =
     { start : Bool, end : Bool }
 
 
-{-| The decision page: the scenario on show, the model it asks, whether the
-request shows, and how each sample fared in the latest pass. `pass` numbers
-the passes, so answers to an abandoned one are dropped.
--}
-type alias Deciding =
-    { scenario : Scenario.Id
-    , model : String
-    , code : Bool
-    , pass : Int
-    , outcomes : List Outcome
-    }
-
-
-{-| A sample is asked once the one before it is answered, so each timing is
-one request on its own. A pass stops at its first failure.
--}
-type Outcome
-    = Queued
-    | Asking
-    | Answered { result : Scenario.Result, ms : Int }
-    | Unanswered Ollama.Client.Error
-
-
-{-| The Ollama page: a chat with a model on the local server. `attached` waits
+{-| The OpenAI page: a chat with a model on the server in the settings. `attached` waits
 for the next prompt; `files` are those that went with earlier ones, each `at`
 its prompt's place in the history, and the model knows them by their number in
 this list. `saved` is the model picked last, by name, also in earlier visits. `sent` counts the requests sent, to give each reply's stream its
 own id.
 -}
-type alias OllamaChat =
-    { models : OllamaModels
+type alias OpenAIChat =
+    { models : OpenAIModels
     , saved : Maybe String
-    , history : List Ollama.Chat.Message
+    , history : List OpenAI.Chat.Message
     , prompt : String
     , attached : List Tools.Attached
     , files : List { at : Int, file : Tools.Attached }
@@ -164,15 +141,15 @@ type alias OllamaChat =
     }
 
 
-{-| The server's chat models, listed when the page first opens, and the one
-that speaks, if there is one.
+{-| The server's chat models, listed when the page first opens, and the ones
+that speak and transcribe, if there are any.
 -}
-type OllamaModels
+type OpenAIModels
     = NotListed
     | Listing
-    | Listed { all : List Ollama.Models.Model, selected : Ollama.Models.Model, speaker : Maybe Ollama.Models.Model }
+    | Listed { all : List OpenAI.Models.Model, selected : OpenAI.Models.Model, speaker : Maybe OpenAI.Models.Model, listener : Maybe OpenAI.Models.Model }
     | NoModels
-    | Unreachable Ollama.Client.Error
+    | Unreachable OpenAI.Client.Error
 
 
 {-| The reply in progress: asked for (until TS hands over the stream's
@@ -186,12 +163,12 @@ recording from one that was stopped.
 type Turn
     = Idle
     | Starting String
-    | Arriving { id : String, controller : Json.Decode.Value, partial : Ollama.Chat.Answer }
-    | Confirming { message : Tools.Message, rest : List Ollama.Chat.Call }
-    | Recording { id : Int, jid : String, name : String, text : String, rest : List Ollama.Chat.Call }
-    | Opening { entry : Chat.Entry, stage : Stage, rest : List Ollama.Chat.Call }
-    | Gathering { group : Tools.NewGroup, rest : List Ollama.Chat.Call }
-    | Creating { group : Tools.NewGroup, rest : List Ollama.Chat.Call }
+    | Arriving { id : String, controller : Json.Decode.Value, partial : OpenAI.Chat.Answer }
+    | Confirming { message : Tools.Message, rest : List OpenAI.Chat.Call }
+    | Recording { id : Int, jid : String, name : String, text : String, rest : List OpenAI.Chat.Call }
+    | Opening { entry : Chat.Entry, stage : Stage, rest : List OpenAI.Chat.Call }
+    | Gathering { group : Tools.NewGroup, rest : List OpenAI.Chat.Call }
+    | Creating { group : Tools.NewGroup, rest : List OpenAI.Chat.Call }
 
 
 {-| What a file still needs before a model can take it in: to get here, to be
@@ -245,7 +222,7 @@ type Error
     | BadMessage Json.Decode.Error
     | SocketFailed String
     | DatabaseFailed String
-    | OllamaFailed Ollama.Client.Error
+    | OpenAIFailed OpenAI.Client.Error
 
 
 {-| The real navigation key stays out of the model, so `init` and `update` can
@@ -280,17 +257,16 @@ type Effect
     | SelectFile
     | ReadFile File.File
     | Delay Float Msg -- `Delay 0` lets the browser render before `msg`
-    | ListOllamaModels
-    | SelectAttachments (List String) -- the MIME types to choose from; none for any
+    | ListOpenAIModels Settings.Settings
+    | SelectAttachments
     | ReadAttachments (List File.File)
     | ScrollToEnd MessageScroller.Behavior
     | MeasureTranscript
     | MarkPlace String -- a row's id
     | RestorePlace MessageScroller.Place
     | Focus String
-    | Decide { pass : Int, index : Int, request : Ollama.Decision.Request Scenario.Result }
-    | Transcribe { key : String, request : Ollama.Audio.Request }
-    | Speak { id : Int, request : Ollama.Speech.Request }
+    | Transcribe { settings : Settings.Settings, key : String, request : OpenAI.Audio.Request }
+    | Speak { settings : Settings.Settings, id : Int, request : OpenAI.Speech.Request }
 
 
 perform : Nav.Key -> Effect -> Cmd Msg
@@ -339,11 +315,11 @@ perform key effect =
         Delay ms msg ->
             Task.perform (\_ -> msg) (Process.sleep ms)
 
-        ListOllamaModels ->
-            Ollama.Models.list ollamaServer GotOllamaModels
+        ListOpenAIModels settings ->
+            OpenAI.Models.list (Settings.config settings) (GotOpenAIModels settings)
 
-        SelectAttachments types ->
-            File.Select.files types PickedAttachments
+        SelectAttachments ->
+            File.Select.files [] PickedAttachments
 
         ReadAttachments files ->
             Task.sequence (List.map readFile files) |> Task.perform LoadedAttachments
@@ -363,31 +339,11 @@ perform key effect =
         Focus field ->
             Browser.Dom.focus field |> Task.attempt Arrived
 
-        Decide { pass, index, request } ->
-            -- A task rather than `Decision.send`, to time the request.
-            Time.now
-                |> Task.andThen
-                    (\start ->
-                        Http.task
-                            { method = "POST"
-                            , headers = List.map (\( name, header ) -> Http.header name header) (Ollama.Client.headers ollamaServer)
-                            , url = ollamaServer.url ++ "/v1/systemone"
-                            , body = Http.jsonBody (Ollama.Decision.encode request)
-                            , resolver = Http.stringResolver (Ollama.Client.fromResponse (Ollama.Decision.decoder request.questions))
-                            , timeout = Nothing
-                            }
-                            |> Task.andThen
-                                (\response ->
-                                    Time.now |> Task.map (\end -> { response = response, ms = Time.posixToMillis end - Time.posixToMillis start })
-                                )
-                    )
-                |> Task.attempt (Decided pass index)
-
         Transcribe transcription ->
-            Ollama.Audio.transcribe ollamaServer transcription.request (Transcribed transcription.key)
+            OpenAI.Audio.transcribe (Settings.config transcription.settings) transcription.request (Transcribed transcription.key)
 
         Speak speech ->
-            Ollama.Speech.speak ollamaServer speech.request (Spoke speech.id)
+            OpenAI.Speech.speak (Settings.config speech.settings) speech.request (Spoke speech.id)
 
 
 {-| Browsers leave the type of files they don't know empty.
@@ -448,16 +404,13 @@ init : Client.Server -> Json.Decode.Value -> Url.Url -> () -> ( Model, Effect )
 init server flagsJson url () =
     case InteropPorts.decodeFlags flagsJson of
         Ok flags ->
-            let
-                ( app, listing ) =
-                    entered (initApp server flags url)
-            in
-            ( Running app
+            -- Reading the settings enters the page: what it asks OpenAI depends on them.
+            ( Running (initApp server flags url)
             , Batch
                 [ SendToJs (InteropDefinitions.ReadLocalStorage themeStorageKey)
                 , SendToJs (InteropDefinitions.ReadLocalStorage modelStorageKey)
+                , SendToJs (InteropDefinitions.ReadLocalStorage settingsStorageKey)
                 , SendToJs (InteropDefinitions.OpenDatabase { name = "ollapp.whatsapp" })
-                , listing
                 ]
             )
 
@@ -465,7 +418,7 @@ init server flagsJson url () =
             ( FailedToBoot error, NoEffect )
 
 
-{-| The scrolling element of the page's transcript: a chat's, or Ollama's.
+{-| The scrolling element of the page's transcript: a chat's, or OpenAI's.
 -}
 transcript : String
 transcript =
@@ -496,6 +449,11 @@ modelStorageKey =
     "ollapp.model"
 
 
+settingsStorageKey : String
+settingsStorageKey =
+    "ollapp.settings"
+
+
 initApp : Client.Server -> InteropDefinitions.Flags -> Url.Url -> App
 initApp server flags url =
     { route = Route.fromUrl url
@@ -516,7 +474,9 @@ initApp server flags url =
     , phone = ""
     , name = ""
     , edits = 0
-    , ollama =
+    , settings = Settings.default
+    , form = Settings.default
+    , openai =
         { models = NotListed
         , saved = Nothing
         , history = []
@@ -526,13 +486,6 @@ initApp server flags url =
         , think = True
         , sent = 0
         , turn = Idle
-        }
-    , decide =
-        { scenario = Scenario.Inbox
-        , model = "clef"
-        , code = False
-        , pass = 0
-        , outcomes = List.map (\_ -> Queued) (Scenario.get Scenario.Inbox).samples
         }
     }
 
@@ -570,8 +523,8 @@ type Msg
     | ClickedDelete String
     | ClickedCancel
     | Fetched Client.Transfer (Result String Bytes.Bytes)
-    | Transcribed String (Result Ollama.Client.Error String)
-    | Spoke Int (Result Ollama.Client.Error Bytes.Bytes)
+    | Transcribed String (Result OpenAI.Client.Error String)
+    | Spoke Int (Result OpenAI.Client.Error Bytes.Bytes)
     | Resumed
     | ClickedAttach
     | PickedFile File.File
@@ -584,7 +537,7 @@ type Msg
     | SavedName
     | StoppedTyping Int
     | VisibilityChanged Browser.Events.Visibility
-    | GotOllamaModels (Result Ollama.Client.Error (List Ollama.Models.Model))
+    | GotOpenAIModels Settings.Settings (Result OpenAI.Client.Error (List OpenAI.Models.Model))
     | ClickedRetryModels
     | PickedModel String
     | ToggledThink Bool
@@ -598,11 +551,8 @@ type Msg
     | ApprovedMessage
     | DeclinedMessage
     | ClickedNewChat
-    | PickedScenario Scenario.Id
-    | PickedDecisionModel String
-    | ClickedRunAgain
-    | ToggledCode
-    | Decided Int Int (Result Ollama.Client.Error { response : Ollama.Decision.Response Scenario.Result, ms : Int })
+    | ChangedToken String
+    | SavedSettings
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -628,74 +578,29 @@ updateApp msg app =
         UrlChanged url ->
             entered { app | route = Route.fromUrl url, edges = resting }
 
-        PickedScenario id ->
-            let
-                deciding =
-                    app.decide
-            in
-            if id == deciding.scenario then
-                ( app, NoEffect )
-
-            else
-                decideAll { app | decide = { deciding | scenario = id, code = False } }
-
-        PickedDecisionModel model ->
-            let
-                deciding =
-                    app.decide
-            in
-            decideAll { app | decide = { deciding | model = model } }
-
-        ClickedRunAgain ->
-            decideAll app
-
-        ToggledCode ->
-            let
-                deciding =
-                    app.decide
-            in
-            ( { app | decide = { deciding | code = not deciding.code } }, NoEffect )
-
-        Decided pass index result ->
-            let
-                deciding =
-                    app.decide
-
-                answered outcome =
-                    { app
-                        | decide =
-                            { deciding
-                                | outcomes =
-                                    List.indexedMap
-                                        (\at old ->
-                                            if at == index then
-                                                outcome
-
-                                            else
-                                                old
-                                        )
-                                        deciding.outcomes
-                            }
-                    }
-            in
-            if pass /= deciding.pass then
-                ( app, NoEffect )
-
-            else
-                case result of
-                    Ok { response, ms } ->
-                        decideSample (index + 1) (answered (Answered { result = response.answers, ms = ms }))
-
-                    Err error ->
-                        ( answered (Unanswered error), NoEffect )
-
-        GotToElm (InteropDefinitions.OllamaEvent event) ->
+        GotToElm (InteropDefinitions.OpenAIEvent event) ->
             streamed event app |> Tuple.mapSecond (\effect -> Batch [ effect, MeasureTranscript ])
 
-        GotOllamaModels result ->
+        ChangedToken token ->
+            ( { app | form = { token = token } }, NoEffect )
+
+        SavedSettings ->
+            let
+                settings =
+                    { token = String.trim app.form.token }
+            in
+            if app.openai.turn == Idle then
+                ( configured settings app
+                , SendToJs (InteropDefinitions.WriteLocalStorage { key = settingsStorageKey, value = Just (Json.Encode.encode 0 (Settings.encode settings)) })
+                )
+
+            else
+                ( app, NoEffect )
+
+        GotOpenAIModels settings result ->
             let
                 chat =
-                    app.ollama
+                    app.openai
 
                 isSaved model =
                     Just model.name == chat.saved
@@ -703,13 +608,17 @@ updateApp msg app =
                 models =
                     case result of
                         Ok all ->
-                            -- Servers that don't report capabilities list none.
-                            case List.filter (\model -> List.isEmpty model.capabilities || List.member Ollama.Models.Completion model.capabilities) all of
+                            let
+                                ofKind kind =
+                                    List.filter (\model -> model.kind == kind) all
+                            in
+                            case ofKind OpenAI.Models.Chat of
                                 first :: rest ->
                                     Listed
                                         { all = first :: rest
                                         , selected = first :: rest |> List.filter isSaved |> List.head |> Maybe.withDefault first
-                                        , speaker = all |> List.filter (\model -> List.member Ollama.Models.Speech model.capabilities && not model.remote) |> List.head
+                                        , speaker = List.head (ofKind OpenAI.Models.Speech)
+                                        , listener = List.head (ofKind OpenAI.Models.Transcription)
                                         }
 
                                 [] ->
@@ -718,31 +627,34 @@ updateApp msg app =
                         Err error ->
                             Unreachable error
             in
-            if chat.saved /= Nothing && Result.map (List.any isSaved) result == Ok False then
-                ( { app | ollama = { chat | models = models, saved = Nothing } }
+            if settings /= app.settings then
+                ( app, NoEffect )
+
+            else if chat.saved /= Nothing && Result.map (List.any isSaved) result == Ok False then
+                ( { app | openai = { chat | models = models, saved = Nothing } }
                 , SendToJs (InteropDefinitions.WriteLocalStorage { key = modelStorageKey, value = Nothing })
                 )
 
             else
-                ( { app | ollama = { chat | models = models } }, NoEffect )
+                ( { app | openai = { chat | models = models } }, NoEffect )
 
         ClickedRetryModels ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
-            ( { app | ollama = { chat | models = Listing } }, ListOllamaModels )
+            ( { app | openai = { chat | models = Listing } }, ListOpenAIModels app.settings )
 
         PickedModel name ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
             case ( chat.models, chat.turn ) of
                 ( Listed listed, Idle ) ->
                     case List.filter (\model -> model.name == name) listed.all of
                         model :: _ ->
-                            ( { app | ollama = { chat | models = Listed { listed | selected = model }, saved = Just name } }
+                            ( { app | openai = { chat | models = Listed { listed | selected = model }, saved = Just name } }
                             , SendToJs (InteropDefinitions.WriteLocalStorage { key = modelStorageKey, value = Just name })
                             )
 
@@ -755,27 +667,19 @@ updateApp msg app =
         ToggledThink think ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
-            ( { app | ollama = { chat | think = think } }, NoEffect )
+            ( { app | openai = { chat | think = think } }, NoEffect )
 
         ChangedPrompt prompt ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
-            ( { app | ollama = { chat | prompt = prompt } }, MeasureTranscript )
+            ( { app | openai = { chat | prompt = prompt } }, MeasureTranscript )
 
         ClickedAttachToPrompt ->
-            ( app
-            , SelectAttachments
-                (if readsWhatsApp app.ollama.models then
-                    []
-
-                 else
-                    [ "image/*" ]
-                )
-            )
+            ( app, SelectAttachments )
 
         PickedAttachments file files ->
             ( app, ReadAttachments (file :: files) )
@@ -783,49 +687,40 @@ updateApp msg app =
         LoadedAttachments files ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
-            ( { app | ollama = { chat | attached = chat.attached ++ files } }, NoEffect )
+            ( { app | openai = { chat | attached = chat.attached ++ files } }, NoEffect )
 
         ClickedRemoveAttachment index ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
-            ( { app | ollama = { chat | attached = List.take index chat.attached ++ List.drop (index + 1) chat.attached } }, NoEffect )
+            ( { app | openai = { chat | attached = List.take index chat.attached ++ List.drop (index + 1) chat.attached } }, NoEffect )
 
         SentPrompt ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
             case ( chat.models, chat.turn ) of
-                ( Listed { selected }, Idle ) ->
+                ( Listed _, Idle ) ->
                     if String.isEmpty (String.trim chat.prompt) then
                         ( app, NoEffect )
 
                     else
-                        let
-                            files =
-                                usable chat.models chat.attached
-                        in
                         ask
                             { app
-                                | ollama =
+                                | openai =
                                     { chat
                                         | history =
                                             chat.history
-                                                ++ [ Ollama.Chat.User
+                                                ++ [ OpenAI.Chat.User
                                                         { content = chat.prompt
-                                                        , images =
-                                                            if List.member Ollama.Models.Vision selected.capabilities then
-                                                                List.filter isPicture files |> List.map .content
-
-                                                            else
-                                                                []
+                                                        , images = List.filter isPicture chat.attached |> List.map .content
                                                         }
                                                    ]
-                                        , files = chat.files ++ List.map (\file -> { at = List.length chat.history, file = file }) files
+                                        , files = chat.files ++ List.map (\file -> { at = List.length chat.history, file = file }) chat.attached
                                         , prompt = ""
                                         , attached = []
                                     }
@@ -836,9 +731,9 @@ updateApp msg app =
                     ( app, NoEffect )
 
         ClickedStop ->
-            case app.ollama.turn of
+            case app.openai.turn of
                 Arriving { id, controller } ->
-                    ( app, Ollama.Stream.abort (InteropDefinitions.StreamOllama >> SendToJs) { id = id, controller = controller } )
+                    ( app, OpenAI.Stream.abort (InteropDefinitions.StreamOpenAI >> SendToJs) { id = id, controller = controller } )
 
                 Opening { rest } ->
                     ( stopped ("open_file" :: List.map .name rest) app, NoEffect )
@@ -853,7 +748,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
         ApprovedMessage ->
-            case ( app.ollama.turn, app.whatsapp ) of
+            case ( app.openai.turn, app.whatsapp ) of
                 ( Confirming { message, rest }, Ready ready ) ->
                     if Client.status (ready.client ()) == Client.Online then
                         let
@@ -893,7 +788,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
         DeclinedMessage ->
-            case app.ollama.turn of
+            case app.openai.turn of
                 Confirming { message, rest } ->
                     app |> settled (Tools.proposer message.content) (Err "Not sent: declined.") |> work rest
 
@@ -906,11 +801,11 @@ updateApp msg app =
         ClickedNewChat ->
             let
                 chat =
-                    app.ollama
+                    app.openai
             in
             case chat.turn of
                 Idle ->
-                    ( { app | ollama = { chat | history = [], files = [], prompt = "", attached = [] } }, NoEffect )
+                    ( { app | openai = { chat | history = [], files = [], prompt = "", attached = [] } }, NoEffect )
 
                 _ ->
                     ( app, NoEffect )
@@ -929,15 +824,34 @@ updateApp msg app =
             else if key == modelStorageKey then
                 let
                     chat =
-                        app.ollama
+                        app.openai
                 in
-                ( { app | ollama = { chat | saved = value } }, NoEffect )
+                ( { app | openai = { chat | saved = value } }, NoEffect )
+
+            else if key == settingsStorageKey then
+                case Maybe.map (Json.Decode.decodeString Settings.decoder) value of
+                    Just (Ok settings) ->
+                        entered (configured settings app)
+
+                    Just (Err error) ->
+                        entered { app | error = Just (ReadFailed { key = key, reason = Json.Decode.errorToString error }) }
+
+                    Nothing ->
+                        entered app
 
             else
                 ( app, NoEffect )
 
         GotToElm (InteropDefinitions.LocalStorageReadErr { key, error }) ->
-            ( { app | error = Just (ReadFailed { key = key, reason = error }) }, NoEffect )
+            let
+                failed =
+                    { app | error = Just (ReadFailed { key = key, reason = error }) }
+            in
+            if key == settingsStorageKey then
+                entered failed
+
+            else
+                ( failed, NoEffect )
 
         GotToElm (InteropDefinitions.LocalStorageWriteOk _) ->
             ( app, NoEffect )
@@ -1281,7 +1195,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
         Spoke id result ->
-            case ( app.ollama.turn, result ) of
+            case ( app.openai.turn, result ) of
                 ( Recording recording, Ok pcm ) ->
                     if recording.id == id then
                         ( app, SendToJs (InteropDefinitions.EncodeVoice { id = id, pcm = pcm }) )
@@ -1290,13 +1204,13 @@ updateApp msg app =
                         ( app, NoEffect )
 
                 ( Recording _, Err error ) ->
-                    unspoken id (ollamaError error) app
+                    unspoken id (openaiError error) app
 
                 _ ->
                     ( app, NoEffect )
 
         GotToElm (InteropDefinitions.VoiceEncodeOk { id, packets, waveform }) ->
-            case app.ollama.turn of
+            case app.openai.turn of
                 Recording recording ->
                     if recording.id /= id then
                         ( app, NoEffect )
@@ -1337,7 +1251,7 @@ updateApp msg app =
             decoded key (Err error) app
 
         Transcribed key result ->
-            case app.ollama.turn of
+            case app.openai.turn of
                 Opening { entry, stage, rest } ->
                     case ( stage, Media.key entry == key ) of
                         ( Transcribing media, True ) ->
@@ -1346,7 +1260,7 @@ updateApp msg app =
                                     opened media (Just said) [] app
 
                                 Err error ->
-                                    opened media Nothing [ "Its sound couldn't be transcribed: " ++ ollamaError error ] app
+                                    opened media Nothing [ "Its sound couldn't be transcribed: " ++ openaiError error ] app
                             )
                                 |> work rest
 
@@ -1423,34 +1337,37 @@ updateApp msg app =
             )
 
 
-{-| The page's own origin: Vite proxies `/api/tags` and `/api/chat` to the
-local Ollama (vite.config.ts), so the page also works through a tunnel.
+{-| Goes over to these settings. The models are listed again: another key may
+have others.
 -}
-ollamaServer : Ollama.Client.Config
-ollamaServer =
-    { url = "", key = Nothing }
+configured : Settings.Settings -> App -> App
+configured settings app =
+    let
+        chat =
+            app.openai
+
+        fresh =
+            { app | settings = settings, form = settings }
+    in
+    if settings == app.settings then
+        fresh
+
+    else
+        { fresh | openai = { chat | models = NotListed } }
 
 
-{-| Opening the Ollama page lists the server's models, and the decision page
-runs its scenario, the first time. Coming back to an open chat reads what
-arrived in it.
+{-| Opening the OpenAI page lists the server's models, the first time. Coming
+back to an open chat reads what arrived in it.
 -}
 entered : App -> ( App, Effect )
 entered app =
     let
         chat =
-            app.ollama
+            app.openai
     in
     case ( app.route, chat.models ) of
-        ( Route.Ollama, NotListed ) ->
-            ( { app | ollama = { chat | models = Listing } }, ListOllamaModels )
-
-        ( Route.Decide, _ ) ->
-            if app.decide.pass == 0 then
-                decideAll app
-
-            else
-                ( app, NoEffect )
+        ( Route.OpenAI, NotListed ) ->
+            ( { app | openai = { chat | models = Listing } }, ListOpenAIModels app.settings )
 
         ( Route.Home, _ ) ->
             case ( app.whatsapp, app.chat ) of
@@ -1464,75 +1381,14 @@ entered app =
             ( app, NoEffect )
 
 
-{-| Start a new pass over the scenario, from its first sample.
--}
-decideAll : App -> ( App, Effect )
-decideAll app =
-    let
-        deciding =
-            app.decide
-    in
-    decideSample 0
-        { app
-            | decide =
-                { deciding
-                    | pass = deciding.pass + 1
-                    , outcomes = List.map (\_ -> Queued) (Scenario.get deciding.scenario).samples
-                }
-        }
-
-
-decideSample : Int -> App -> ( App, Effect )
-decideSample index app =
-    let
-        deciding =
-            app.decide
-
-        scenario =
-            Scenario.get deciding.scenario
-    in
-    case List.drop index scenario.samples of
-        sample :: _ ->
-            ( { app
-                | decide =
-                    { deciding
-                        | outcomes =
-                            List.indexedMap
-                                (\at old ->
-                                    if at == index then
-                                        Asking
-
-                                    else
-                                        old
-                                )
-                                deciding.outcomes
-                    }
-              }
-            , Decide { pass = deciding.pass, index = index, request = decisionRequest deciding.model scenario sample }
-            )
-
-        [] ->
-            ( app, NoEffect )
-
-
-decisionRequest : String -> Scenario.Scenario -> Scenario.Sample -> Ollama.Decision.Request Scenario.Result
-decisionRequest model scenario sample =
-    { model = model
-    , state = Scenario.state sample
-    , questions = scenario.questions
-    , images = []
-    , keepAlive = Nothing
-    }
-
-
 {-| Asks the selected model for what comes next in the conversation, with the
-WhatsApp tools if it may use them.
+WhatsApp tools.
 -}
 ask : App -> ( App, Effect )
 ask app =
     let
         chat =
-            app.ollama
+            app.openai
 
         id =
             String.fromInt (chat.sent + 1)
@@ -1541,33 +1397,22 @@ ask app =
         Listed { selected } ->
             let
                 request =
-                    if readsWhatsApp chat.models then
-                        let
-                            plain =
-                                Ollama.Chat.request selected.name (Ollama.Chat.System (Tools.system app.clock) :: List.indexedMap (numbered chat.files) chat.history)
-                        in
-                        { plain | tools = Tools.all }
-
-                    else
-                        Ollama.Chat.request selected.name chat.history
+                    OpenAI.Chat.request selected.name (OpenAI.Chat.System (Tools.system app.clock) :: List.indexedMap (numbered chat.files) chat.history)
             in
-            ( { app | ollama = { chat | sent = chat.sent + 1, turn = Starting id } }
-            , Ollama.Chat.stream (InteropDefinitions.StreamOllama >> SendToJs)
-                ollamaServer
+            ( { app | openai = { chat | sent = chat.sent + 1, turn = Starting id } }
+            , OpenAI.Chat.stream (InteropDefinitions.StreamOpenAI >> SendToJs)
+                (Settings.config app.settings)
                 id
                 { request
-                    | think =
-                        if List.member Ollama.Models.Thinking selected.capabilities then
-                            Just
-                                (if chat.think then
-                                    Ollama.Chat.On
+                    | tools = Tools.all
+                    , effort =
+                        Just
+                            (if chat.think then
+                                OpenAI.Chat.Medium
 
-                                 else
-                                    Ollama.Chat.Off
-                                )
-
-                        else
-                            Nothing
+                             else
+                                OpenAI.Chat.Off
+                            )
                 }
             )
 
@@ -1578,7 +1423,7 @@ ask app =
 {-| Runs the model's tool calls in order, then asks it what comes next. One
 that writes to somebody stops there until the user decides.
 -}
-work : List Ollama.Chat.Call -> App -> ( App, Effect )
+work : List OpenAI.Chat.Call -> App -> ( App, Effect )
 work calls app =
     case calls of
         call :: rest ->
@@ -1594,7 +1439,7 @@ work calls app =
                         _ ->
                             Err "The chats are still loading. Try again in a moment."
             in
-            case Tools.run app.clock (List.map .file app.ollama.files) whatsapp call of
+            case Tools.run app.clock (List.map .file app.openai.files) whatsapp call of
                 Tools.Answered content ->
                     work rest (returned { name = call.name, content = content, images = [] } app)
 
@@ -1619,24 +1464,24 @@ work calls app =
                 Tools.Dictated { jid, name, text } ->
                     let
                         id =
-                            app.ollama.sent
+                            app.openai.sent
 
                         refused reason =
                             app |> settled "send_message" (Err ("Not sent: " ++ reason)) |> work rest
                     in
-                    case ( speaker app.ollama.models, Ollama.Speech.input text ) of
+                    case ( speaker app.openai.models, OpenAI.Speech.input text ) of
                         ( Just model, Ok input ) ->
                             ( turned (Recording { id = id, jid = jid, name = name, text = text, rest = rest }) app
-                            , Speak { id = id, request = { model = model.name, input = input, voice = Nothing, format = Ollama.Speech.Pcm } }
+                            , Speak { settings = app.settings, id = id, request = { model = model.name, input = input, voice = "alloy", format = OpenAI.Speech.Pcm } }
                             )
 
                         ( Nothing, _ ) ->
-                            refused "there is no speech model on the user's Ollama. They could install one, such as phonon:multilingual."
+                            refused "the user's server has no speech model."
 
-                        ( _, Err Ollama.Speech.TooLong ) ->
+                        ( _, Err OpenAI.Speech.TooLong ) ->
                             refused "a voice message can say 4096 characters at most."
 
-                        ( _, Err Ollama.Speech.Blank ) ->
+                        ( _, Err OpenAI.Speech.Blank ) ->
                             refused "there is nothing to say."
 
         [] ->
@@ -1646,15 +1491,15 @@ work calls app =
 {-| A prompt with the files that came with it, by the numbers `send_message`
 takes.
 -}
-numbered : List { at : Int, file : Tools.Attached } -> Int -> Ollama.Chat.Message -> Ollama.Chat.Message
+numbered : List { at : Int, file : Tools.Attached } -> Int -> OpenAI.Chat.Message -> OpenAI.Chat.Message
 numbered files at message =
     let
         mine =
             List.indexedMap Tuple.pair files |> List.filter (\( _, file ) -> file.at == at)
     in
     case ( message, mine ) of
-        ( Ollama.Chat.User user, _ :: _ ) ->
-            Ollama.Chat.User
+        ( OpenAI.Chat.User user, _ :: _ ) ->
+            OpenAI.Chat.User
                 { user
                     | content =
                         user.content
@@ -1667,37 +1512,12 @@ numbered files at message =
             message
 
 
-{-| The attachments that are of use to the selected model: any file if it can
-send them, pictures if it sees.
--}
-usable : OllamaModels -> List Tools.Attached -> List Tools.Attached
-usable models files =
-    if readsWhatsApp models then
-        files
-
-    else if sees models then
-        List.filter isPicture files
-
-    else
-        []
-
-
 isPicture : Tools.Attached -> Bool
 isPicture file =
     Media.kindOf file.mimetype == Message.Image
 
 
-sees : OllamaModels -> Bool
-sees models =
-    case models of
-        Listed { selected } ->
-            List.member Ollama.Models.Vision selected.capabilities
-
-        _ ->
-            False
-
-
-speaker : OllamaModels -> Maybe Ollama.Models.Model
+speaker : OpenAIModels -> Maybe OpenAI.Models.Model
 speaker models =
     case models of
         Listed available ->
@@ -1748,7 +1568,7 @@ deliver { jid, content } client =
 -}
 unspoken : Int -> String -> App -> ( App, Effect )
 unspoken id reason app =
-    case app.ollama.turn of
+    case app.openai.turn of
         Recording recording ->
             if recording.id == id then
                 app |> settled "send_message" (Err ("Not sent, it couldn't be recorded: " ++ reason)) |> work recording.rest
@@ -1773,7 +1593,7 @@ stopped calls app =
 -}
 gathered : ( App, Effect ) -> ( App, Effect )
 gathered ( app, effect ) =
-    case ( app.ollama.turn, app.whatsapp ) of
+    case ( app.openai.turn, app.whatsapp ) of
         ( Creating { group, rest }, Ready { client } ) ->
             let
                 done result =
@@ -1824,7 +1644,7 @@ gathered ( app, effect ) =
 -}
 downloaded : App -> ( App, Effect )
 downloaded app =
-    case ( app.ollama.turn, app.whatsapp ) of
+    case ( app.openai.turn, app.whatsapp ) of
         ( Opening ({ entry, rest } as opening), Ready { client } ) ->
             case ( opening.stage, Client.attachment entry (client ()) ) of
                 ( Downloading, Just { media, content } ) ->
@@ -1856,18 +1676,18 @@ goes to a model that can listen.
 -}
 decoded : String -> Result String InteropDefinitions.Decoded -> App -> ( App, Effect )
 decoded key result app =
-    case app.ollama.turn of
+    case app.openai.turn of
         Opening ({ entry, rest } as opening) ->
             case ( opening.stage == Decoding && Media.key entry == key, result ) of
                 ( True, Ok media ) ->
-                    case ( media.audio, listener app.ollama.models ) of
+                    case ( media.audio, listener app.openai.models ) of
                         ( Just audio, Just model ) ->
                             ( turned (Opening { opening | stage = Transcribing media }) app
-                            , Transcribe { key = key, request = { model = model.name, audio = audio, language = Nothing, prompt = Nothing, temperature = Nothing } }
+                            , Transcribe { settings = app.settings, key = key, request = { model = model.name, audio = audio, language = Nothing, prompt = Nothing, temperature = Nothing } }
                             )
 
                         ( Just _, Nothing ) ->
-                            opened media Nothing [ "Its sound couldn't be transcribed: none of the user's local models can listen. They could install one that takes audio, such as gemma4." ] app |> work rest
+                            opened media Nothing [ "Its sound couldn't be transcribed: the user's server has no model that transcribes." ] app |> work rest
 
                         ( Nothing, _ ) ->
                             opened media Nothing [ "There is nothing to hear in it." ] app |> work rest
@@ -1887,19 +1707,11 @@ opened media said notes =
     sighted media.frames { images = [], seconds = Just media.seconds, transcript = said, notes = notes }
 
 
-{-| Hands the model a file, with its pictures if the model can see.
+{-| Hands the model a file, with its pictures.
 -}
 sighted : List Bytes.Bytes -> Tools.File -> App -> App
-sighted pictures file app =
-    let
-        given =
-            if sees app.ollama.models || List.isEmpty pictures then
-                { file | images = pictures }
-
-            else
-                { file | notes = file.notes ++ [ "You can't see pictures. The user could pick a model with vision." ] }
-    in
-    returned { name = "open_file", content = Tools.opened given, images = given.images } app
+sighted pictures file =
+    returned { name = "open_file", content = Tools.opened { file | images = pictures }, images = pictures }
 
 
 unopened : String -> App -> App
@@ -1907,16 +1719,11 @@ unopened reason =
     returned { name = "open_file", content = Tools.report (Err reason), images = [] }
 
 
-{-| The model that transcribes: the selected one if it can listen, or else
-another on the user's machine.
--}
-listener : OllamaModels -> Maybe Ollama.Models.Model
+listener : OpenAIModels -> Maybe OpenAI.Models.Model
 listener models =
     case models of
-        Listed { all, selected } ->
-            (selected :: all)
-                |> List.filter (\model -> List.member Ollama.Models.Audio model.capabilities && not model.remote)
-                |> List.head
+        Listed available ->
+            available.listener
 
         _ ->
             Nothing
@@ -1926,18 +1733,18 @@ turned : Turn -> App -> App
 turned turn app =
     let
         chat =
-            app.ollama
+            app.openai
     in
-    { app | ollama = { chat | turn = turn } }
+    { app | openai = { chat | turn = turn } }
 
 
 returned : { name : String, content : String, images : List Bytes.Bytes } -> App -> App
 returned result app =
     let
         chat =
-            app.ollama
+            app.openai
     in
-    { app | ollama = { chat | history = chat.history ++ [ Ollama.Chat.ToolResult result ] } }
+    { app | openai = { chat | history = chat.history ++ [ OpenAI.Chat.ToolResult result ] } }
 
 
 {-| What became of the message that waited for the user's word, for the tool
@@ -1948,47 +1755,33 @@ settled tool result =
     returned { name = tool, content = Tools.report result, images = [] }
 
 
-{-| Whether the selected model gets the WhatsApp tools: it has to know how to
-call them, and to run on the user's own machine. What they return goes to the
-model, and messages aren't for Ollama's cloud.
--}
-readsWhatsApp : OllamaModels -> Bool
-readsWhatsApp models =
-    case models of
-        Listed { selected } ->
-            List.member Ollama.Models.Tools selected.capabilities && not selected.remote
-
-        _ ->
-            False
-
-
 {-| Fold an event of the reply's stream in. A finished reply joins the
 history; so does what arrived of a stopped or failed one. When the model calls
 tools, what they find goes back to it, until it answers.
 -}
-streamed : Ollama.Stream.Event -> App -> ( App, Effect )
+streamed : OpenAI.Stream.Event -> App -> ( App, Effect )
 streamed event app =
     let
         chat =
-            app.ollama
+            app.openai
 
         -- Calls nobody will answer would confuse the model later.
         finish answer error =
             ( { app
-                | ollama =
+                | openai =
                     { chat
                         | history =
                             if String.isEmpty answer.content && String.isEmpty answer.thinking then
                                 chat.history
 
                             else
-                                chat.history ++ [ Ollama.Chat.Assistant { answer | calls = [] } ]
+                                chat.history ++ [ OpenAI.Chat.Assistant { answer | calls = [] } ]
                         , turn = Idle
                     }
                 , error =
                     case error of
                         Just failure ->
-                            Just (OllamaFailed failure)
+                            Just (OpenAIFailed failure)
 
                         Nothing ->
                             app.error
@@ -1998,56 +1791,56 @@ streamed event app =
 
         progressed replying progress =
             case progress of
-                Ollama.Chat.Streaming partial ->
-                    ( { app | ollama = { chat | turn = Arriving { replying | partial = partial } } }, NoEffect )
+                OpenAI.Chat.Streaming partial ->
+                    ( { app | openai = { chat | turn = Arriving { replying | partial = partial } } }, NoEffect )
 
-                Ollama.Chat.Finished reply ->
-                    if List.isEmpty reply.message.calls || not (readsWhatsApp chat.models) then
+                OpenAI.Chat.Finished reply ->
+                    if List.isEmpty reply.message.calls then
                         finish reply.message Nothing
 
                     else
-                        work reply.message.calls { app | ollama = { chat | history = chat.history ++ [ Ollama.Chat.Assistant reply.message ] } }
+                        work reply.message.calls { app | openai = { chat | history = chat.history ++ [ OpenAI.Chat.Assistant reply.message ] } }
 
-                Ollama.Chat.Failed failed ->
+                OpenAI.Chat.Failed failed ->
                     finish failed.partial (Just failed.error)
     in
     case ( event, chat.turn ) of
-        ( Ollama.Stream.Started { id, controller }, Starting current ) ->
+        ( OpenAI.Stream.Started { id, controller }, Starting current ) ->
             if id == current then
-                ( { app | ollama = { chat | turn = Arriving { id = id, controller = controller, partial = nothing } } }, NoEffect )
+                ( { app | openai = { chat | turn = Arriving { id = id, controller = controller, partial = nothing } } }, NoEffect )
 
             else
                 ( app, NoEffect )
 
-        ( Ollama.Stream.Line { id, line }, Arriving replying ) ->
+        ( OpenAI.Stream.Line { id, line }, Arriving replying ) ->
             if id == replying.id then
-                progressed replying (Ollama.Chat.step line (Ollama.Chat.Streaming replying.partial))
+                progressed replying (OpenAI.Chat.step line (OpenAI.Chat.Streaming replying.partial))
 
             else
                 ( app, NoEffect )
 
-        ( Ollama.Stream.Ended { id }, Arriving replying ) ->
+        ( OpenAI.Stream.Ended { id }, Arriving replying ) ->
             if id == replying.id then
-                progressed replying (Ollama.Chat.end (Ollama.Chat.Streaming replying.partial))
+                progressed replying (OpenAI.Chat.end (OpenAI.Chat.Streaming replying.partial))
 
             else
                 ( app, NoEffect )
 
-        ( Ollama.Stream.Aborted { id }, Arriving replying ) ->
+        ( OpenAI.Stream.Aborted { id }, Arriving replying ) ->
             if id == replying.id then
                 finish replying.partial Nothing
 
             else
                 ( app, NoEffect )
 
-        ( Ollama.Stream.Failed { id, error }, Starting current ) ->
+        ( OpenAI.Stream.Failed { id, error }, Starting current ) ->
             if id == current then
                 finish nothing (Just error)
 
             else
                 ( app, NoEffect )
 
-        ( Ollama.Stream.Failed { id, error }, Arriving replying ) ->
+        ( OpenAI.Stream.Failed { id, error }, Arriving replying ) ->
             if id == replying.id then
                 finish replying.partial (Just error)
 
@@ -2058,7 +1851,7 @@ streamed event app =
             ( app, NoEffect )
 
 
-nothing : Ollama.Chat.Answer
+nothing : OpenAI.Chat.Answer
 nothing =
     { content = "", thinking = "", calls = [] }
 
@@ -2302,8 +2095,8 @@ viewError error =
                 DatabaseFailed reason ->
                     ( "Couldn't save WhatsApp data. It may be lost on reload.", reason )
 
-                OllamaFailed failure ->
-                    ( "Ollama couldn't answer.", ollamaError failure )
+                OpenAIFailed failure ->
+                    ( "OpenAI couldn't answer.", openaiError failure )
     in
     div [ class "fixed inset-x-4 bottom-4 z-50 mx-auto max-w-lg text-foreground" ]
         [ Alert.new
@@ -2385,10 +2178,10 @@ viewRail app =
                 _ ->
                     text ""
             ]
-        , link Route.Ollama "Ollama" Phosphor.robot
-        , link Route.Decide "Decide" Phosphor.scales
+        , link Route.OpenAI "OpenAI" Phosphor.robot
         , div [ class "mt-auto flex flex-col items-center gap-1" ]
-            [ link Route.About "About" Phosphor.info
+            [ link Route.Settings "Settings" Phosphor.gear
+            , link Route.About "About" Phosphor.info
             , viewThemePicker app.theme
             , case app.whatsapp of
                 Ready { client } ->
@@ -2539,15 +2332,15 @@ viewPage app =
             [ Empty.new
                 |> Empty.icon (icon Phosphor.chatsCircle)
                 |> Empty.title [ text "ollapp" ]
-                |> Empty.description [ text "A WhatsApp Web client written in Elm, with chats and decisions from your local Ollama. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
+                |> Empty.description [ text "A WhatsApp Web client written in Elm, with chats with OpenAI's models. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
                 |> Empty.toHtml []
             ]
 
-        Route.Ollama ->
-            viewOllama app.whatsapp app.ollama app.edges
+        Route.OpenAI ->
+            viewOpenAI app.whatsapp app.openai app.edges
 
-        Route.Decide ->
-            viewDecide app.decide
+        Route.Settings ->
+            [ viewSettings app ]
 
         Route.NotFound ->
             [ Empty.new
@@ -4108,11 +3901,11 @@ boolString bool =
 
 
 
--- VIEW: OLLAMA
+-- VIEW: OPENAI
 
 
-viewOllama : WhatsApp -> OllamaChat -> Edges -> List (Html Msg)
-viewOllama whatsapp chat edges =
+viewOpenAI : WhatsApp -> OpenAIChat -> Edges -> List (Html Msg)
+viewOpenAI whatsapp chat edges =
     case chat.models of
         NotListed ->
             []
@@ -4123,7 +3916,7 @@ viewOllama whatsapp chat edges =
         Unreachable error ->
             [ Empty.new
                 |> Empty.icon (icon Phosphor.plugs)
-                |> Empty.title [ text (ollamaError error) ]
+                |> Empty.title [ text (openaiError error) ]
                 |> Empty.content
                     [ Button.new
                         |> Button.text "Retry"
@@ -4135,11 +3928,7 @@ viewOllama whatsapp chat edges =
         NoModels ->
             [ Empty.new
                 |> Empty.icon (icon Phosphor.robot)
-                |> Empty.title [ text "No chat models yet" ]
-                |> Empty.description
-                    [ text "Pull one with "
-                    , code [ class "rounded bg-muted px-1.5 py-0.5 font-mono text-xs" ] [ text "ollama pull gemma4" ]
-                    ]
+                |> Empty.title [ text "The server has no chat models" ]
                 |> Empty.toHtml []
             ]
 
@@ -4147,29 +3936,14 @@ viewOllama whatsapp chat edges =
             [ viewConversation whatsapp chat models edges ]
 
 
-viewConversation : WhatsApp -> OllamaChat -> { a | all : List Ollama.Models.Model, selected : Ollama.Models.Model } -> Edges -> Html Msg
+viewConversation : WhatsApp -> OpenAIChat -> { a | all : List OpenAI.Models.Model, selected : OpenAI.Models.Model } -> Edges -> Html Msg
 viewConversation whatsapp chat models edges =
     let
         model =
             models.selected
 
-        has capability =
-            List.member capability model.capabilities
-
         idle =
             chat.turn == Idle
-
-        lookedUp =
-            List.any
-                (\message ->
-                    case message of
-                        Ollama.Chat.ToolResult _ ->
-                            True
-
-                        _ ->
-                            False
-                )
-                chat.history
 
         reply =
             case chat.turn of
@@ -4207,71 +3981,23 @@ viewConversation whatsapp chat models edges =
                                 "Listening…"
                         )
                     ]
-
-        attachable =
-            readsWhatsApp chat.models || sees chat.models
     in
     section [ class "flex min-w-0 flex-1 flex-col bg-wallpaper" ]
         [ viewBar
             [ NativeSelect.new
                 |> NativeSelect.options
                     (List.map
-                        (\{ name, remote } ->
-                            NativeSelect.option
-                                [ value name
-                                , selected (name == model.name)
-
-                                -- The conversation goes to the model, with the messages looked up in it.
-                                , disabled (remote && lookedUp)
-                                ]
-                                [ text
-                                    (if remote && lookedUp then
-                                        name ++ " (cloud: needs a new chat)"
-
-                                     else
-                                        name
-                                    )
-                                ]
-                        )
+                        (\{ name } -> NativeSelect.option [ value name, selected (name == model.name) ] [ text name ])
                         models.all
                     )
                 |> NativeSelect.small
                 |> NativeSelect.toHtml [ attribute "aria-label" "Model", onInput PickedModel, disabled (not idle), class "font-mono text-xs!" ]
-            , div [ class "flex min-w-0 flex-1 items-center gap-1 overflow-hidden max-md:hidden" ]
-                (List.map
-                    (\label ->
-                        Badge.new
-                            |> Badge.text label
-                            |> Badge.secondary
-                            |> Badge.toHtml []
-                    )
-                    ((if model.remote then
-                        "cloud"
-
-                      else
-                        String.fromFloat (toFloat (round (toFloat model.size / 1.0e8)) / 10) ++ " GB"
-                     )
-                        :: List.filterMap
-                            (\( capability, label ) ->
-                                if has capability then
-                                    Just label
-
-                                else
-                                    Nothing
-                            )
-                            [ ( Ollama.Models.Vision, "vision" ), ( Ollama.Models.Audio, "audio" ), ( Ollama.Models.Tools, "tools" ), ( Ollama.Models.Thinking, "thinking" ) ]
-                    )
-                )
-            , if has Ollama.Models.Thinking then
-                label [ class "ml-auto flex cursor-pointer items-center gap-1.5 px-1 text-xs" ]
-                    [ Switch.new
-                        |> Switch.small
-                        |> Switch.toHtml [ checked chat.think, onCheck ToggledThink ]
-                    , text "Think"
-                    ]
-
-              else
-                text ""
+            , label [ class "ml-auto flex cursor-pointer items-center gap-1.5 px-1 text-xs" ]
+                [ Switch.new
+                    |> Switch.small
+                    |> Switch.toHtml [ checked chat.think, onCheck ToggledThink ]
+                , text "Think"
+                ]
             , Button.new
                 |> Button.text "New chat"
                 |> Button.startIcon (icon Phosphor.plus)
@@ -4285,17 +4011,7 @@ viewConversation whatsapp chat models edges =
                     |> Empty.icon (icon Phosphor.robot)
                     |> Empty.title [ text ("Ask " ++ model.name ++ " anything.") ]
                     |> Empty.description
-                        [ text
-                            (if model.remote then
-                                "It runs in Ollama's cloud, so it can't look at your WhatsApp."
-
-                             else if has Ollama.Models.Tools then
-                                "It runs on your own Ollama and can use your WhatsApp: ask “What's the last message I got?”, or have it send somebody a text, a voice message or files you attach. You approve what it sends."
-
-                             else
-                                "It runs on your own Ollama. It can't use tools, so it can't look at your WhatsApp."
-                            )
-                        ]
+                        [ text "It can use your WhatsApp: ask “What's the last message I got?”, or have it send somebody a text or files you attach. You approve what it sends. What it looks up, and what you attach, goes to OpenAI." ]
                     |> Empty.toHtml [ class "h-full" ]
 
               else
@@ -4305,7 +4021,7 @@ viewConversation whatsapp chat models edges =
                     |> MessageScroller.gap "0.5rem"
                     |> MessageScroller.busy (not idle)
                     |> MessageScroller.items []
-                        (List.filterMap identity (List.indexedMap (\at -> viewOllamaMessage (List.filter (.at >> (==) at) chat.files |> List.map .file)) chat.history ++ List.map Just reply)
+                        (List.filterMap identity (List.indexedMap (\at -> viewOpenAIMessage (List.filter (.at >> (==) at) chat.files |> List.map .file)) chat.history ++ List.map Just reply)
                             |> List.indexedMap (\index row -> MessageScroller.item ("turn-" ++ String.fromInt index) [ class "flex" ] [ row ])
                         )
                     |> MessageScroller.endButton ClickedScrollToEnd
@@ -4314,7 +4030,7 @@ viewConversation whatsapp chat models edges =
                     |> MessageScroller.toHtml []
             ]
         , form [ onSubmit SentPrompt, class "grid shrink-0 gap-1.5 border-t bg-background p-2" ]
-            [ if List.isEmpty (usable chat.models chat.attached) then
+            [ if List.isEmpty chat.attached then
                 text ""
 
               else
@@ -4332,7 +4048,7 @@ viewConversation whatsapp chat models edges =
                                     |> Button.toHtml [ onClick (ClickedRemoveAttachment index), class "absolute -top-1.5 -right-1.5 size-4!" ]
                                 ]
                         )
-                        (usable chat.models chat.attached)
+                        chat.attached
                     )
             , InputGroup.view [ class "items-end! ring-0!" ]
                 [ InputGroup.textarea
@@ -4348,14 +4064,8 @@ viewConversation whatsapp chat models edges =
                 , InputGroup.start [ class "py-1!" ]
                     [ InputGroup.button
                         |> Button.icon (icon Phosphor.paperclip)
-                        |> Button.label
-                            (if readsWhatsApp chat.models then
-                                "Attach files"
-
-                             else
-                                "Attach images"
-                            )
-                        |> Button.toHtml [ onClick ClickedAttachToPrompt, disabled (not attachable), class "[&_svg]:size-4!" ]
+                        |> Button.label "Attach files"
+                        |> Button.toHtml [ onClick ClickedAttachToPrompt, class "[&_svg]:size-4!" ]
                     ]
                 , InputGroup.end [ class "py-1!" ]
                     [ let
@@ -4422,10 +4132,10 @@ viewAttached file =
 
 {-| A message of the conversation, with the files attached to it.
 -}
-viewOllamaMessage : List Tools.Attached -> Ollama.Chat.Message -> Maybe (Html Msg)
-viewOllamaMessage files message =
+viewOpenAIMessage : List Tools.Attached -> OpenAI.Chat.Message -> Maybe (Html Msg)
+viewOpenAIMessage files message =
     case message of
-        Ollama.Chat.User user ->
+        OpenAI.Chat.User user ->
             Just
                 (div [ class "ml-auto grid max-w-[75%] justify-items-end gap-1 rounded-lg rounded-tr-none bg-bubble-own px-2.5 py-1.5 leading-5 shadow-xs" ]
                     [ if List.isEmpty files then
@@ -4437,10 +4147,10 @@ viewOllamaMessage files message =
                     ]
                 )
 
-        Ollama.Chat.Assistant answer ->
+        OpenAI.Chat.Assistant answer ->
             Just (viewAnswer False answer)
 
-        Ollama.Chat.ToolResult result ->
+        OpenAI.Chat.ToolResult result ->
             case Tools.sent result of
                 Just outcome ->
                     Just
@@ -4477,7 +4187,7 @@ viewOllamaMessage files message =
                                     ]
                                 )
 
-        Ollama.Chat.System _ ->
+        OpenAI.Chat.System _ ->
             Nothing
 
 
@@ -4612,7 +4322,7 @@ viewPlayer mimetype content =
 {-| The model's answer, with its thinking folded away and what it looked up. While it's still
 arriving, the thinking shows until the answer itself starts.
 -}
-viewAnswer : Bool -> Ollama.Chat.Answer -> Html Msg
+viewAnswer : Bool -> OpenAI.Chat.Answer -> Html Msg
 viewAnswer arriving answer =
     let
         thinking =
@@ -4663,296 +4373,87 @@ viewAnswer arriving answer =
         ]
 
 
-ollamaError : Ollama.Client.Error -> String
-ollamaError error =
+openaiError : OpenAI.Client.Error -> String
+openaiError error =
     case error of
-        Ollama.Client.BadUrl url ->
+        OpenAI.Client.BadUrl url ->
             "Bad URL: " ++ url
 
-        Ollama.Client.Timeout ->
+        OpenAI.Client.Timeout ->
             "The request timed out."
 
-        Ollama.Client.NetworkError ->
-            "Couldn't reach Ollama. Is it running?"
+        OpenAI.Client.NetworkError ->
+            "Couldn't reach the server."
 
-        Ollama.Client.BadStatus { status, message } ->
-            "HTTP " ++ String.fromInt status ++ ": " ++ message
+        OpenAI.Client.BadStatus { status, message } ->
+            "HTTP "
+                ++ String.fromInt status
+                ++ ": "
+                ++ message
+                ++ (if status == 401 then
+                        ". Check the API key in Settings."
 
-        Ollama.Client.BadBody message ->
+                    else
+                        ""
+                   )
+
+        OpenAI.Client.BadBody message ->
             "Unexpected response: " ++ message
 
-        Ollama.Client.Interrupted message ->
+        OpenAI.Client.Interrupted message ->
             "The reply broke off: " ++ message
 
 
 
--- VIEW: DECISIONS
+-- VIEW: SETTINGS
 
 
-viewDecide : Deciding -> List (Html Msg)
-viewDecide deciding =
+viewSettings : App -> Html Msg
+viewSettings { form, settings, openai } =
     let
-        scenario =
-            Scenario.get deciding.scenario
+        busy =
+            openai.turn /= Idle
     in
-    [ aside [ attribute "aria-label" "Scenarios", class "flex w-72 shrink-0 flex-col border-r bg-background max-lg:w-56 max-md:hidden" ]
-        [ viewBar [ h1 [ class "text-sm font-medium" ] [ text "Decisions" ] ]
-        , ul [ class "min-h-0 flex-1 scrollbar-thin overflow-y-auto py-1" ] (List.map (viewScenario deciding.scenario) Scenario.all)
-        ]
-    , section [ class "flex min-w-0 flex-1 flex-col bg-wallpaper" ]
-        [ viewBar
-            [ div [ class "mr-auto grid min-w-0 grid-cols-1 leading-tight" ]
-                [ h2 [ class "truncate text-sm font-medium" ] [ text scenario.title ]
-                , p [ class "truncate text-xs text-muted-foreground" ] [ text (String.fromInt (List.length scenario.samples) ++ " sample " ++ scenario.noun ++ " · " ++ String.fromInt scenario.count ++ " questions each") ]
-                ]
-            , NativeSelect.new
-                |> NativeSelect.options
-                    (List.map (\model -> NativeSelect.option [ value model, selected (model == deciding.model) ] [ text model ]) [ "clef", "clef-flash", "clef:cloud" ])
-                |> NativeSelect.small
-                |> NativeSelect.toHtml [ attribute "aria-label" "Decision model", onInput PickedDecisionModel, class "font-mono text-xs!" ]
-            , Button.new
-                |> Button.text "Code"
-                |> Button.startIcon (icon Phosphor.code)
-                |> Button.outline
-                |> Button.small
-                |> Button.toHtml [ onClick ToggledCode, attribute "aria-pressed" (boolString deciding.code), class "aria-pressed:bg-muted" ]
-            , Button.new
-                |> Button.text "Run again"
-                |> Button.startIcon (icon Phosphor.arrowClockwise)
-                |> Button.small
-                |> Button.toHtml [ onClick ClickedRunAgain ]
-            ]
-        , div [ class "grid min-h-0 flex-1 scrollbar-thin content-start gap-2 overflow-y-auto p-3" ]
-            ((if deciding.code then
-                viewDecisionRequest deciding.model scenario
+    section [ class "flex min-w-0 flex-1 flex-col bg-wallpaper" ]
+        [ viewBar [ h1 [ class "text-sm font-medium" ] [ text "Settings" ] ]
+        , Html.form [ onSubmit SavedSettings, class "min-h-0 flex-1 scrollbar-thin overflow-y-auto p-3" ]
+            [ Card.new
+                |> Card.title [ text "OpenAI" ]
+                |> Card.description [ text "The server that runs the models for chats." ]
+                |> Card.content [ class "grid gap-4 text-[13px]" ]
+                    [ div [ class "grid gap-2" ]
+                        [ label [ Html.Attributes.for "token", class "font-medium" ] [ text "API key" ]
+                        , Input.view
+                            [ id "token"
+                            , type_ "password"
+                            , autocomplete False
+                            , value form.token
+                            , onInput ChangedToken
 
-              else
-                text ""
-             )
-                :: List.map2 (viewSample deciding.model) scenario.samples deciding.outcomes
-            )
-        ]
-    , viewTimings deciding scenario
-    ]
-
-
-viewScenario : Scenario.Id -> Scenario.Id -> Html Msg
-viewScenario current id =
-    let
-        scenario =
-            Scenario.get id
-
-        glyph =
-            case id of
-                Scenario.Inbox ->
-                    Phosphor.envelopeSimple
-
-                Scenario.Community ->
-                    Phosphor.chatCircleText
-
-                Scenario.Sales ->
-                    Phosphor.target
-
-                Scenario.Support ->
-                    Phosphor.ticket
-    in
-    li []
-        [ Html.button
-            [ type_ "button"
-            , onClick (PickedScenario id)
-            , attribute "aria-current" (boolString (id == current))
-            , title scenario.description
-            , class rowClass
-            ]
-            [ span [ class "grid size-8 shrink-0 place-items-center rounded-lg bg-primary/15 text-primary" ] [ glyphOf Phosphor.Regular "size-4" glyph ]
-            , span [ class "grid min-w-0 flex-1 grid-cols-1 leading-tight" ]
-                [ span [ class "truncate font-medium" ] [ text scenario.title ]
-                , span [ class "truncate text-xs text-muted-foreground" ] [ text scenario.description ]
-                ]
-            ]
-        ]
-
-
-{-| What the page sends for the first sample.
--}
-viewDecisionRequest : String -> Scenario.Scenario -> Html Msg
-viewDecisionRequest model scenario =
-    case scenario.samples of
-        sample :: _ ->
-            pre [ class "max-h-96 scrollbar-thin overflow-auto rounded-lg border bg-background p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap" ]
-                [ text ("POST /v1/systemone\n\n" ++ Json.Encode.encode 2 (Ollama.Decision.encode (decisionRequest model scenario sample))) ]
-
-        [] ->
-            text ""
-
-
-viewSample : String -> Scenario.Sample -> Outcome -> Html Msg
-viewSample model sample outcome =
-    div [ class "rounded-lg border bg-background" ]
-        [ div [ class "grid gap-1 px-3 py-2" ]
-            [ div [ class "flex items-center gap-2" ]
-                [ h3 [ class "truncate font-medium" ] [ text sample.title ]
-                , span [ class "truncate text-xs text-muted-foreground" ] [ text sample.from ]
-                , case outcome of
-                    Answered { result, ms } ->
-                        span [ class "ml-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground tabular-nums" ]
-                            [ text (String.fromInt ms ++ " ms")
-                            , Badge.new
-                                |> Badge.text result.summary
-                                |> Badge.toHtml []
+                            -- The browser can't send anything else in a header.
+                            , attribute "pattern" "\\s*[!-~]*\\s*"
+                            , title "Letters, digits and symbols, without spaces"
                             ]
+                        , p [ class "text-xs text-muted-foreground" ] [ text "Kept in this browser, unencrypted." ]
+                        ]
+                    ]
+                |> Card.footer [ class "gap-3" ]
+                    [ Button.new
+                        |> Button.text "Save"
+                        |> Button.toHtml [ type_ "submit", disabled (busy || form == settings) ]
+                    , p [ class "text-xs text-muted-foreground" ]
+                        [ text
+                            (if busy then
+                                "A chat is in progress: finish or stop it first."
 
-                    _ ->
-                        text ""
-                ]
-            , p [ class "leading-[1.15rem] text-muted-foreground" ] [ text sample.body ]
-            ]
-        , case outcome of
-            Queued ->
-                p [ class "border-t px-3 py-2 text-xs text-muted-foreground" ] [ text "Not asked yet." ]
-
-            Asking ->
-                p [ class "flex items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground" ] [ Spinner.view [ class "size-3!" ], text (model ++ " is deciding…") ]
-
-            Answered { result } ->
-                div [ class "grid gap-x-6 gap-y-3 border-t px-3 py-2.5 xl:grid-cols-2" ] (List.map viewDecision result.answers)
-
-            Unanswered error ->
-                p [ class "border-t bg-destructive/10 px-3 py-2 text-xs text-destructive" ] [ text (decisionError model error) ]
-        ]
-
-
-{-| An answer: what was picked, how sure the model was, and a bar per option.
--}
-viewDecision : Scenario.Answer -> Html Msg
-viewDecision answer =
-    div [ class "grid content-start gap-1" ]
-        [ div [ class "flex items-center gap-2" ]
-            [ span [ class "font-medium" ] [ text answer.question ]
-            , Badge.new
-                |> Badge.text (Scenario.title answer.picked)
-                |> Badge.secondary
-                |> Badge.toHtml []
-            , span [ class "ml-auto font-mono text-[11px] text-muted-foreground" ] [ text answer.note ]
-            ]
-        , div [ class "grid gap-0.5" ]
-            (List.map
-                (\( label, probability ) ->
-                    viewMeter (label == answer.picked) label (100 * probability) (String.fromInt (round (100 * probability)) ++ "%")
-                )
-                answer.bars
-            )
-        ]
-
-
-{-| A labelled bar with its value, one line high.
--}
-viewMeter : Bool -> String -> Float -> String -> Html msg
-viewMeter strong label percentage shown =
-    div
-        [ class "grid grid-cols-[7.5rem_minmax(0,1fr)_3.25rem] items-center gap-2 text-xs"
-        , classList [ ( "text-muted-foreground", not strong ) ]
-        ]
-        [ span [ class "truncate", title label ] [ text label ]
-        , Progress.new percentage
-            |> Progress.toHtml
-                [ attribute "aria-label" label
-                , class
-                    (if strong then
-                        ""
-
-                     else
-                        "[&_[data-slot=progress-indicator]]:bg-muted-foreground/50"
-                    )
-                ]
-        , span [ class "text-right font-mono text-[11px] tabular-nums" ] [ text shown ]
-        ]
-
-
-{-| Each sample's request time, the first one including the model's warm-up.
--}
-viewTimings : Deciding -> Scenario.Scenario -> Html Msg
-viewTimings deciding scenario =
-    let
-        times =
-            List.map2
-                (\sample outcome ->
-                    case outcome of
-                        Answered { ms } ->
-                            Just ( sample.title, ms )
-
-                        _ ->
-                            Nothing
-                )
-                scenario.samples
-                deciding.outcomes
-                |> List.filterMap identity
-
-        warm =
-            case times of
-                _ :: ((_ :: _) as rest) ->
-                    rest
-
-                _ ->
-                    times
-
-        average =
-            if List.isEmpty warm then
-                Nothing
-
-            else
-                Just (toFloat (List.sum (List.map Tuple.second warm)) / toFloat (List.length warm))
-
-        slowest =
-            List.maximum (List.map Tuple.second times)
-
-        stat label value =
-            div [ class "flex justify-between gap-3 py-0.5" ]
-                [ span [ class "text-muted-foreground" ] [ text label ]
-                , span [ class "font-mono tabular-nums" ] [ text (Maybe.withDefault "—" value) ]
-                ]
-
-        milliseconds ms =
-            String.fromInt ms ++ " ms"
-    in
-    aside [ attribute "aria-label" "Timings", class "flex w-72 shrink-0 flex-col border-l bg-background max-lg:hidden" ]
-        [ viewBar [ h2 [ class "text-sm font-medium" ] [ text "Timings" ] ]
-        , div [ class "grid gap-3 p-3" ]
-            [ div [ class "text-xs" ]
-                [ stat "Total"
-                    (if List.isEmpty times then
-                        Nothing
-
-                     else
-                        Just (Scenario.fixed (toFloat (List.sum (List.map Tuple.second times)) / 1000) ++ " s")
-                    )
-                , stat "Average, after warm-up" (Maybe.map (round >> milliseconds) average)
-                , stat "Decisions per second" (Maybe.map (\ms -> String.fromFloat (toFloat (round (toFloat scenario.count * 10000 / ms)) / 10)) average)
-                , stat "Fastest" (List.minimum (List.map Tuple.second times) |> Maybe.map milliseconds)
-                , stat "Slowest" (Maybe.map milliseconds slowest)
-                ]
-            , Separator.new |> Separator.toHtml []
-            , div [ class "grid gap-1" ]
-                (List.map
-                    (\( name, ms ) -> viewMeter (Just ms == slowest) name (100 * toFloat ms / toFloat (Maybe.withDefault ms slowest)) (milliseconds ms))
-                    times
-                )
+                             else
+                                ""
+                            )
+                        ]
+                    ]
+                |> Card.toHtml [ class "mx-auto w-full max-w-lg" ]
             ]
         ]
-
-
-decisionError : String -> Ollama.Client.Error -> String
-decisionError model error =
-    case error of
-        Ollama.Client.BadStatus { status } ->
-            if status == 404 then
-                ollamaError error ++ ". Pull it with “ollama pull " ++ model ++ "”."
-
-            else
-                ollamaError error
-
-        _ ->
-            ollamaError error
 
 
 viewBootError : Json.Decode.Error -> Html msg

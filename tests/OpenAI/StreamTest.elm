@@ -1,28 +1,28 @@
-module Ollama.StreamTest exposing (suite)
+module OpenAI.StreamTest exposing (suite)
 
 import Expect
 import Json.Decode as Decode
 import Json.Encode as Encode
-import Ollama.Client as Client
-import Ollama.Stream as Stream
+import OpenAI.Client as Client
+import OpenAI.Stream as Stream
 import Test
 
 
 suite : Test.Test
 suite =
-    Test.describe "Ollama.Stream"
+    Test.describe "OpenAI.Stream"
         [ Test.test "start sends the URL, headers and body" <|
             \() ->
                 Stream.start identity
-                    (Client.cloud "secret")
-                    { id = "1", path = "/api/chat", body = Encode.object [ ( "model", Encode.string "qwen" ) ] }
+                    { url = "https://api.openai.com", key = Just "secret" }
+                    { id = "1", path = "/v1/chat/completions", body = Encode.object [ ( "model", Encode.string "gpt-6-luna" ) ] }
                     |> Encode.encode 0
-                    |> Expect.equal """{"tag":"Start","id":"1","url":"https://ollama.com/api/chat","headers":{"Authorization":"Bearer secret"},"body":{"model":"qwen"}}"""
-        , Test.test "start to a local server sends no headers" <|
+                    |> Expect.equal """{"tag":"Start","id":"1","url":"https://api.openai.com/v1/chat/completions","headers":{"Authorization":"Bearer secret"},"body":{"model":"gpt-6-luna"}}"""
+        , Test.test "start without a key sends no headers, to the page's origin" <|
             \() ->
-                Stream.start identity Client.local { id = "2", path = "/api/generate", body = Encode.null }
+                Stream.start identity { url = "", key = Nothing } { id = "2", path = "/v1/chat/completions", body = Encode.null }
                     |> Encode.encode 0
-                    |> Expect.equal """{"tag":"Start","id":"2","url":"http://localhost:11434/api/generate","headers":{},"body":null}"""
+                    |> Expect.equal """{"tag":"Start","id":"2","url":"/v1/chat/completions","headers":{},"body":null}"""
         , Test.test "abort hands back the id and controller" <|
             \() ->
                 Stream.abort identity { id = "1", controller = Encode.object [ ( "opaque", Encode.bool True ) ] }
@@ -38,8 +38,8 @@ suite =
                         Expect.fail (Debug.toString other)
         , Test.test "decodes a Line as the raw string" <|
             \() ->
-                Decode.decodeString Stream.decoder """{"tag":"Line","id":"1","line":"{\\"done\\":false}"}"""
-                    |> Expect.equal (Ok (Stream.Line { id = "1", line = """{"done":false}""" }))
+                Decode.decodeString Stream.decoder """{"tag":"Line","id":"1","line":"data: {\\"choices\\":[]}"}"""
+                    |> Expect.equal (Ok (Stream.Line { id = "1", line = """data: {"choices":[]}""" }))
         , Test.test "decodes Ended" <|
             \() ->
                 Decode.decodeString Stream.decoder """{"tag":"Ended","id":"1"}"""
