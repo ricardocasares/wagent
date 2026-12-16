@@ -27,6 +27,6 @@ bun run test   # Elm tests
 bun run build  # type check and build into dist/
 ```
 
-GitHub Pages serves the `gh-pages` branch, which holds the contents of `dist/`. The build uses relative paths, so any static host works.
+Every push to `main` is tested, built and deployed to GitHub Pages (`.github/workflows/ci.yml`); pull requests are tested and built. The build uses relative paths, so any static host works.
 
 [AGENTS.md](AGENTS.md) describes the architecture and conventions.
