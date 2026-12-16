@@ -3,7 +3,8 @@ module InteropDefinitions exposing (Decoded, Flags, FromElm(..), ToElm(..), inte
 import Base64
 import Bytes
 import Json.Decode
-import OpenAI.Stream
+import Json.Encode
+import LanguageModel
 import Theme
 import Time
 import TsJson.Decode as TsDecode
@@ -36,16 +37,17 @@ type FromElm
     | OpenDatabase { name : String }
     | ReadDatabase Json.Decode.Value
     | WriteDatabase { db : Json.Decode.Value, entries : List { key : String, value : Maybe String } }
-    | Fetch OpenAI.Stream.Request
-    | AbortFetch Json.Decode.Value
+    | CheckModel
+    | DownloadModel -- only right after a click: Chrome wants the user to ask for it
+    | Prompt LanguageModel.Request
+    | AbortPrompt Json.Decode.Value
     | DecodeMedia { key : String, video : Bool, data : Bytes.Bytes }
-    | EncodeVoice { id : Int, pcm : Bytes.Bytes } -- 16-bit, mono, 24 kHz, as `OpenAI.Speech` gives it
 
 
 fromElm : TsEncode.Encoder FromElm
 fromElm =
     TsEncode.union
-        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vFetch vAbort vDecode vVoice value ->
+        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vCheck vDownload vPrompt vAbort vDecode value ->
             case value of
                 ReadLocalStorage key ->
                     vRead key
@@ -71,17 +73,20 @@ fromElm =
                 WriteDatabase request ->
                     vWriteDb request
 
-                Fetch request ->
-                    vFetch request
+                CheckModel ->
+                    vCheck
 
-                AbortFetch controller ->
+                DownloadModel ->
+                    vDownload
+
+                Prompt request ->
+                    vPrompt request
+
+                AbortPrompt controller ->
                     vAbort controller
 
                 DecodeMedia file ->
                     vDecode file
-
-                EncodeVoice speech ->
-                    vVoice speech
         )
         |> TsEncode.variantTagged "ReadLocalStorage"
             (TsEncode.object [ TsEncode.required "key" identity TsEncode.string ])
@@ -119,16 +124,34 @@ fromElm =
                     )
                 ]
             )
-        |> TsEncode.variantTagged "Fetch"
+        |> TsEncode.variant0 "CheckModel"
+        |> TsEncode.variant0 "DownloadModel"
+        |> TsEncode.variantTagged "Prompt"
             (TsEncode.object
                 [ TsEncode.required "id" .id TsEncode.string
-                , TsEncode.required "url" .url TsEncode.string
-                , TsEncode.required "method" .method TsEncode.string
-                , TsEncode.required "headers" .headers (TsEncode.list (TsEncode.tuple TsEncode.string TsEncode.string))
-                , TsEncode.required "body" .body TsEncode.string
+                , TsEncode.required "system" .system TsEncode.string
+                , TsEncode.required "tools"
+                    .tools
+                    (TsEncode.list
+                        (TsEncode.object
+                            [ TsEncode.required "name" .name TsEncode.string
+                            , TsEncode.required "description" .description TsEncode.string
+                            , TsEncode.required "parameters" .parameters TsEncode.value
+                            ]
+                        )
+                    )
+                , TsEncode.required "messages"
+                    .messages
+                    (TsEncode.list
+                        (TsEncode.object
+                            [ TsEncode.required "role" .role role
+                            , TsEncode.required "content" .content (TsEncode.list part)
+                            ]
+                        )
+                    )
                 ]
             )
-        |> TsEncode.variantTagged "AbortFetch"
+        |> TsEncode.variantTagged "AbortPrompt"
             (TsEncode.object [ TsEncode.required "controller" identity TsEncode.value ])
         |> TsEncode.variantTagged "DecodeMedia"
             (TsEncode.object
@@ -137,10 +160,60 @@ fromElm =
                 , TsEncode.required "data" .data bytesEncoder
                 ]
             )
-        |> TsEncode.variantTagged "EncodeVoice"
+        |> TsEncode.buildUnion
+
+
+role : TsEncode.Encoder LanguageModel.Role
+role =
+    TsEncode.union
+        (\vUser vAssistant value ->
+            case value of
+                LanguageModel.TheUser ->
+                    vUser
+
+                LanguageModel.TheAssistant ->
+                    vAssistant
+        )
+        |> TsEncode.variantLiteral (Json.Encode.string "User")
+        |> TsEncode.variantLiteral (Json.Encode.string "Assistant")
+        |> TsEncode.buildUnion
+
+
+part : TsEncode.Encoder LanguageModel.Part
+part =
+    TsEncode.union
+        (\vText vImage vAudio vCall vResponse value ->
+            case value of
+                LanguageModel.Text text ->
+                    vText text
+
+                LanguageModel.Image image ->
+                    vImage image
+
+                LanguageModel.Audio audio ->
+                    vAudio audio
+
+                LanguageModel.ToolCall call ->
+                    vCall call
+
+                LanguageModel.ToolResponse response ->
+                    vResponse response
+        )
+        |> TsEncode.variantTagged "Text" TsEncode.string
+        |> TsEncode.variantTagged "Image" bytesEncoder
+        |> TsEncode.variantTagged "Audio" bytesEncoder
+        |> TsEncode.variantTagged "ToolCall"
             (TsEncode.object
-                [ TsEncode.required "id" .id TsEncode.int
-                , TsEncode.required "pcm" .pcm bytesEncoder
+                [ TsEncode.required "id" .id TsEncode.string
+                , TsEncode.required "name" .name TsEncode.string
+                , TsEncode.required "arguments" .arguments TsEncode.value
+                ]
+            )
+        |> TsEncode.variantTagged "ToolResponse"
+            (TsEncode.object
+                [ TsEncode.required "id" .id TsEncode.string
+                , TsEncode.required "name" .name TsEncode.string
+                , TsEncode.required "content" .content TsEncode.string
                 ]
             )
         |> TsEncode.buildUnion
@@ -170,17 +243,20 @@ type ToElm
     | DatabaseReadErr { error : String }
     | DatabaseWriteOk
     | DatabaseWriteErr { error : String }
-    | FetchStarted { id : String, controller : Json.Decode.Value } -- then a response, its text in chunks and `FetchOk`, or `FetchErr` at any point
-    | FetchResponse { id : String, status : Int }
-    | FetchChunk { id : String, text : String }
-    | FetchOk { id : String }
-    | FetchErr { id : String, error : String }
-    | FetchAbortOk
-    | FetchAbortErr { error : String }
+    | ModelCheckOk { availability : LanguageModel.Availability }
+    | ModelCheckErr { error : String }
+    | ModelDownloadProgress { loaded : Float } -- from 0 to 1, then `ModelDownloadOk` or `ModelDownloadErr`
+    | ModelDownloadOk
+    | ModelDownloadErr { error : String }
+    | PromptStarted { id : String, controller : Json.Decode.Value } -- then the answer in pieces of text and calls and `PromptOk`, or `PromptErr` at any point
+    | PromptText { id : String, text : String }
+    | PromptCall { id : String, call : LanguageModel.Call }
+    | PromptOk { id : String }
+    | PromptErr { id : String, error : String }
+    | PromptAbortOk
+    | PromptAbortErr { error : String }
     | MediaDecodeOk { key : String, media : Decoded }
     | MediaDecodeErr { key : String, error : String }
-    | VoiceEncodeOk { id : Int, packets : List Bytes.Bytes, waveform : Bytes.Bytes } -- Opus, 20 ms each
-    | VoiceEncodeErr { id : Int, error : String }
 
 
 {-| What models can take in of a video or an audio file: JPEG stills spread
@@ -236,29 +312,52 @@ toElm =
         , ( "DatabaseReadErr", TsDecode.map (\error -> DatabaseReadErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "DatabaseWriteOk", TsDecode.succeed DatabaseWriteOk )
         , ( "DatabaseWriteErr", TsDecode.map (\error -> DatabaseWriteErr { error = error }) (TsDecode.field "error" TsDecode.string) )
-        , ( "FetchStarted"
-          , TsDecode.map2 (\id controller -> FetchStarted { id = id, controller = controller })
+        , ( "ModelCheckOk"
+          , TsDecode.map (\availability -> ModelCheckOk { availability = availability })
+                (TsDecode.field "availability"
+                    (TsDecode.stringUnion
+                        [ ( "Unsupported", LanguageModel.Unsupported )
+                        , ( "Toolless", LanguageModel.Toolless )
+                        , ( "Unavailable", LanguageModel.Unavailable )
+                        , ( "Downloadable", LanguageModel.Downloadable )
+                        , ( "Available", LanguageModel.Available )
+                        ]
+                    )
+                )
+          )
+        , ( "ModelCheckErr", TsDecode.map (\error -> ModelCheckErr { error = error }) (TsDecode.field "error" TsDecode.string) )
+        , ( "ModelDownloadProgress", TsDecode.map (\loaded -> ModelDownloadProgress { loaded = loaded }) (TsDecode.field "loaded" TsDecode.float) )
+        , ( "ModelDownloadOk", TsDecode.succeed ModelDownloadOk )
+        , ( "ModelDownloadErr", TsDecode.map (\error -> ModelDownloadErr { error = error }) (TsDecode.field "error" TsDecode.string) )
+        , ( "PromptStarted"
+          , TsDecode.map2 (\id controller -> PromptStarted { id = id, controller = controller })
                 (TsDecode.field "id" TsDecode.string)
                 (TsDecode.field "controller" TsDecode.value)
           )
-        , ( "FetchResponse"
-          , TsDecode.map2 (\id status -> FetchResponse { id = id, status = status })
-                (TsDecode.field "id" TsDecode.string)
-                (TsDecode.field "status" TsDecode.int)
-          )
-        , ( "FetchChunk"
-          , TsDecode.map2 (\id text -> FetchChunk { id = id, text = text })
+        , ( "PromptText"
+          , TsDecode.map2 (\id text -> PromptText { id = id, text = text })
                 (TsDecode.field "id" TsDecode.string)
                 (TsDecode.field "text" TsDecode.string)
           )
-        , ( "FetchOk", TsDecode.map (\id -> FetchOk { id = id }) (TsDecode.field "id" TsDecode.string) )
-        , ( "FetchErr"
-          , TsDecode.map2 (\id error -> FetchErr { id = id, error = error })
+        , ( "PromptCall"
+          , TsDecode.map2 (\id call -> PromptCall { id = id, call = call })
+                (TsDecode.field "id" TsDecode.string)
+                (TsDecode.field "call"
+                    (TsDecode.map3 LanguageModel.Call
+                        (TsDecode.field "id" TsDecode.string)
+                        (TsDecode.field "name" TsDecode.string)
+                        (TsDecode.field "arguments" TsDecode.value)
+                    )
+                )
+          )
+        , ( "PromptOk", TsDecode.map (\id -> PromptOk { id = id }) (TsDecode.field "id" TsDecode.string) )
+        , ( "PromptErr"
+          , TsDecode.map2 (\id error -> PromptErr { id = id, error = error })
                 (TsDecode.field "id" TsDecode.string)
                 (TsDecode.field "error" TsDecode.string)
           )
-        , ( "FetchAbortOk", TsDecode.succeed FetchAbortOk )
-        , ( "FetchAbortErr", TsDecode.map (\error -> FetchAbortErr { error = error }) (TsDecode.field "error" TsDecode.string) )
+        , ( "PromptAbortOk", TsDecode.succeed PromptAbortOk )
+        , ( "PromptAbortErr", TsDecode.map (\error -> PromptAbortErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "MediaDecodeOk"
           , TsDecode.map2 (\key media -> MediaDecodeOk { key = key, media = media })
                 (TsDecode.field "key" TsDecode.string)
@@ -271,17 +370,6 @@ toElm =
         , ( "MediaDecodeErr"
           , TsDecode.map2 (\key error -> MediaDecodeErr { key = key, error = error })
                 (TsDecode.field "key" TsDecode.string)
-                (TsDecode.field "error" TsDecode.string)
-          )
-        , ( "VoiceEncodeOk"
-          , TsDecode.map3 (\id packets waveform -> VoiceEncodeOk { id = id, packets = packets, waveform = waveform })
-                (TsDecode.field "id" TsDecode.int)
-                (TsDecode.field "packets" (TsDecode.list bytesDecoder))
-                (TsDecode.field "waveform" bytesDecoder)
-          )
-        , ( "VoiceEncodeErr"
-          , TsDecode.map2 (\id error -> VoiceEncodeErr { id = id, error = error })
-                (TsDecode.field "id" TsDecode.int)
                 (TsDecode.field "error" TsDecode.string)
           )
         , ( "SocketClosed"

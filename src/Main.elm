@@ -9,29 +9,21 @@ import Bytes
 import Dict
 import File
 import File.Select
-import Html exposing (Attribute, Html, a, aside, audio, code, details, div, form, h1, h2, h3, header, img, label, li, main_, nav, ol, p, pre, section, span, summary, text, ul, video)
-import Html.Attributes exposing (alt, attribute, autocomplete, checked, class, classList, controls, disabled, download, href, id, placeholder, rel, rows, selected, src, target, title, type_, value)
-import Html.Events exposing (onCheck, onClick, onInput, onSubmit)
+import Html exposing (Attribute, Html, a, aside, audio, code, div, form, h1, h2, h3, header, img, label, li, main_, nav, ol, p, pre, section, span, text, ul, video)
+import Html.Attributes exposing (alt, attribute, autocomplete, class, classList, controls, disabled, download, href, id, placeholder, rel, rows, src, target, title, type_, value)
+import Html.Events exposing (onClick, onInput, onSubmit)
 import Html.Keyed
 import Html.Lazy
 import Http
 import InteropDefinitions
 import InteropPorts
 import Json.Decode
-import Json.Encode
-import Ogg
-import OpenAI.Audio
-import OpenAI.Chat
-import OpenAI.Client
-import OpenAI.Models
-import OpenAI.Speech
-import OpenAI.Stream
+import LanguageModel
 import Phosphor
 import Process
 import QRCode
 import Route
 import Set
-import Settings
 import Svg.Attributes
 import Task
 import Theme
@@ -47,12 +39,10 @@ import UI.Empty as Empty
 import UI.Input as Input
 import UI.InputGroup as InputGroup
 import UI.MessageScroller as MessageScroller
-import UI.NativeSelect as NativeSelect
 import UI.Popover as Popover
 import UI.Progress as Progress
 import UI.Separator as Separator
 import UI.Spinner as Spinner
-import UI.Switch as Switch
 import UI.ToggleGroup as ToggleGroup
 import Url
 import WhatsApp.AppState as AppState
@@ -100,9 +90,7 @@ type alias App =
     , phone : String
     , name : String
     , edits : Int
-    , settings : Settings.Settings
-    , form : Settings.Settings -- the settings page's, until they're saved
-    , openai : OpenAIChat
+    , assistant : Assistant
     }
 
 
@@ -122,72 +110,63 @@ type alias Edges =
     { start : Bool, end : Bool }
 
 
-{-| The OpenAI page: a chat with a model on the server in the settings. `attached` waits
+{-| The assistant's page: a chat with the model built into Chrome. `attached` waits
 for the next prompt; `files` are those that went with earlier ones, each `at`
 its prompt's place in the history, and the model knows them by their number in
-this list. `saved` is the model picked last, by name, also in earlier visits. `sent` counts the requests sent, to give each reply's stream its
-own id.
+this list. `sent` counts the requests sent, to give each reply its own id.
 -}
-type alias OpenAIChat =
-    { models : OpenAIModels
-    , saved : Maybe String
-    , history : List OpenAI.Chat.Message
+type alias Assistant =
+    { model : Readiness
+    , history : List LanguageModel.Message
     , prompt : String
     , attached : List Tools.Attached
     , files : List { at : Int, file : Tools.Attached }
-    , think : Bool
     , sent : Int
     , turn : Turn
     }
 
 
-{-| The server's chat models, listed when the page first opens, and the ones
-that speak and transcribe, if there are any.
+{-| What we know of Chrome's model: the app asks when the page first opens.
 -}
-type OpenAIModels
-    = NotListed
-    | Listing
-    | Listed { all : List OpenAI.Models.Model, selected : OpenAI.Models.Model, speaker : Maybe OpenAI.Models.Model, listener : Maybe OpenAI.Models.Model }
-    | NoModels
-    | Unreachable OpenAI.Client.Error
+type Readiness
+    = Unchecked
+    | Checking
+    | Checked LanguageModel.Availability
+    | Installing Float -- how much is here, from 0 to 1
 
 
-{-| The reply in progress: asked for (until TS hands over the stream's
-`AbortController`), then arriving. Events for any other stream id are from
-streams this page already finished with. A message the model wants to send
-waits for the user's word, a voice message for its sound before that, and a
-file it wants to open for the file, with the calls that came after it. A group
-waits for the user's word, and then for WhatsApp to create it. `id` tells a
-recording from one that was stopped.
+{-| The reply in progress: asked for (until TS hands over its
+`AbortController`), then arriving. Events for any other id are from replies
+this page already finished with. A message the model wants to send waits for
+the user's word, and a file it wants to open for the file, with the calls that
+came after it. A group waits for the user's word, and then for WhatsApp to
+create it.
 -}
 type Turn
     = Idle
     | Starting String
     | Arriving Arrival
-    | Confirming { message : Tools.Message, rest : List OpenAI.Chat.Call }
-    | Recording { id : Int, jid : String, name : String, text : String, rest : List OpenAI.Chat.Call }
-    | Opening { entry : Chat.Entry, stage : Stage, rest : List OpenAI.Chat.Call }
-    | Gathering { group : Tools.NewGroup, rest : List OpenAI.Chat.Call }
-    | Creating { group : Tools.NewGroup, rest : List OpenAI.Chat.Call }
+    | Confirming { message : Tools.Message, rest : List LanguageModel.Call }
+    | Opening { entry : Chat.Entry, stage : Stage, rest : List LanguageModel.Call }
+    | Gathering { group : Tools.NewGroup, rest : List LanguageModel.Call }
+    | Creating { group : Tools.NewGroup, rest : List LanguageModel.Call }
 
 
-{-| A reply on its way: `partial` is what the lines of `stream` made so far.
+{-| A reply on its way: `partial` is what arrived so far.
 -}
 type alias Arrival =
     { id : String
     , controller : Json.Decode.Value
-    , stream : OpenAI.Stream.Stream
-    , partial : OpenAI.Chat.Answer
+    , partial : LanguageModel.Answer
     }
 
 
-{-| What a file still needs before a model can take it in: to get here, to be
-decoded by the browser (video and audio), and its sound transcribed.
+{-| What a file still needs before a model can take it in: to get here, and to
+be decoded by the browser (video and audio).
 -}
 type Stage
     = Downloading
     | Decoding
-    | Transcribing InteropDefinitions.Decoded
 
 
 {-| What sending does: the draft goes out as a new message or as a reply to
@@ -232,7 +211,9 @@ type Error
     | BadMessage Json.Decode.Error
     | SocketFailed String
     | DatabaseFailed String
-    | OpenAIFailed OpenAI.Client.Error
+    | CheckFailed String
+    | DownloadFailed String
+    | PromptFailed String
     | AbortFailed String
 
 
@@ -268,7 +249,6 @@ type Effect
     | SelectFile
     | ReadFile File.File
     | Delay Float Msg -- `Delay 0` lets the browser render before `msg`
-    | ListOpenAIModels Settings.Settings
     | SelectAttachments
     | ReadAttachments (List File.File)
     | ScrollToEnd MessageScroller.Behavior
@@ -276,8 +256,6 @@ type Effect
     | MarkPlace String -- a row's id
     | RestorePlace MessageScroller.Place
     | Focus String
-    | Transcribe { settings : Settings.Settings, key : String, request : OpenAI.Audio.Request }
-    | Speak { settings : Settings.Settings, id : Int, request : OpenAI.Speech.Request }
 
 
 perform : Nav.Key -> Effect -> Cmd Msg
@@ -326,9 +304,6 @@ perform key effect =
         Delay ms msg ->
             Task.perform (\_ -> msg) (Process.sleep ms)
 
-        ListOpenAIModels settings ->
-            OpenAI.Models.list (Settings.config settings) (GotOpenAIModels settings)
-
         SelectAttachments ->
             File.Select.files [] PickedAttachments
 
@@ -349,12 +324,6 @@ perform key effect =
 
         Focus field ->
             Browser.Dom.focus field |> Task.attempt Arrived
-
-        Transcribe transcription ->
-            OpenAI.Audio.transcribe (Settings.config transcription.settings) transcription.request (Transcribed transcription.key)
-
-        Speak speech ->
-            OpenAI.Speech.speak (Settings.config speech.settings) speech.request (Spoke speech.id)
 
 
 {-| Browsers leave the type of files they don't know empty.
@@ -415,21 +384,21 @@ init : Client.Server -> Json.Decode.Value -> Url.Url -> () -> ( Model, Effect )
 init server flagsJson url () =
     case InteropPorts.decodeFlags flagsJson of
         Ok flags ->
-            -- Reading the settings enters the page: what it asks OpenAI depends on them.
-            ( Running (initApp server flags url)
-            , Batch
-                [ SendToJs (InteropDefinitions.ReadLocalStorage themeStorageKey)
-                , SendToJs (InteropDefinitions.ReadLocalStorage modelStorageKey)
-                , SendToJs (InteropDefinitions.ReadLocalStorage settingsStorageKey)
-                , SendToJs (InteropDefinitions.OpenDatabase { name = "ollapp.whatsapp" })
-                ]
-            )
+            entered (initApp server flags url)
+                |> Tuple.mapBoth Running
+                    (\effect ->
+                        Batch
+                            [ SendToJs (InteropDefinitions.ReadLocalStorage themeStorageKey)
+                            , SendToJs (InteropDefinitions.OpenDatabase { name = "ollapp.whatsapp" })
+                            , effect
+                            ]
+                    )
 
         Err error ->
             ( FailedToBoot error, NoEffect )
 
 
-{-| The scrolling element of the page's transcript: a chat's, or OpenAI's.
+{-| The scrolling element of the page's transcript: a chat's, or the assistant's.
 -}
 transcript : String
 transcript =
@@ -455,16 +424,6 @@ themeStorageKey =
     "ollapp.theme"
 
 
-modelStorageKey : String
-modelStorageKey =
-    "ollapp.model"
-
-
-settingsStorageKey : String
-settingsStorageKey =
-    "ollapp.settings"
-
-
 initApp : Client.Server -> InteropDefinitions.Flags -> Url.Url -> App
 initApp server flags url =
     { route = Route.fromUrl url
@@ -485,16 +444,12 @@ initApp server flags url =
     , phone = ""
     , name = ""
     , edits = 0
-    , settings = Settings.default
-    , form = Settings.default
-    , openai =
-        { models = NotListed
-        , saved = Nothing
+    , assistant =
+        { model = Unchecked
         , history = []
         , prompt = ""
         , attached = []
         , files = []
-        , think = True
         , sent = 0
         , turn = Idle
         }
@@ -534,8 +489,6 @@ type Msg
     | ClickedDelete String
     | ClickedCancel
     | Fetched Client.Transfer (Result String Bytes.Bytes)
-    | Transcribed String (Result OpenAI.Client.Error String)
-    | Spoke Int (Result OpenAI.Client.Error Bytes.Bytes)
     | Resumed
     | ClickedAttach
     | PickedFile File.File
@@ -548,10 +501,7 @@ type Msg
     | SavedName
     | StoppedTyping Int
     | VisibilityChanged Browser.Events.Visibility
-    | GotOpenAIModels Settings.Settings (Result OpenAI.Client.Error (List OpenAI.Models.Model))
-    | ClickedRetryModels
-    | PickedModel String
-    | ToggledThink Bool
+    | ClickedDownloadModel
     | ChangedPrompt String
     | ClickedAttachToPrompt
     | PickedAttachments File.File (List File.File)
@@ -562,8 +512,6 @@ type Msg
     | ApprovedMessage
     | DeclinedMessage
     | ClickedNewChat
-    | ChangedToken String
-    | SavedSettings
 
 
 update : Msg -> Model -> ( Model, Effect )
@@ -589,144 +537,84 @@ updateApp msg app =
         UrlChanged url ->
             entered { app | route = Route.fromUrl url, edges = resting }
 
-        GotToElm (InteropDefinitions.FetchStarted { id, controller }) ->
-            if app.openai.turn == Starting id then
-                ( turned (Arriving { id = id, controller = controller, stream = OpenAI.Stream.open, partial = nothing }) app, MeasureTranscript )
+        GotToElm (InteropDefinitions.ModelCheckOk { availability }) ->
+            ( modelled (Checked availability) app, NoEffect )
+
+        GotToElm (InteropDefinitions.ModelCheckErr { error }) ->
+            ( modelled (Checked LanguageModel.Unavailable) { app | error = Just (CheckFailed error) }, NoEffect )
+
+        ClickedDownloadModel ->
+            ( modelled (Installing 0) app, SendToJs InteropDefinitions.DownloadModel )
+
+        GotToElm (InteropDefinitions.ModelDownloadProgress { loaded }) ->
+            ( modelled (Installing loaded) app, NoEffect )
+
+        GotToElm InteropDefinitions.ModelDownloadOk ->
+            ( modelled (Checked LanguageModel.Available) app, NoEffect )
+
+        GotToElm (InteropDefinitions.ModelDownloadErr { error }) ->
+            ( modelled (Checked LanguageModel.Downloadable) { app | error = Just (DownloadFailed error) }, NoEffect )
+
+        GotToElm (InteropDefinitions.PromptStarted { id, controller }) ->
+            if app.assistant.turn == Starting id then
+                ( turned (Arriving { id = id, controller = controller, partial = LanguageModel.nothing }) app, MeasureTranscript )
 
             else
                 ( app, NoEffect )
 
-        GotToElm (InteropDefinitions.FetchResponse { id, status }) ->
-            app |> streamed id (\arrival -> ( turned (Arriving { arrival | stream = OpenAI.Stream.respond status }) app, NoEffect ))
+        GotToElm (InteropDefinitions.PromptText { id, text }) ->
+            app |> streamed id (\({ partial } as arrival) -> ( turned (Arriving { arrival | partial = { partial | content = partial.content ++ text } }) app, NoEffect ))
 
-        GotToElm (InteropDefinitions.FetchChunk { id, text }) ->
+        GotToElm (InteropDefinitions.PromptCall { id, call }) ->
+            app |> streamed id (\({ partial } as arrival) -> ( turned (Arriving { arrival | partial = { partial | calls = partial.calls ++ [ call ] } }) app, NoEffect ))
+
+        GotToElm (InteropDefinitions.PromptOk { id }) ->
             app
                 |> streamed id
-                    (\arrival ->
+                    (\{ partial } ->
                         let
-                            ( stream, lines ) =
-                                OpenAI.Stream.read text arrival.stream
+                            -- Once a message is out, the model may leave it at that: the page shows what became of it.
+                            settles =
+                                case List.head (List.reverse app.assistant.history) of
+                                    Just (LanguageModel.ToolResult result) ->
+                                        Tools.sent result /= Nothing
+
+                                    _ ->
+                                        False
                         in
-                        progressed { arrival | stream = stream } (List.foldl OpenAI.Chat.step (OpenAI.Chat.Streaming arrival.partial) lines) app
+                        if partial == LanguageModel.nothing && settles then
+                            ( turned Idle app, NoEffect )
+
+                        else if partial == LanguageModel.nothing then
+                            ( concluded partial { app | error = Just (PromptFailed "It had nothing to say. Try asking in another way.") }, NoEffect )
+
+                        else if List.isEmpty partial.calls then
+                            ( concluded partial app, NoEffect )
+
+                        else
+                            let
+                                chat =
+                                    app.assistant
+                            in
+                            -- What the calls find goes back to the model, until it answers.
+                            work partial.calls { app | assistant = { chat | history = chat.history ++ [ LanguageModel.Assistant partial ] } }
                     )
 
-        GotToElm (InteropDefinitions.FetchOk { id }) ->
-            app
-                |> streamed id
-                    (\arrival ->
-                        case OpenAI.Stream.end arrival.stream of
-                            Ok lines ->
-                                progressed arrival (OpenAI.Chat.end (List.foldl OpenAI.Chat.step (OpenAI.Chat.Streaming arrival.partial) lines)) app
+        GotToElm (InteropDefinitions.PromptErr { id, error }) ->
+            app |> streamed id (\{ partial } -> ( concluded partial { app | error = Just (PromptFailed error) }, NoEffect ))
 
-                            Err error ->
-                                ( broken error arrival.partial app, NoEffect )
-                    )
-
-        GotToElm (InteropDefinitions.FetchErr { id }) ->
-            app |> streamed id (\arrival -> ( broken OpenAI.Client.NetworkError arrival.partial app, NoEffect ))
-
-        GotToElm InteropDefinitions.FetchAbortOk ->
+        GotToElm InteropDefinitions.PromptAbortOk ->
             ( app, NoEffect )
 
-        GotToElm (InteropDefinitions.FetchAbortErr { error }) ->
+        GotToElm (InteropDefinitions.PromptAbortErr { error }) ->
             ( { app | error = Just (AbortFailed error) }, NoEffect )
-
-        ChangedToken token ->
-            ( { app | form = { token = token } }, NoEffect )
-
-        SavedSettings ->
-            let
-                settings =
-                    { token = String.trim app.form.token }
-            in
-            if app.openai.turn == Idle then
-                ( configured settings app
-                , SendToJs (InteropDefinitions.WriteLocalStorage { key = settingsStorageKey, value = Just (Json.Encode.encode 0 (Settings.encode settings)) })
-                )
-
-            else
-                ( app, NoEffect )
-
-        GotOpenAIModels settings result ->
-            let
-                chat =
-                    app.openai
-
-                isSaved model =
-                    Just model.name == chat.saved
-
-                models =
-                    case result of
-                        Ok all ->
-                            let
-                                ofKind kind =
-                                    List.filter (\model -> model.kind == kind) all
-                            in
-                            case ofKind OpenAI.Models.Chat of
-                                first :: rest ->
-                                    Listed
-                                        { all = first :: rest
-                                        , selected = first :: rest |> List.filter isSaved |> List.head |> Maybe.withDefault first
-                                        , speaker = List.head (ofKind OpenAI.Models.Speech)
-                                        , listener = List.head (ofKind OpenAI.Models.Transcription)
-                                        }
-
-                                [] ->
-                                    NoModels
-
-                        Err error ->
-                            Unreachable error
-            in
-            if settings /= app.settings then
-                ( app, NoEffect )
-
-            else if chat.saved /= Nothing && Result.map (List.any isSaved) result == Ok False then
-                ( { app | openai = { chat | models = models, saved = Nothing } }
-                , SendToJs (InteropDefinitions.WriteLocalStorage { key = modelStorageKey, value = Nothing })
-                )
-
-            else
-                ( { app | openai = { chat | models = models } }, NoEffect )
-
-        ClickedRetryModels ->
-            let
-                chat =
-                    app.openai
-            in
-            ( { app | openai = { chat | models = Listing } }, ListOpenAIModels app.settings )
-
-        PickedModel name ->
-            let
-                chat =
-                    app.openai
-            in
-            case ( chat.models, chat.turn ) of
-                ( Listed listed, Idle ) ->
-                    case List.filter (\model -> model.name == name) listed.all of
-                        model :: _ ->
-                            ( { app | openai = { chat | models = Listed { listed | selected = model }, saved = Just name } }
-                            , SendToJs (InteropDefinitions.WriteLocalStorage { key = modelStorageKey, value = Just name })
-                            )
-
-                        [] ->
-                            ( app, NoEffect )
-
-                _ ->
-                    ( app, NoEffect )
-
-        ToggledThink think ->
-            let
-                chat =
-                    app.openai
-            in
-            ( { app | openai = { chat | think = think } }, NoEffect )
 
         ChangedPrompt prompt ->
             let
                 chat =
-                    app.openai
+                    app.assistant
             in
-            ( { app | openai = { chat | prompt = prompt } }, MeasureTranscript )
+            ( { app | assistant = { chat | prompt = prompt } }, MeasureTranscript )
 
         ClickedAttachToPrompt ->
             ( app, SelectAttachments )
@@ -737,35 +625,35 @@ updateApp msg app =
         LoadedAttachments files ->
             let
                 chat =
-                    app.openai
+                    app.assistant
             in
-            ( { app | openai = { chat | attached = chat.attached ++ files } }, NoEffect )
+            ( { app | assistant = { chat | attached = chat.attached ++ files } }, NoEffect )
 
         ClickedRemoveAttachment index ->
             let
                 chat =
-                    app.openai
+                    app.assistant
             in
-            ( { app | openai = { chat | attached = List.take index chat.attached ++ List.drop (index + 1) chat.attached } }, NoEffect )
+            ( { app | assistant = { chat | attached = List.take index chat.attached ++ List.drop (index + 1) chat.attached } }, NoEffect )
 
         SentPrompt ->
             let
                 chat =
-                    app.openai
+                    app.assistant
             in
-            case ( chat.models, chat.turn ) of
-                ( Listed _, Idle ) ->
+            case ( chat.model, chat.turn ) of
+                ( Checked LanguageModel.Available, Idle ) ->
                     if String.isEmpty (String.trim chat.prompt) then
                         ( app, NoEffect )
 
                     else
                         ask
                             { app
-                                | openai =
+                                | assistant =
                                     { chat
                                         | history =
                                             chat.history
-                                                ++ [ OpenAI.Chat.User
+                                                ++ [ LanguageModel.User
                                                         { content = chat.prompt
                                                         , images = List.filter isPicture chat.attached |> List.map .content
                                                         }
@@ -781,16 +669,13 @@ updateApp msg app =
                     ( app, NoEffect )
 
         ClickedStop ->
-            case app.openai.turn of
+            case app.assistant.turn of
                 Arriving { controller, partial } ->
-                    -- The turn is over: what still comes of this response is ignored.
-                    ( concluded partial app, Batch [ SendToJs (InteropDefinitions.AbortFetch controller), MeasureTranscript ] )
+                    -- The turn is over: what still comes of this reply is ignored.
+                    ( concluded partial app, Batch [ SendToJs (InteropDefinitions.AbortPrompt controller), MeasureTranscript ] )
 
                 Opening { rest } ->
                     ( stopped ("open_file" :: List.map .name rest) app, NoEffect )
-
-                Recording { rest } ->
-                    ( stopped ("send_message" :: List.map .name rest) app, NoEffect )
 
                 Creating { rest } ->
                     ( app |> settled "create_group" (Err "Stopped before WhatsApp answered: the group may have been created.") |> stopped (List.map .name rest), NoEffect )
@@ -799,7 +684,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
         ApprovedMessage ->
-            case ( app.openai.turn, app.whatsapp ) of
+            case ( app.assistant.turn, app.whatsapp ) of
                 ( Confirming { message, rest }, Ready ready ) ->
                     if Client.status (ready.client ()) == Client.Online then
                         let
@@ -839,7 +724,7 @@ updateApp msg app =
                     ( app, NoEffect )
 
         DeclinedMessage ->
-            case app.openai.turn of
+            case app.assistant.turn of
                 Confirming { message, rest } ->
                     app |> settled (Tools.proposer message.content) (Err "Not sent: declined.") |> work rest
 
@@ -852,11 +737,11 @@ updateApp msg app =
         ClickedNewChat ->
             let
                 chat =
-                    app.openai
+                    app.assistant
             in
             case chat.turn of
                 Idle ->
-                    ( { app | openai = { chat | history = [], files = [], prompt = "", attached = [] } }, NoEffect )
+                    ( { app | assistant = { chat | history = [], files = [], prompt = "", attached = [] } }, NoEffect )
 
                 _ ->
                     ( app, NoEffect )
@@ -872,37 +757,11 @@ updateApp msg app =
                 , NoEffect
                 )
 
-            else if key == modelStorageKey then
-                let
-                    chat =
-                        app.openai
-                in
-                ( { app | openai = { chat | saved = value } }, NoEffect )
-
-            else if key == settingsStorageKey then
-                case Maybe.map (Json.Decode.decodeString Settings.decoder) value of
-                    Just (Ok settings) ->
-                        entered (configured settings app)
-
-                    Just (Err error) ->
-                        entered { app | error = Just (ReadFailed { key = key, reason = Json.Decode.errorToString error }) }
-
-                    Nothing ->
-                        entered app
-
             else
                 ( app, NoEffect )
 
         GotToElm (InteropDefinitions.LocalStorageReadErr { key, error }) ->
-            let
-                failed =
-                    { app | error = Just (ReadFailed { key = key, reason = error }) }
-            in
-            if key == settingsStorageKey then
-                entered failed
-
-            else
-                ( failed, NoEffect )
+            ( { app | error = Just (ReadFailed { key = key, reason = error }) }, NoEffect )
 
         GotToElm (InteropDefinitions.LocalStorageWriteOk _) ->
             ( app, NoEffect )
@@ -1245,81 +1104,11 @@ updateApp msg app =
                 _ ->
                     ( app, NoEffect )
 
-        Spoke id result ->
-            case ( app.openai.turn, result ) of
-                ( Recording recording, Ok pcm ) ->
-                    if recording.id == id then
-                        ( app, SendToJs (InteropDefinitions.EncodeVoice { id = id, pcm = pcm }) )
-
-                    else
-                        ( app, NoEffect )
-
-                ( Recording _, Err error ) ->
-                    unspoken id (openaiError error) app
-
-                _ ->
-                    ( app, NoEffect )
-
-        GotToElm (InteropDefinitions.VoiceEncodeOk { id, packets, waveform }) ->
-            case app.openai.turn of
-                Recording recording ->
-                    if recording.id /= id then
-                        ( app, NoEffect )
-
-                    else if List.isEmpty packets then
-                        unspoken id "the speech model made no sound." app
-
-                    else
-                        ( turned
-                            (Confirming
-                                { message =
-                                    { jid = recording.jid
-                                    , name = recording.name
-                                    , content =
-                                        Tools.Spoken
-                                            { text = recording.text
-                                            , audio = Ogg.opus packets
-                                            , voice = { seconds = ceiling (toFloat (List.length packets) / 50), waveform = waveform }
-                                            }
-                                    }
-                                , rest = recording.rest
-                                }
-                            )
-                            app
-                        , MeasureTranscript
-                        )
-
-                _ ->
-                    ( app, NoEffect )
-
-        GotToElm (InteropDefinitions.VoiceEncodeErr { id, error }) ->
-            unspoken id ("the browser can't encode it: " ++ error) app
-
         GotToElm (InteropDefinitions.MediaDecodeOk { key, media }) ->
             decoded key (Ok media) app
 
         GotToElm (InteropDefinitions.MediaDecodeErr { key, error }) ->
             decoded key (Err error) app
-
-        Transcribed key result ->
-            case app.openai.turn of
-                Opening { entry, stage, rest } ->
-                    case ( stage, Media.key entry == key ) of
-                        ( Transcribing media, True ) ->
-                            (case result of
-                                Ok said ->
-                                    opened media (Just said) [] app
-
-                                Err error ->
-                                    opened media Nothing [ "Its sound couldn't be transcribed: " ++ openaiError error ] app
-                            )
-                                |> work rest
-
-                        _ ->
-                            ( app, NoEffect )
-
-                _ ->
-                    ( app, NoEffect )
 
         Resumed ->
             case app.whatsapp of
@@ -1388,37 +1177,14 @@ updateApp msg app =
             )
 
 
-{-| Goes over to these settings. The models are listed again: another key may
-have others.
--}
-configured : Settings.Settings -> App -> App
-configured settings app =
-    let
-        chat =
-            app.openai
-
-        fresh =
-            { app | settings = settings, form = settings }
-    in
-    if settings == app.settings then
-        fresh
-
-    else
-        { fresh | openai = { chat | models = NotListed } }
-
-
-{-| Opening the OpenAI page lists the server's models, the first time. Coming
+{-| Opening the assistant's page checks on Chrome's model, the first time. Coming
 back to an open chat reads what arrived in it.
 -}
 entered : App -> ( App, Effect )
 entered app =
-    let
-        chat =
-            app.openai
-    in
-    case ( app.route, chat.models ) of
-        ( Route.OpenAI, NotListed ) ->
-            ( { app | openai = { chat | models = Listing } }, ListOpenAIModels app.settings )
+    case ( app.route, app.assistant.model ) of
+        ( Route.Assistant, Unchecked ) ->
+            ( modelled Checking app, SendToJs InteropDefinitions.CheckModel )
 
         ( Route.Home, _ ) ->
             case ( app.whatsapp, app.chat ) of
@@ -1432,49 +1198,34 @@ entered app =
             ( app, NoEffect )
 
 
-{-| Asks the selected model for what comes next in the conversation, with the
-WhatsApp tools.
+{-| Asks the model for what comes next in the conversation, with the WhatsApp
+tools.
 -}
 ask : App -> ( App, Effect )
 ask app =
     let
         chat =
-            app.openai
+            app.assistant
 
         id =
             String.fromInt (chat.sent + 1)
     in
-    case chat.models of
-        Listed { selected } ->
-            let
-                request =
-                    OpenAI.Chat.request selected.name (OpenAI.Chat.System (Tools.system app.clock) :: List.indexedMap (numbered chat.files) chat.history)
-            in
-            ( { app | openai = { chat | sent = chat.sent + 1, turn = Starting id } }
-            , { request
-                | tools = Tools.all
-                , effort =
-                    Just
-                        (if chat.think then
-                            OpenAI.Chat.Medium
-
-                         else
-                            OpenAI.Chat.Off
-                        )
-              }
-                |> OpenAI.Chat.stream (Settings.config app.settings) id
-                |> InteropDefinitions.Fetch
-                |> SendToJs
-            )
-
-        _ ->
-            ( app, NoEffect )
+    ( { app | assistant = { chat | sent = chat.sent + 1, turn = Starting id } }
+    , SendToJs
+        (InteropDefinitions.Prompt
+            { id = id
+            , system = Tools.system app.clock
+            , tools = Tools.all
+            , messages = LanguageModel.turns (List.indexedMap (numbered chat.files) chat.history)
+            }
+        )
+    )
 
 
 {-| Runs the model's tool calls in order, then asks it what comes next. One
 that writes to somebody stops there until the user decides.
 -}
-work : List OpenAI.Chat.Call -> App -> ( App, Effect )
+work : List LanguageModel.Call -> App -> ( App, Effect )
 work calls app =
     case calls of
         call :: rest ->
@@ -1490,9 +1241,9 @@ work calls app =
                         _ ->
                             Err "The chats are still loading. Try again in a moment."
             in
-            case Tools.run app.clock (List.map .file app.openai.files) whatsapp call of
+            case Tools.run app.clock (List.map .file app.assistant.files) whatsapp call of
                 Tools.Answered content ->
-                    work rest (returned { name = call.name, content = content, images = [] } app)
+                    work rest (returned { name = call.name, content = content, images = [], audio = Nothing } app)
 
                 Tools.Opened entry ->
                     case app.whatsapp of
@@ -1512,29 +1263,6 @@ work calls app =
                 Tools.Grouped group ->
                     ( turned (Gathering { group = group, rest = rest }) app, NoEffect )
 
-                Tools.Dictated { jid, name, text } ->
-                    let
-                        id =
-                            app.openai.sent
-
-                        refused reason =
-                            app |> settled "send_message" (Err ("Not sent: " ++ reason)) |> work rest
-                    in
-                    case ( speaker app.openai.models, OpenAI.Speech.input text ) of
-                        ( Just model, Ok input ) ->
-                            ( turned (Recording { id = id, jid = jid, name = name, text = text, rest = rest }) app
-                            , Speak { settings = app.settings, id = id, request = { model = model.name, input = input, voice = "alloy", format = OpenAI.Speech.Pcm } }
-                            )
-
-                        ( Nothing, _ ) ->
-                            refused "the user's server has no speech model."
-
-                        ( _, Err OpenAI.Speech.TooLong ) ->
-                            refused "a voice message can say 4096 characters at most."
-
-                        ( _, Err OpenAI.Speech.Blank ) ->
-                            refused "there is nothing to say."
-
         [] ->
             ask app
 
@@ -1542,15 +1270,15 @@ work calls app =
 {-| A prompt with the files that came with it, by the numbers `send_message`
 takes.
 -}
-numbered : List { at : Int, file : Tools.Attached } -> Int -> OpenAI.Chat.Message -> OpenAI.Chat.Message
+numbered : List { at : Int, file : Tools.Attached } -> Int -> LanguageModel.Message -> LanguageModel.Message
 numbered files at message =
     let
         mine =
             List.indexedMap Tuple.pair files |> List.filter (\( _, file ) -> file.at == at)
     in
     case ( message, mine ) of
-        ( OpenAI.Chat.User user, _ :: _ ) ->
-            OpenAI.Chat.User
+        ( LanguageModel.User user, _ :: _ ) ->
+            LanguageModel.User
                 { user
                     | content =
                         user.content
@@ -1566,16 +1294,6 @@ numbered files at message =
 isPicture : Tools.Attached -> Bool
 isPicture file =
     Media.kindOf file.mimetype == Message.Image
-
-
-speaker : OpenAIModels -> Maybe OpenAI.Models.Model
-speaker models =
-    case models of
-        Listed available ->
-            available.speaker
-
-        _ ->
-            Nothing
 
 
 {-| Sends what the user approved. Text that comes with files is the caption of
@@ -1595,9 +1313,6 @@ deliver { jid, content } client =
                 Tools.Written text ->
                     [ write text ]
 
-                Tools.Spoken { audio, voice } ->
-                    [ Client.sendMedia { chat = jid, name = "", mimetype = "audio/ogg; codecs=opus", content = audio, caption = Nothing, voice = Just voice } ]
-
                 Tools.Asked { question, options, multiple } ->
                     [ Client.sendPoll { chat = jid, question = question, options = options, multiple = multiple } ]
 
@@ -1615,28 +1330,12 @@ deliver { jid, content } client =
     List.foldl (\send ( sender, outs ) -> send sender |> Tuple.mapSecond ((++) outs)) ( client, [] ) sends
 
 
-{-| The voice message being recorded can't be had.
--}
-unspoken : Int -> String -> App -> ( App, Effect )
-unspoken id reason app =
-    case app.openai.turn of
-        Recording recording ->
-            if recording.id == id then
-                app |> settled "send_message" (Err ("Not sent, it couldn't be recorded: " ++ reason)) |> work recording.rest
-
-            else
-                ( app, NoEffect )
-
-        _ ->
-            ( app, NoEffect )
-
-
 {-| Ends the turn, answering the calls that were left: ones without an answer
 would confuse the model.
 -}
 stopped : List String -> App -> App
 stopped calls app =
-    List.foldl (\name -> returned { name = name, content = Tools.report (Err "Stopped by the user."), images = [] }) app calls
+    List.foldl (\name -> returned { name = name, content = Tools.report (Err "Stopped by the user."), images = [], audio = Nothing }) app calls
         |> turned Idle
 
 
@@ -1644,7 +1343,7 @@ stopped calls app =
 -}
 gathered : ( App, Effect ) -> ( App, Effect )
 gathered ( app, effect ) =
-    case ( app.openai.turn, app.whatsapp ) of
+    case ( app.assistant.turn, app.whatsapp ) of
         ( Creating { group, rest }, Ready { client } ) ->
             let
                 done result =
@@ -1695,7 +1394,7 @@ gathered ( app, effect ) =
 -}
 downloaded : App -> ( App, Effect )
 downloaded app =
-    case ( app.openai.turn, app.whatsapp ) of
+    case ( app.assistant.turn, app.whatsapp ) of
         ( Opening ({ entry, rest } as opening), Ready { client } ) ->
             case ( opening.stage, Client.attachment entry (client ()) ) of
                 ( Downloading, Just { media, content } ) ->
@@ -1707,7 +1406,7 @@ downloaded app =
                                 )
 
                             else
-                                sighted [ file ] { images = [], seconds = Nothing, transcript = Nothing, notes = [] } app |> work rest
+                                opened { images = [ file ], audio = Nothing, seconds = Nothing, notes = [] } app |> work rest
 
                         Media.Failed reason ->
                             unopened ("The file couldn't be downloaded: " ++ reason ++ ". WhatsApp doesn't keep old files forever.") app |> work rest
@@ -1722,26 +1421,27 @@ downloaded app =
             ( app, NoEffect )
 
 
-{-| The browser decoded a video or an audio, or couldn't: its sound, if any,
-goes to a model that can listen.
+{-| The browser decoded a video or an audio, or couldn't.
 -}
 decoded : String -> Result String InteropDefinitions.Decoded -> App -> ( App, Effect )
 decoded key result app =
-    case app.openai.turn of
+    case app.assistant.turn of
         Opening ({ entry, rest } as opening) ->
             case ( opening.stage == Decoding && Media.key entry == key, result ) of
                 ( True, Ok media ) ->
-                    case ( media.audio, listener app.openai.models ) of
-                        ( Just audio, Just model ) ->
-                            ( turned (Opening { opening | stage = Transcribing media }) app
-                            , Transcribe { settings = app.settings, key = key, request = { model = model.name, audio = audio, language = Nothing, prompt = Nothing, temperature = Nothing } }
-                            )
+                    opened
+                        { images = media.frames
+                        , audio = media.audio
+                        , seconds = Just media.seconds
+                        , notes =
+                            if media.audio == Nothing then
+                                [ "There is nothing to hear in it." ]
 
-                        ( Just _, Nothing ) ->
-                            opened media Nothing [ "Its sound couldn't be transcribed: the user's server has no model that transcribes." ] app |> work rest
-
-                        ( Nothing, _ ) ->
-                            opened media Nothing [ "There is nothing to hear in it." ] app |> work rest
+                            else
+                                []
+                        }
+                        app
+                        |> work rest
 
                 ( True, Err error ) ->
                     unopened ("The browser can't play this file: " ++ error) app |> work rest
@@ -1753,49 +1453,43 @@ decoded key result app =
             ( app, NoEffect )
 
 
-opened : InteropDefinitions.Decoded -> Maybe String -> List String -> App -> App
-opened media said notes =
-    sighted media.frames { images = [], seconds = Just media.seconds, transcript = said, notes = notes }
-
-
-{-| Hands the model a file, with its pictures.
+{-| Hands the model a file, with its pictures and its sound.
 -}
-sighted : List Bytes.Bytes -> Tools.File -> App -> App
-sighted pictures file =
-    returned { name = "open_file", content = Tools.opened { file | images = pictures }, images = pictures }
+opened : Tools.File -> App -> App
+opened file =
+    returned { name = "open_file", content = Tools.opened file, images = file.images, audio = file.audio }
 
 
 unopened : String -> App -> App
 unopened reason =
-    returned { name = "open_file", content = Tools.report (Err reason), images = [] }
+    returned { name = "open_file", content = Tools.report (Err reason), images = [], audio = Nothing }
 
 
-listener : OpenAIModels -> Maybe OpenAI.Models.Model
-listener models =
-    case models of
-        Listed available ->
-            available.listener
-
-        _ ->
-            Nothing
+modelled : Readiness -> App -> App
+modelled model app =
+    let
+        chat =
+            app.assistant
+    in
+    { app | assistant = { chat | model = model } }
 
 
 turned : Turn -> App -> App
 turned turn app =
     let
         chat =
-            app.openai
+            app.assistant
     in
-    { app | openai = { chat | turn = turn } }
+    { app | assistant = { chat | turn = turn } }
 
 
-returned : { name : String, content : String, images : List Bytes.Bytes } -> App -> App
+returned : { name : String, content : String, images : List Bytes.Bytes, audio : Maybe Bytes.Bytes } -> App -> App
 returned result app =
     let
         chat =
-            app.openai
+            app.assistant
     in
-    { app | openai = { chat | history = chat.history ++ [ OpenAI.Chat.ToolResult result ] } }
+    { app | assistant = { chat | history = chat.history ++ [ LanguageModel.ToolResult result ] } }
 
 
 {-| What became of the message that waited for the user's word, for the tool
@@ -1803,15 +1497,15 @@ that wrote it.
 -}
 settled : String -> Result String String -> App -> App
 settled tool result =
-    returned { name = tool, content = Tools.report result, images = [] }
+    returned { name = tool, content = Tools.report result, images = [], audio = Nothing }
 
 
-{-| Takes an event of the reply's response in, unless it's from one this page
-already finished with. The transcript may have grown.
+{-| Takes a piece of the reply in, unless it's from one this page already
+finished with. The transcript may have grown.
 -}
 streamed : String -> (Arrival -> ( App, Effect )) -> App -> ( App, Effect )
 streamed id take app =
-    case app.openai.turn of
+    case app.assistant.turn of
         Arriving arrival ->
             if id == arrival.id then
                 take arrival |> Tuple.mapSecond (\effect -> Batch [ effect, MeasureTranscript ])
@@ -1823,62 +1517,27 @@ streamed id take app =
             ( app, NoEffect )
 
 
-{-| Goes on with what the stream's lines made of the reply. A finished reply
-joins the history. When the model calls tools, what they find goes back to it,
-until it answers.
--}
-progressed : Arrival -> OpenAI.Chat.Progress -> App -> ( App, Effect )
-progressed arrival progress app =
-    case progress of
-        OpenAI.Chat.Streaming partial ->
-            ( turned (Arriving { arrival | partial = partial }) app, NoEffect )
-
-        OpenAI.Chat.Finished reply ->
-            if List.isEmpty reply.message.calls then
-                ( concluded reply.message app, NoEffect )
-
-            else
-                let
-                    chat =
-                        app.openai
-                in
-                work reply.message.calls { app | openai = { chat | history = chat.history ++ [ OpenAI.Chat.Assistant reply.message ] } }
-
-        OpenAI.Chat.Failed { error, partial } ->
-            ( broken error partial app, NoEffect )
-
-
 {-| Ends the turn with this answer: a finished one, or what arrived of a
 stopped or failed one. Calls nobody will answer would confuse the model later.
 -}
-concluded : OpenAI.Chat.Answer -> App -> App
+concluded : LanguageModel.Answer -> App -> App
 concluded answer app =
     let
         chat =
-            app.openai
+            app.assistant
     in
     { app
-        | openai =
+        | assistant =
             { chat
                 | history =
-                    if String.isEmpty answer.content && String.isEmpty answer.thinking then
+                    if String.isEmpty answer.content then
                         chat.history
 
                     else
-                        chat.history ++ [ OpenAI.Chat.Assistant { answer | calls = [] } ]
+                        chat.history ++ [ LanguageModel.Assistant { answer | calls = [] } ]
                 , turn = Idle
             }
     }
-
-
-broken : OpenAI.Client.Error -> OpenAI.Chat.Answer -> App -> App
-broken error partial app =
-    concluded partial { app | error = Just (OpenAIFailed error) }
-
-
-nothing : OpenAI.Chat.Answer
-nothing =
-    { content = "", thinking = "", calls = [] }
 
 
 {-| Opens a chat at its latest messages, with the draft it was left with. The
@@ -2120,11 +1779,23 @@ viewError error =
                 DatabaseFailed reason ->
                     ( "Couldn't save WhatsApp data. It may be lost on reload.", reason )
 
-                OpenAIFailed failure ->
-                    ( "OpenAI couldn't answer.", openaiError failure )
+                CheckFailed reason ->
+                    ( "Couldn't check on Chrome's model.", reason )
+
+                DownloadFailed reason ->
+                    ( "Couldn't download Chrome's model.", reason )
+
+                PromptFailed reason ->
+                    ( "The assistant couldn't answer."
+                    , if String.startsWith "QuotaExceededError" reason then
+                        "Something in this chat is too long for the model. Start a new chat, and ask about less at a time."
+
+                      else
+                        reason
+                    )
 
                 AbortFailed reason ->
-                    ( "Couldn't stop OpenAI's answer.", reason )
+                    ( "Couldn't stop the assistant's answer.", reason )
     in
     div [ class "fixed inset-x-4 bottom-4 z-50 mx-auto max-w-lg text-foreground" ]
         [ Alert.new
@@ -2206,10 +1877,9 @@ viewRail app =
                 _ ->
                     text ""
             ]
-        , link Route.OpenAI "OpenAI" Phosphor.robot
+        , link Route.Assistant "Assistant" Phosphor.robot
         , div [ class "mt-auto flex flex-col items-center gap-1" ]
-            [ link Route.Settings "Settings" Phosphor.gear
-            , link Route.About "About" Phosphor.info
+            [ link Route.About "About" Phosphor.info
             , viewThemePicker app.theme
             , case app.whatsapp of
                 Ready { client } ->
@@ -2360,15 +2030,12 @@ viewPage app =
             [ Empty.new
                 |> Empty.icon (icon Phosphor.chatsCircle)
                 |> Empty.title [ text "ollapp" ]
-                |> Empty.description [ text "A WhatsApp Web client written in Elm, with chats with OpenAI's models. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
+                |> Empty.description [ text "A WhatsApp Web client written in Elm, with an assistant that runs on Chrome's built-in model. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
                 |> Empty.toHtml []
             ]
 
-        Route.OpenAI ->
-            viewOpenAI app.whatsapp app.openai app.edges
-
-        Route.Settings ->
-            [ viewSettings app ]
+        Route.Assistant ->
+            viewAssistant app.whatsapp app.assistant app.edges
 
         Route.NotFound ->
             [ Empty.new
@@ -3929,47 +3596,68 @@ boolString bool =
 
 
 
--- VIEW: OPENAI
+-- VIEW: ASSISTANT
 
 
-viewOpenAI : WhatsApp -> OpenAIChat -> Edges -> List (Html Msg)
-viewOpenAI whatsapp chat edges =
-    case chat.models of
-        NotListed ->
-            []
-
-        Listing ->
-            [ viewWaiting "Loading models…" ]
-
-        Unreachable error ->
-            [ Empty.new
-                |> Empty.icon (icon Phosphor.plugs)
-                |> Empty.title [ text (openaiError error) ]
-                |> Empty.content
-                    [ Button.new
-                        |> Button.text "Retry"
-                        |> Button.toHtml [ onClick ClickedRetryModels ]
-                    ]
-                |> Empty.toHtml []
-            ]
-
-        NoModels ->
+viewAssistant : WhatsApp -> Assistant -> Edges -> List (Html Msg)
+viewAssistant whatsapp chat edges =
+    let
+        hurdle name explanation content =
             [ Empty.new
                 |> Empty.icon (icon Phosphor.robot)
-                |> Empty.title [ text "The server has no chat models" ]
+                |> Empty.title [ text name ]
+                |> Empty.description explanation
+                |> Empty.content content
                 |> Empty.toHtml []
             ]
+    in
+    case chat.model of
+        Unchecked ->
+            []
 
-        Listed models ->
-            [ viewConversation whatsapp chat models edges ]
+        Checking ->
+            [ viewWaiting "Looking for Chrome's model…" ]
+
+        Checked LanguageModel.Unsupported ->
+            hurdle "This browser has no built-in model"
+                [ text "The assistant runs on the one in Chrome: open ollapp in Chrome 148 or later, on a computer." ]
+                []
+
+        Checked LanguageModel.Toolless ->
+            hurdle "Chrome's model can't use your WhatsApp yet"
+                [ text "Open ", code [ class "whitespace-nowrap select-all" ] [ text "chrome://flags/#prompt-api-tool-use" ], text ", set it to Enabled and relaunch Chrome." ]
+                []
+
+        Checked LanguageModel.Unavailable ->
+            hurdle "Chrome can't run its model here"
+                [ text "It needs 22 GB of free disk space and a GPU with more than 4 GB of memory." ]
+                []
+
+        Checked LanguageModel.Downloadable ->
+            hurdle "Download Chrome's model"
+                [ text "It's a few gigabytes. Chrome downloads it once and keeps it for every site." ]
+                [ Button.new
+                    |> Button.text "Download"
+                    |> Button.startIcon (icon Phosphor.downloadSimple)
+                    |> Button.toHtml [ onClick ClickedDownloadModel ]
+                ]
+
+        Installing loaded ->
+            hurdle "Downloading Chrome's model…"
+                [ text "You can go on using your chats." ]
+                [ Progress.new (100 * loaded)
+                    |> Progress.label [ text "Downloaded" ]
+                    |> Progress.formatValue (\percentage -> String.fromInt (round percentage) ++ "%")
+                    |> Progress.toHtml [ class "w-64" ]
+                ]
+
+        Checked LanguageModel.Available ->
+            [ viewConversation whatsapp chat edges ]
 
 
-viewConversation : WhatsApp -> OpenAIChat -> { a | all : List OpenAI.Models.Model, selected : OpenAI.Models.Model } -> Edges -> Html Msg
-viewConversation whatsapp chat models edges =
+viewConversation : WhatsApp -> Assistant -> Edges -> Html Msg
+viewConversation whatsapp chat edges =
     let
-        model =
-            models.selected
-
         idle =
             chat.turn == Idle
 
@@ -3979,16 +3667,13 @@ viewConversation whatsapp chat models edges =
                     []
 
                 Starting _ ->
-                    [ viewAnswer True nothing ]
+                    [ viewAnswer True LanguageModel.nothing ]
 
                 Arriving { partial } ->
                     [ viewAnswer True partial ]
 
                 Confirming { message } ->
                     [ viewProposal whatsapp message ]
-
-                Recording _ ->
-                    [ viewBusy "Recording the voice message…" ]
 
                 Gathering { group } ->
                     [ viewNewGroup group ]
@@ -4004,42 +3689,26 @@ viewConversation whatsapp chat models edges =
 
                             Decoding ->
                                 "Opening the file…"
-
-                            Transcribing _ ->
-                                "Listening…"
                         )
                     ]
     in
     section [ class "flex min-w-0 flex-1 flex-col bg-wallpaper" ]
         [ viewBar
-            [ NativeSelect.new
-                |> NativeSelect.options
-                    (List.map
-                        (\{ name } -> NativeSelect.option [ value name, selected (name == model.name) ] [ text name ])
-                        models.all
-                    )
-                |> NativeSelect.small
-                |> NativeSelect.toHtml [ attribute "aria-label" "Model", onInput PickedModel, disabled (not idle), class "font-mono text-xs!" ]
-            , label [ class "ml-auto flex cursor-pointer items-center gap-1.5 px-1 text-xs" ]
-                [ Switch.new
-                    |> Switch.small
-                    |> Switch.toHtml [ checked chat.think, onCheck ToggledThink ]
-                , text "Think"
-                ]
+            [ h1 [ class "text-sm font-medium" ] [ text "Assistant" ]
             , Button.new
                 |> Button.text "New chat"
                 |> Button.startIcon (icon Phosphor.plus)
                 |> Button.outline
                 |> Button.small
-                |> Button.toHtml [ onClick ClickedNewChat, disabled (not idle || List.isEmpty chat.history) ]
+                |> Button.toHtml [ onClick ClickedNewChat, disabled (not idle || List.isEmpty chat.history), class "ml-auto" ]
             ]
         , div [ class "min-h-0 flex-1" ]
             [ if List.isEmpty chat.history then
                 Empty.new
                     |> Empty.icon (icon Phosphor.robot)
-                    |> Empty.title [ text ("Ask " ++ model.name ++ " anything.") ]
+                    |> Empty.title [ text "Ask about your WhatsApp" ]
                     |> Empty.description
-                        [ text "It can use your WhatsApp: ask “What's the last message I got?”, or have it send somebody a text or files you attach. You approve what it sends. What it looks up, and what you attach, goes to OpenAI." ]
+                        [ text "Ask “What's the last message I got?”, or have it send somebody a text or files you attach. You approve what it sends. It runs on this computer: what it looks up, and what you attach, stays here." ]
                     |> Empty.toHtml [ class "h-full" ]
 
               else
@@ -4049,7 +3718,7 @@ viewConversation whatsapp chat models edges =
                     |> MessageScroller.gap "0.5rem"
                     |> MessageScroller.busy (not idle)
                     |> MessageScroller.items []
-                        (List.filterMap identity (List.indexedMap (\at -> viewOpenAIMessage (List.filter (.at >> (==) at) chat.files |> List.map .file)) chat.history ++ List.map Just reply)
+                        (List.filterMap identity (List.indexedMap (\at -> viewSaid (List.filter (.at >> (==) at) chat.files |> List.map .file)) chat.history ++ List.map Just reply)
                             |> List.indexedMap (\index row -> MessageScroller.item ("turn-" ++ String.fromInt index) [ class "flex" ] [ row ])
                         )
                     |> MessageScroller.endButton ClickedScrollToEnd
@@ -4110,9 +3779,6 @@ viewConversation whatsapp chat models edges =
                         Opening _ ->
                             stop
 
-                        Recording _ ->
-                            stop
-
                         Creating _ ->
                             stop
 
@@ -4160,10 +3826,10 @@ viewAttached file =
 
 {-| A message of the conversation, with the files attached to it.
 -}
-viewOpenAIMessage : List Tools.Attached -> OpenAI.Chat.Message -> Maybe (Html Msg)
-viewOpenAIMessage files message =
+viewSaid : List Tools.Attached -> LanguageModel.Message -> Maybe (Html Msg)
+viewSaid files message =
     case message of
-        OpenAI.Chat.User user ->
+        LanguageModel.User user ->
             Just
                 (div [ class "ml-auto grid max-w-[75%] justify-items-end gap-1 rounded-lg rounded-tr-none bg-bubble-own px-2.5 py-1.5 leading-5 shadow-xs" ]
                     [ if List.isEmpty files then
@@ -4175,10 +3841,10 @@ viewOpenAIMessage files message =
                     ]
                 )
 
-        OpenAI.Chat.Assistant answer ->
+        LanguageModel.Assistant answer ->
             Just (viewAnswer False answer)
 
-        OpenAI.Chat.ToolResult result ->
+        LanguageModel.ToolResult result ->
             case Tools.sent result of
                 Just outcome ->
                     Just
@@ -4193,30 +3859,26 @@ viewOpenAIMessage files message =
                         )
 
                 Nothing ->
-                    case ( Tools.heard result, result.images ) of
-                        ( Nothing, [] ) ->
-                            Nothing
+                    if List.isEmpty result.images && result.audio == Nothing then
+                        Nothing
 
-                        ( heard, images ) ->
-                            Just
-                                (div [ class "grid max-w-[85%] min-w-0 gap-1 rounded-md bg-bubble px-2 py-1.5 text-xs text-muted-foreground shadow-xs" ]
-                                    [ if List.isEmpty images then
+                    else
+                        Just
+                            (div [ class "grid max-w-[85%] min-w-0 gap-1 rounded-md bg-bubble px-2 py-1.5 shadow-xs" ]
+                                [ if List.isEmpty result.images then
+                                    text ""
+
+                                  else
+                                    div [ class "flex flex-wrap gap-1" ]
+                                        (List.map (\image -> img [ src (dataUrl "image/png" image), alt "What the model saw", class "h-16 rounded-sm object-cover" ] []) result.images)
+                                , case result.audio of
+                                    Just sound ->
+                                        div [ class "w-64 max-w-full" ] [ Html.Lazy.lazy2 viewPlayer "audio/wav" sound ]
+
+                                    Nothing ->
                                         text ""
-
-                                      else
-                                        div [ class "flex flex-wrap gap-1" ]
-                                            (List.map (\image -> img [ src (dataUrl "image/png" image), alt "What the model saw", class "h-16 rounded-sm object-cover" ] []) images)
-                                    , case heard of
-                                        Just said ->
-                                            p [ class "break-words whitespace-pre-wrap" ] [ text ("“" ++ said ++ "”") ]
-
-                                        Nothing ->
-                                            text ""
-                                    ]
-                                )
-
-        OpenAI.Chat.System _ ->
-            Nothing
+                                ]
+                            )
 
 
 {-| A message the model wrote for somebody, to send or not.
@@ -4248,11 +3910,6 @@ viewProposal whatsapp message =
             (case message.content of
                 Tools.Written said ->
                     [ words said ]
-
-                Tools.Spoken { text, audio } ->
-                    [ Html.Lazy.lazy2 viewPlayer "audio/ogg" audio
-                    , p [ class "text-xs break-words whitespace-pre-wrap text-muted-foreground" ] [ Html.text ("“" ++ text ++ "”") ]
-                    ]
 
                 Tools.Asked poll ->
                     [ div [ id "proposal", class "ml-auto grid max-h-60 w-fit max-w-full scrollbar-thin gap-1 overflow-y-auto rounded-lg rounded-tr-none bg-bubble-own px-2.5 py-1.5 leading-5" ]
@@ -4347,45 +4004,18 @@ viewPlayer mimetype content =
     audio [ controls True, src (dataUrl mimetype content), class "h-9 w-full" ] []
 
 
-{-| The model's answer, with its thinking folded away and what it looked up. While it's still
-arriving, the thinking shows until the answer itself starts.
+{-| The model's answer, with what it looked up.
 -}
-viewAnswer : Bool -> OpenAI.Chat.Answer -> Html Msg
+viewAnswer : Bool -> LanguageModel.Answer -> Html Msg
 viewAnswer arriving answer =
-    let
-        thinking =
-            arriving && String.isEmpty answer.content
-    in
     div [ class "grid max-w-[85%] min-w-0 gap-1.5 rounded-lg rounded-tl-none bg-bubble px-2.5 py-1.5 leading-5 shadow-xs" ]
-        [ if String.isEmpty answer.thinking then
-            text ""
-
-          else
-            details
-                (if thinking then
-                    [ attribute "open" "" ]
-
-                 else
-                    []
-                )
-                [ summary [ class "cursor-pointer text-xs text-muted-foreground" ]
-                    [ text
-                        (if thinking then
-                            "Thinking…"
-
-                         else
-                            "Thinking"
-                        )
-                    ]
-                , p [ class "mt-1 border-l-2 pl-2 text-xs break-words whitespace-pre-wrap text-muted-foreground" ] [ text answer.thinking ]
-                ]
-        , if List.isEmpty answer.calls then
+        [ if List.isEmpty answer.calls then
             text ""
 
           else
             ul [ class "grid gap-0.5 text-xs text-muted-foreground" ]
                 (List.map (\call -> li [ class "flex items-center gap-1.5" ] [ glyphOf Phosphor.Regular "size-3.5" Phosphor.wrench, text (Tools.describe call) ]) answer.calls)
-        , if String.isEmpty answer.content && not (arriving && String.isEmpty answer.thinking && List.isEmpty answer.calls) then
+        , if String.isEmpty answer.content && not (arriving && List.isEmpty answer.calls) then
             text ""
 
           else
@@ -4398,89 +4028,6 @@ viewAnswer arriving answer =
                         answer.content
                     )
                 ]
-        ]
-
-
-openaiError : OpenAI.Client.Error -> String
-openaiError error =
-    case error of
-        OpenAI.Client.BadUrl url ->
-            "Bad URL: " ++ url
-
-        OpenAI.Client.Timeout ->
-            "The request timed out."
-
-        OpenAI.Client.NetworkError ->
-            "Couldn't reach the server."
-
-        OpenAI.Client.BadStatus { status, message } ->
-            "HTTP "
-                ++ String.fromInt status
-                ++ ": "
-                ++ message
-                ++ (if status == 401 then
-                        ". Check the API key in Settings."
-
-                    else
-                        ""
-                   )
-
-        OpenAI.Client.BadBody message ->
-            "Unexpected response: " ++ message
-
-        OpenAI.Client.Interrupted message ->
-            "The reply broke off: " ++ message
-
-
-
--- VIEW: SETTINGS
-
-
-viewSettings : App -> Html Msg
-viewSettings { form, settings, openai } =
-    let
-        busy =
-            openai.turn /= Idle
-    in
-    section [ class "flex min-w-0 flex-1 flex-col bg-wallpaper" ]
-        [ viewBar [ h1 [ class "text-sm font-medium" ] [ text "Settings" ] ]
-        , Html.form [ onSubmit SavedSettings, class "min-h-0 flex-1 scrollbar-thin overflow-y-auto p-3" ]
-            [ Card.new
-                |> Card.title [ text "OpenAI" ]
-                |> Card.description [ text "The server that runs the models for chats." ]
-                |> Card.content [ class "grid gap-4 text-[13px]" ]
-                    [ div [ class "grid gap-2" ]
-                        [ label [ Html.Attributes.for "token", class "font-medium" ] [ text "API key" ]
-                        , Input.view
-                            [ id "token"
-                            , type_ "password"
-                            , autocomplete False
-                            , value form.token
-                            , onInput ChangedToken
-
-                            -- The browser can't send anything else in a header.
-                            , attribute "pattern" "\\s*[!-~]*\\s*"
-                            , title "Letters, digits and symbols, without spaces"
-                            ]
-                        , p [ class "text-xs text-muted-foreground" ] [ text "Kept in this browser, unencrypted." ]
-                        ]
-                    ]
-                |> Card.footer [ class "gap-3" ]
-                    [ Button.new
-                        |> Button.text "Save"
-                        |> Button.toHtml [ type_ "submit", disabled (busy || form == settings) ]
-                    , p [ class "text-xs text-muted-foreground" ]
-                        [ text
-                            (if busy then
-                                "A chat is in progress: finish or stop it first."
-
-                             else
-                                ""
-                            )
-                        ]
-                    ]
-                |> Card.toHtml [ class "mx-auto w-full max-w-lg" ]
-            ]
         ]
 
 

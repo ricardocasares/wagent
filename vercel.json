@@ -1,7 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
-    { "source": "/v1/:path*", "destination": "https://cliproxy-40700f.fly.dev/v1/:path*" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

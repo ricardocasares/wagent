@@ -23,13 +23,8 @@ import InteropPorts
 import Json.Decode
 import Json.Encode
 import Main
-import Ogg
-import OpenAI.Client
-import OpenAI.Models
-import OpenAI.Speech
 import ProgramTest
 import Protobuf.Encode
-import Settings
 import SimulatedEffect.Cmd
 import SimulatedEffect.Http
 import SimulatedEffect.Navigation
@@ -507,7 +502,7 @@ tools =
                         [ lookups
                             >> Expect.equal
                                 [ Ok """{"chats":[{"chat":"Ana","number":"+4915550001","unread":1,"last":{"time":"2025-12-14 08:14","chat":"Ana","from":"Ana","text":"see you at 8:40"}}],"now":"2025-12-14 09:00","omitted":0}""" ]
-                        , roles >> Expect.equal [ "system", "user", "assistant", "tool" ]
+                        , roles >> Expect.equal [ "User", "Assistant", "Tool" ]
                         , expectView [ Selector.text "Looked at your chats" ]
                         , answers "2" "Ana wrote: see you at 8:40" >> expectView [ Selector.text "Ana wrote: see you at 8:40" ]
                         , sentReceipts >> List.member ( "read", FakeWhatsApp.anaJid ) >> Expect.equal False
@@ -566,7 +561,7 @@ tools =
                         , expectView [ Selector.text "+4915550001" ]
                         , expectView [ Selector.id "proposal", Selector.containing [ Selector.text "on my way" ] ]
                         , \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal []
-                        , roles >> Expect.equal [ "system", "user" ]
+                        , roles >> Expect.equal [ "User" ]
                         ]
         , Test.test "once approved it reaches the contact, and the model hears so" <|
             \() ->
@@ -578,6 +573,26 @@ tools =
                         , expectView [ Selector.text "Sent to Ana." ]
                         , follow "Chats" "/" >> openChat "Ana" >> expectInMessage "on my way" []
                         ]
+        , Test.test "a model with nothing to add once a message is sent isn't an error, but after a lookup it is" <|
+            \() ->
+                Expect.all
+                    [ \() ->
+                        proposed
+                            |> clickButton "Send message"
+                            |> replies "2" []
+                            |> Expect.all
+                                [ \run -> ProgramTest.expectViewHasNot [ Selector.attribute (Html.Attributes.attribute "role" "alert") ] run.test
+                                , expectView [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Send") ]
+                                ]
+                    , \() ->
+                        linked
+                            |> contactSends "hola!"
+                            |> asking "Any news?"
+                            |> calls "1" "list_chats" "{}"
+                            |> replies "2" []
+                            |> expectView [ Selector.text "It had nothing to say. Try asking in another way." ]
+                    ]
+                    ()
         , Test.test "declined, it goes nowhere, and the model hears so" <|
             \() ->
                 proposed
@@ -860,8 +875,8 @@ tools =
                     |> clickButton "Send message"
                     |> Expect.all
                         [ expectView [ Selector.text "Send this to +15550009999?" ]
-                        , roles >> Expect.equal [ "system", "user" ]
-                        , clickButton "Don't send" >> roles >> Expect.equal [ "system", "user", "assistant", "tool", "tool" ]
+                        , roles >> Expect.equal [ "User" ]
+                        , clickButton "Don't send" >> roles >> Expect.equal [ "User", "Assistant", "Tool", "Tool" ]
                         , clickButton "Don't send" >> (\run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server) >> Expect.equal [ ( Nothing, "one" ) ]
                         ]
         , Test.test "a name that fits several people isn't guessed at; a whole word wins over part of one" <|
@@ -886,9 +901,9 @@ tools =
             \() ->
                 linked
                     |> contactSends "hola!"
-                    |> askingWith [ photo, song ] [ sharp ] "What's this?"
+                    |> askingWith [ photo, song ] "What's this?"
                     |> Expect.all
-                        [ asked >> List.filter (Tuple.first >> (==) "user") >> Expect.equal [ ( "user", "What's this?\n\n[Attached files: 1. cat.png (image/png), 2. song.mp3 (audio/mpeg)]" ) ]
+                        [ asked >> List.filter (Tuple.first >> (==) "User") >> Expect.equal [ ( "User", "What's this?\n\n[Attached files: 1. cat.png (image/png), 2. song.mp3 (audio/mpeg)]" ) ]
                         , pictures >> Expect.equal [ Base64.fromBytes picture ]
                         , expectView [ Selector.text "What's this?" ]
                         , expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "cat.png") ]
@@ -900,7 +915,7 @@ tools =
                     proposal =
                         linked
                             |> contactSends "hola!"
-                            |> askingWith [ song, photo, report ] [ sharp ] "Send Ana all this, say look!"
+                            |> askingWith [ song, photo, report ] "Send Ana all this, say look!"
                             |> calls "1" "send_message" """{"chat":"Ana","text":"look!","files":[1,2,3]}"""
                 in
                 proposal
@@ -926,7 +941,7 @@ tools =
             \() ->
                 linked
                     |> contactSends "hola!"
-                    |> askingWith [ song ] [ sharp ] "Send Ana this song"
+                    |> askingWith [ song ] "Send Ana this song"
                     |> calls "1" "send_message" """{"chat":"Ana","text":"our song","files":[1]}"""
                     |> clickButton "Send message"
                     |> Expect.all
@@ -939,7 +954,7 @@ tools =
                     later =
                         linked
                             |> contactSends "hola!"
-                            |> askingWith [ song ] [ sharp ] "one"
+                            |> askingWith [ song ] "one"
                             |> answers "1" "ok"
                             |> attaches [ photo ]
                             |> prompts "two"
@@ -949,69 +964,11 @@ tools =
                 in
                 later
                     |> Expect.all
-                        [ asked >> List.filter (Tuple.first >> (==) "user") >> List.map Tuple.second >> Expect.equal [ "one\n\n[Attached files: 1. song.mp3 (audio/mpeg)]", "two\n\n[Attached files: 2. cat.png (image/png)]" ]
+                        [ asked >> List.filter (Tuple.first >> (==) "User") >> List.map Tuple.second >> Expect.equal [ "one\n\n[Attached files: 1. song.mp3 (audio/mpeg)]", "two\n\n[Attached files: 2. cat.png (image/png)]" ]
                         , sends "2" >> clickButton "Send message" >> anaGot >> Expect.equal [ ( "image", Nothing, Ok (Base64.fromBytes picture) ) ]
                         , sends "3" >> errors >> Expect.equal [ "There is no attached file number 3: the user attached 2." ]
                         , sends "0" >> errors >> Expect.equal [ "There is no attached file number 0: the user attached 2." ]
                         , answers "2" "ok" >> clickButton "New chat" >> prompts "three" >> calls "3" "send_message" """{"chat":"Ana","files":[1]}""" >> errors >> Expect.equal [ "There is no attached file number 1: the user attached 0." ]
-                        ]
-        , Test.test "a voice message is spoken, can be heard first, and goes out as one once approved" <|
-            \() ->
-                let
-                    recording =
-                        linked |> contactSends "hola!" |> dictates [ sharp, voice ]
-
-                    heard =
-                        recording |> speaks |> records [ "AQID", "BAUG" ]
-                in
-                Expect.all
-                    [ \() -> recording |> expectView [ Selector.text "Recording the voice message…" ]
-                    , \() -> recording |> toSpeak |> Expect.equal [ """{"model":"gpt-4o-mini-tts","input":"On my way","voice":"alloy","response_format":"pcm"}""" ]
-                    , \() -> heard |> expectView [ Selector.tag "audio" ]
-                    , \() -> heard |> expectView [ Selector.text "“On my way”" ]
-                    , \() -> heard |> anaGot |> Expect.equal []
-                    , \() ->
-                        heard
-                            |> clickButton "Send message"
-                            |> Expect.all
-                                [ anaGot >> Expect.equal [ ( "audio", Nothing, Ok (Base64.fromBytes (Ogg.opus (List.map Hex.toBytes [ "010203", "040506" ]))) ) ]
-                                , \run ->
-                                    FakeWhatsApp.media FakeWhatsApp.anaJid run.world.server
-                                        |> List.map (\m -> ( m.mimetype, Maybe.map (\said -> ( said.seconds, Hex.fromBytes said.waveform )) m.voice ))
-                                        |> Expect.equal [ ( Just "audio/ogg; codecs=opus", Just ( 1, "003264" ) ) ]
-                                , \run -> sentMessageTypes run |> List.concatMap Tuple.second |> List.all ((==) "ptt") |> Expect.equal True
-                                , lookups >> Expect.equal [ Ok """{"result":"On its way to Ana."}""" ]
-                                ]
-                    ]
-                    ()
-        , Test.test "a voice message that can't be recorded is an error, and nothing goes out" <|
-            \() ->
-                let
-                    recording =
-                        linked |> contactSends "hola!" |> dictates [ sharp, voice ]
-                in
-                Expect.all
-                    [ \() -> linked |> contactSends "hola!" |> dictates [ sharp ] |> errors |> Expect.equal [ "Not sent: the user's server has no speech model." ]
-                    , \() -> recording |> spoke (Err (OpenAI.Client.BadStatus { status = 400, message = "no speakable text" })) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: HTTP 400: no speakable text" ]
-                    , \() -> recording |> speaks |> (\run -> toElm "VoiceEncodeErr" [ ( "id", Json.Encode.int (speaking run) ), ( "error", Json.Encode.string "no Opus" ) ] run) |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: the browser can't encode it: no Opus" ]
-                    , \() -> recording |> speaks |> records [] |> errors |> Expect.equal [ "Not sent, it couldn't be recorded: the speech model made no sound." ]
-                    , \() -> linked |> contactSends "hola!" |> askingWith [ song ] [ sharp, voice ] "?" |> calls "1" "send_message" """{"chat":"Ana","text":"hi","voice":true,"files":[1]}""" |> errors |> Expect.equal [ "A voice message can't bring files. Send them in a message of their own, without voice." ]
-                    ]
-                    ()
-        , Test.test "a recording that was stopped never stands in for the next one" <|
-            \() ->
-                let
-                    first =
-                        linked |> contactSends "hola!" |> dictates [ sharp, voice ]
-
-                    next =
-                        first |> clickButton "Stop" |> prompts "again" |> calls "2" "send_message" """{"chat":"Ana","text":"Something else","voice":true}"""
-                in
-                next
-                    |> toElm "VoiceEncodeOk" [ ( "id", Json.Encode.int (speaking first) ), ( "packets", Json.Encode.list Json.Encode.string [ "AQID" ] ), ( "waveform", Json.Encode.string "" ) ]
-                    |> Expect.all
-                        [ expectView [ Selector.text "Recording the voice message…" ]
-                        , speaks >> records [ "AQID" ] >> expectView [ Selector.text "“Something else”" ]
                         ]
         , Test.test "messages are found by the kind of file they bring" <|
             \() ->
@@ -1029,63 +986,48 @@ tools =
                     |> Expect.equal [ 1, 1, 2, 0 ]
         , Test.test "a photo is downloaded and goes to the model" <|
             \() ->
-                opening [ sharp ] Message.Image
+                opening Message.Image
                     |> Expect.all
                         [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"images":"Attached: the picture"}""" ]
                         , pictures >> Expect.equal [ Base64.fromBytes picture ]
                         , expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "What the model saw") ]
                         ]
-        , Test.test "an audio is decoded, and transcribed by the model that listens" <|
+        , Test.test "an audio is decoded, and the model listens to it" <|
             \() ->
-                opening [ sharp, ears ] Message.Audio
+                opening Message.Audio
                     |> Expect.all
                         [ expectView [ Selector.text "Opening the file…" ]
                         , toDecode >> Expect.equal [ ( False, Base64.fromBytes picture ) ]
                         , decodes { seconds = 4.2, frames = [], audio = Just "UklGRg==" }
                             >> Expect.all
-                                [ expectView [ Selector.text "Listening…" ]
-                                , toTranscribe >> List.map (List.drop 1) >> Expect.equal [ [ "gpt-4o-transcribe", "UklGRg==" ] ]
-                                , transcribes (Ok "see you at 8:40")
-                                    >> Expect.all
-                                        [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"seconds":4,"transcript":"see you at 8:40"}""" ]
-                                        , expectView [ Selector.text "“see you at 8:40”" ]
-                                        ]
-                                , transcribes (Err OpenAI.Client.Timeout)
-                                    >> notes
-                                    >> Expect.equal [ "Its sound couldn't be transcribed: The request timed out." ]
+                                [ lookups >> List.drop 1 >> Expect.equal [ Ok """{"audio":"Attached: what is heard in it","seconds":4}""" ]
+                                , sounds >> Expect.equal [ "UklGRg==" ]
+                                , expectView [ Selector.tag "audio" ]
                                 ]
                         ]
-        , Test.test "without a model that listens, the model hears what is missing" <|
+        , Test.test "a video becomes stills and its sound" <|
             \() ->
-                opening [ sharp ] Message.Audio
-                    |> decodes { seconds = 4, frames = [], audio = Just "UklGRg==" }
-                    |> Expect.all
-                        [ toTranscribe >> Expect.equal []
-                        , notes >> Expect.equal [ "Its sound couldn't be transcribed: the user's server has no model that transcribes." ]
-                        ]
-        , Test.test "a video becomes stills and a transcript" <|
-            \() ->
-                opening [ sharp, ears ] Message.Video
+                opening Message.Video
                     |> decodes { seconds = 2, frames = [ "AAAA", "BBBB" ], audio = Just "UklGRg==" }
-                    |> transcribes (Ok "look!")
                     |> Expect.all
                         [ toDecode >> Expect.equal [ ( True, Base64.fromBytes picture ) ]
-                        , lookups >> List.drop 1 >> Expect.equal [ Ok """{"images":"Attached: 2 stills of the video, in order and evenly spread","seconds":2,"transcript":"look!"}""" ]
+                        , lookups >> List.drop 1 >> Expect.equal [ Ok """{"audio":"Attached: what is heard in it","images":"Attached: 2 stills of the video, in order and evenly spread","seconds":2}""" ]
                         , pictures >> Expect.equal [ "AAAA", "BBBB" ]
+                        , sounds >> Expect.equal [ "UklGRg==" ]
                         ]
-        , Test.test "a silent video isn't transcribed" <|
+        , Test.test "a silent video goes without sound" <|
             \() ->
-                opening [ sharp, ears ] Message.Video
+                opening Message.Video
                     |> decodes { seconds = 1, frames = [ "AAAA" ], audio = Nothing }
                     |> Expect.all
-                        [ toTranscribe >> Expect.equal []
+                        [ sounds >> Expect.equal []
                         , notes >> Expect.equal [ "There is nothing to hear in it." ]
                         ]
         , Test.test "a file the browser can't play, one that is gone, a document and a made-up id are errors" <|
             \() ->
                 Expect.all
                     [ \() ->
-                        opening [ sharp, ears ] Message.Audio
+                        opening Message.Audio
                             |> (\run -> run |> toElm "MediaDecodeErr" [ ( "key", Json.Encode.string (decoding run) ), ( "error", Json.Encode.string "EncodingError" ) ])
                             |> errors
                             |> Expect.equal [ "The browser can't play this file: EncodingError" ]
@@ -1093,24 +1035,23 @@ tools =
                         linked
                             |> contactSendsMedia (attached Message.Audio)
                             |> withServer FakeWhatsApp.forgetMedia
-                            |> opens [ sharp, ears ]
+                            |> opens
                             |> errors
                             |> Expect.equal [ "The file couldn't be downloaded: HTTP 404. WhatsApp doesn't keep old files forever." ]
-                    , \() -> opening [ sharp ] Message.Document |> errors |> Expect.equal [ "Documents can't be opened here. The user can download it from the chat." ]
+                    , \() -> opening Message.Document |> errors |> Expect.equal [ "Documents can't be opened here. The user can download it from the chat." ]
                     , \() -> linked |> asking "?" |> calls "1" "open_file" """{"id":"nope"}""" |> errors |> Expect.equal [ "There is no file with the id nope. read_messages gives the ids." ]
                     ]
                     ()
-        , Test.test "stopped while it listens, what comes later is ignored and the next prompt goes out" <|
+        , Test.test "stopped while a file opens, what comes later is ignored and the next prompt goes out" <|
             \() ->
-                opening [ sharp, ears ] Message.Audio
-                    |> decodes { seconds = 4, frames = [], audio = Just "UklGRg==" }
+                opening Message.Audio
                     |> clickButton "Stop"
-                    |> transcribes (Ok "too late")
+                    |> decodes { seconds = 4, frames = [], audio = Just "UklGRg==" }
                     |> (\run -> { run | test = run.test |> ProgramTest.fillIn "prompt" "Message" "never mind" |> ProgramTest.simulateDomEvent (Query.find [ Selector.id "prompt" ]) (keydown { key = "Enter", shift = False, composing = False }) })
                     |> pump
                     |> Expect.all
                         [ errors >> Expect.equal [ "Stopped by the user." ]
-                        , roles >> Expect.equal [ "system", "user", "assistant", "tool", "assistant", "tool", "user" ]
+                        , roles >> Expect.equal [ "User", "Assistant", "Tool", "Assistant", "Tool", "User" ]
                         ]
         ]
 
@@ -1130,19 +1071,14 @@ report =
     { name = "report.pdf", mimetype = "application/pdf", content = picture }
 
 
-voice : OpenAI.Models.Model
-voice =
-    { name = "gpt-4o-mini-tts", kind = OpenAI.Models.Speech }
-
-
 attaches : List Tools.Attached -> Run -> Run
 attaches files run =
     { run | test = ProgramTest.update (Main.LoadedAttachments files) run.test }
 
 
-askingWith : List Tools.Attached -> List OpenAI.Models.Model -> String -> Run -> Run
-askingWith files models prompt =
-    attaches files >> askingAmong models prompt
+askingWith : List Tools.Attached -> String -> Run -> Run
+askingWith files prompt =
+    attaches files >> asking prompt
 
 
 {-| What Ana got in files: kind, caption, and the content once decrypted.
@@ -1163,63 +1099,6 @@ anaGot run =
             )
 
 
-{-| The model wants to say "On my way" to Ana.
--}
-dictates : List OpenAI.Models.Model -> Run -> Run
-dictates models =
-    askingAmong models "Tell Ana I'm on my way, in a voice message"
-        >> calls "1" "send_message" """{"chat":"Ana","text":"On my way","voice":true}"""
-
-
-speaks : Run -> Run
-speaks =
-    spoke (Ok picture)
-
-
-spoke : Result OpenAI.Client.Error Bytes.Bytes -> Run -> Run
-spoke result run =
-    { run | test = ProgramTest.update (Main.Spoke (speaking run) result) run.test } |> pump
-
-
-{-| The browser's answer to the latest speech it was given.
--}
-records : List String -> Run -> Run
-records packets run =
-    run
-        |> toElm "VoiceEncodeOk"
-            [ ( "id", Json.Encode.int (speaking run) )
-            , ( "packets", Json.Encode.list Json.Encode.string packets )
-            , ( "waveform", Json.Encode.string "ADJk" )
-            ]
-
-
-speaking : Run -> Int
-speaking run =
-    ProgramTest.getOutgoingPortValues "speak" run.test
-        |> Result.withDefault []
-        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.index 0 Json.Decode.int) >> Result.toMaybe)
-        |> List.head
-        |> Maybe.withDefault -1
-
-
-toSpeak : Run -> List String
-toSpeak run =
-    ProgramTest.getOutgoingPortValues "speak" run.test
-        |> Result.withDefault []
-        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.index 1 Json.Decode.value) >> Result.toMaybe)
-        |> List.map (Json.Encode.encode 0)
-
-
-sharp : OpenAI.Models.Model
-sharp =
-    { name = "gpt-6.2-sol", kind = OpenAI.Models.Chat }
-
-
-ears : OpenAI.Models.Model
-ears =
-    { name = "gpt-4o-transcribe", kind = OpenAI.Models.Transcription }
-
-
 attached : Message.Kind -> { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String }
 attached kind =
     { kind = kind, content = picture, mimetype = "application/octet-stream", caption = Nothing, name = Nothing }
@@ -1227,16 +1106,16 @@ attached kind =
 
 {-| Ana sent a file, and the model found it and opens it.
 -}
-opening : List OpenAI.Models.Model -> Message.Kind -> Run
-opening models kind =
-    linked |> contactSendsMedia (attached kind) |> opens models
+opening : Message.Kind -> Run
+opening kind =
+    linked |> contactSendsMedia (attached kind) |> opens
 
 
-opens : List OpenAI.Models.Model -> Run -> Run
-opens models run =
+opens : Run -> Run
+opens run =
     let
         reading =
-            run |> askingAmong models "What did Ana send?" |> calls "1" "read_messages" "{}"
+            run |> asking "What did Ana send?" |> calls "1" "read_messages" "{}"
     in
     reading |> calls "2" "open_file" ("""{"id":\"""" ++ String.concat (ids reading) ++ "\"}")
 
@@ -1252,11 +1131,6 @@ decodes media run =
             , ( "frames", Json.Encode.list Json.Encode.string media.frames )
             , ( "audio", media.audio |> Maybe.map Json.Encode.string |> Maybe.withDefault Json.Encode.null )
             ]
-
-
-transcribes : Result OpenAI.Client.Error String -> Run -> Run
-transcribes result run =
-    { run | test = ProgramTest.update (Main.Transcribed (decoding run) result) run.test } |> pump
 
 
 decoding : Run -> String
@@ -1289,19 +1163,10 @@ sentMedia decoder run =
             )
 
 
-{-| The attachment's key, the model and the sound of each transcription asked for.
--}
-toTranscribe : Run -> List (List String)
-toTranscribe run =
-    ProgramTest.getOutgoingPortValues "transcribe" run.test
-        |> Result.withDefault []
-        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.list Json.Decode.string) >> Result.toMaybe)
-
-
 ids : Run -> List String
 ids =
     asked
-        >> List.filter (Tuple.first >> (==) "tool")
+        >> List.filter (Tuple.first >> (==) "Tool")
         >> List.filterMap (Tuple.second >> Json.Decode.decodeString (Json.Decode.field "messages" (Json.Decode.list (Json.Decode.maybe (Json.Decode.field "id" Json.Decode.string)))) >> Result.toMaybe)
         >> List.concat
         >> List.filterMap identity
@@ -1315,23 +1180,23 @@ notes =
 {-| The images in the latest request.
 -}
 pictures : Run -> List String
-pictures run =
-    ProgramTest.getOutgoingPortValues "interopFromElm" run.test
-        |> Result.withDefault []
-        |> List.filterMap
-            (Json.Decode.decodeValue (Json.Decode.at [ "data", "body" ] Json.Decode.string)
-                >> Result.andThen
-                    (Json.Decode.decodeString
-                        (Json.Decode.field "messages"
-                            (Json.Decode.list (Json.Decode.oneOf [ Json.Decode.field "content" (Json.Decode.list (Json.Decode.maybe (Json.Decode.at [ "image_url", "url" ] Json.Decode.string))), Json.Decode.succeed [] ]))
-                        )
-                    )
-                >> Result.toMaybe
-            )
-        |> List.head
-        |> Maybe.withDefault []
-        |> List.concat
-        |> List.filterMap (Maybe.map (String.replace "data:image/png;base64," ""))
+pictures =
+    enclosed "Image"
+
+
+{-| The sounds in the latest request.
+-}
+sounds : Run -> List String
+sounds =
+    enclosed "Audio"
+
+
+enclosed : String -> Run -> List String
+enclosed kind =
+    parts
+        >> List.concatMap Tuple.second
+        >> List.filter (Tuple.first >> (==) kind)
+        >> List.filterMap (Tuple.second >> Json.Decode.decodeValue Json.Decode.string >> Result.toMaybe)
 
 
 {-| Ana wrote, and the model has a message for her.
@@ -1456,21 +1321,12 @@ secrets run =
     FakeWhatsApp.polls FakeWhatsApp.anaJid run.world.server |> List.filterMap .secret
 
 
-{-| On the OpenAI page, with a chat model, the prompt sent.
+{-| On the assistant's page, with Chrome's model at hand, the prompt sent.
 -}
 asking : String -> Run -> Run
-asking =
-    askingAmong [ sharp ]
-
-
-askingAmong : List OpenAI.Models.Model -> String -> Run -> Run
-askingAmong models prompt run =
-    { run
-        | test =
-            run.test
-                |> ProgramTest.clickLink "OpenAI" "/chat"
-                |> ProgramTest.update (Main.GotOpenAIModels Settings.default (Ok models))
-    }
+asking prompt run =
+    { run | test = run.test |> ProgramTest.clickLink "Assistant" "/chat" }
+        |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string "Available" ) ]
         |> prompts prompt
 
 
@@ -1485,7 +1341,7 @@ prompts prompt run =
         |> pump
 
 
-{-| The model's reply in stream `id` is a tool call.
+{-| The model's reply to prompt `id` is a tool call.
 -}
 calls : String -> String -> String -> Run -> Run
 calls id name arguments =
@@ -1495,47 +1351,36 @@ calls id name arguments =
 callsAll : String -> List ( String, String ) -> Run -> Run
 callsAll id made =
     replies id
-        "tool_calls"
-        [ ( "tool_calls"
-          , made
-                |> List.indexedMap
-                    (\index ( name, arguments ) ->
-                        Json.Encode.object
-                            [ ( "index", Json.Encode.int index )
-                            , ( "id", Json.Encode.string ("call_" ++ id ++ "_" ++ String.fromInt index) )
-                            , ( "type", Json.Encode.string "function" )
-                            , ( "function", Json.Encode.object [ ( "name", Json.Encode.string name ), ( "arguments", Json.Encode.string arguments ) ] )
-                            ]
-                    )
-                |> Json.Encode.list identity
-          )
-        ]
+        (List.indexedMap
+            (\index ( name, arguments ) ->
+                ( "PromptCall"
+                , ( "call"
+                  , Json.Encode.object
+                        [ ( "id", Json.Encode.string ("call_" ++ id ++ "_" ++ String.fromInt index) )
+                        , ( "name", Json.Encode.string name )
+                        , ( "arguments", Json.Decode.decodeString Json.Decode.value arguments |> Result.withDefault Json.Encode.null )
+                        ]
+                  )
+                )
+            )
+            made
+        )
 
 
 answers : String -> String -> Run -> Run
 answers id text =
-    replies id "stop" [ ( "content", Json.Encode.string text ) ]
+    replies id [ ( "PromptText", ( "text", Json.Encode.string text ) ) ]
 
 
-replies : String -> String -> List ( String, Json.Encode.Value ) -> Run -> Run
-replies id reason delta =
+replies : String -> List ( String, ( String, Json.Encode.Value ) ) -> Run -> Run
+replies id pieces run =
     let
         event name fields =
             toElm name (( "id", Json.Encode.string id ) :: fields)
-
-        line data =
-            event "FetchChunk" [ ( "text", Json.Encode.string ("data: " ++ data ++ "\n\n") ) ]
-
-        choice fields finished =
-            line (Json.Encode.encode 0 (Json.Encode.object [ ( "choices", Json.Encode.list Json.Encode.object [ [ ( "index", Json.Encode.int 0 ), ( "delta", Json.Encode.object fields ), ( "finish_reason", finished ) ] ] ) ]))
     in
-    event "FetchStarted" [ ( "controller", Json.Encode.string "AbortController" ) ]
-        >> event "FetchResponse" [ ( "status", Json.Encode.int 200 ) ]
-        >> choice (( "role", Json.Encode.string "assistant" ) :: delta) Json.Encode.null
-        >> choice [] (Json.Encode.string reason)
-        >> line "[DONE]"
-        >> event "FetchOk" []
-        >> pump
+    List.foldl (\( name, piece ) -> event name [ piece ]) (event "PromptStarted" [ ( "controller", Json.Encode.string "AbortController" ) ] run) pieces
+        |> event "PromptOk" []
+        |> pump
 
 
 {-| What the latest request tells the model that its tools returned.
@@ -1543,14 +1388,14 @@ replies id reason delta =
 lookups : Run -> List (Result Json.Decode.Error String)
 lookups =
     asked
-        >> List.filter (Tuple.first >> (==) "tool")
+        >> List.filter (Tuple.first >> (==) "Tool")
         >> List.map (Tuple.second >> Json.Decode.decodeString (Json.Decode.dict Json.Decode.value) >> Result.map (Json.Encode.dict identity identity >> Json.Encode.encode 0))
 
 
 texts : Run -> Result String (List String)
 texts =
     asked
-        >> List.filter (Tuple.first >> (==) "tool")
+        >> List.filter (Tuple.first >> (==) "Tool")
         >> List.map Tuple.second
         >> String.concat
         >> Json.Decode.decodeString (Json.Decode.field "messages" (Json.Decode.list (Json.Decode.field "text" Json.Decode.string)))
@@ -1567,31 +1412,49 @@ roles =
     asked >> List.map Tuple.first
 
 
-{-| The role and content of the messages in the latest request to OpenAI.
+{-| The role and text of the messages in the latest request. What a tool returned
+has the role `Tool`.
 -}
 asked : Run -> List ( String, String )
-asked run =
+asked =
+    parts
+        >> List.map
+            (\( role, pieces ) ->
+                case pieces of
+                    ( "Text", text ) :: _ ->
+                        ( role, Json.Decode.decodeValue Json.Decode.string text |> Result.withDefault "" )
+
+                    ( "ToolResponse", response ) :: _ ->
+                        ( "Tool", Json.Decode.decodeValue (Json.Decode.field "content" Json.Decode.string) response |> Result.withDefault "" )
+
+                    _ ->
+                        ( role, "" )
+            )
+
+
+{-| The messages in the latest request, as they go to TypeScript: the role, and
+each part's tag and data.
+-}
+parts : Run -> List ( String, List ( String, Json.Decode.Value ) )
+parts run =
     ProgramTest.getOutgoingPortValues "interopFromElm" run.test
         |> Result.withDefault []
         |> List.filterMap
-            (Json.Decode.decodeValue (Json.Decode.at [ "data", "body" ] Json.Decode.string)
-                >> Result.andThen
-                    (Json.Decode.decodeString
-                        (Json.Decode.field "messages"
-                            (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "role" Json.Decode.string) (Json.Decode.field "content" textOf)))
+            (Json.Decode.decodeValue
+                (Json.Decode.at [ "data", "messages" ]
+                    (Json.Decode.list
+                        (Json.Decode.map2 Tuple.pair
+                            (Json.Decode.field "role" Json.Decode.string)
+                            (Json.Decode.field "content"
+                                (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "tag" Json.Decode.string) (Json.Decode.field "data" Json.Decode.value)))
+                            )
                         )
                     )
+                )
                 >> Result.toMaybe
             )
         |> List.head
         |> Maybe.withDefault []
-
-
-{-| With images, the content is in parts, the text first.
--}
-textOf : Json.Decode.Decoder String
-textOf =
-    Json.Decode.oneOf [ Json.Decode.string, Json.Decode.index 0 (Json.Decode.field "text" Json.Decode.string) ]
 
 
 chatting : Test.Test
@@ -1678,7 +1541,7 @@ chatting =
                         linked
                             |> contactSends "one"
                             |> openChat "Ana"
-                            |> follow "OpenAI" "/chat"
+                            |> follow "Assistant" "/chat"
                             |> contactSends "two"
                 in
                 away
@@ -2457,9 +2320,6 @@ simulateEffects effect =
         Main.ReadFile _ ->
             SimulatedEffect.Cmd.none
 
-        Main.ListOpenAIModels _ ->
-            SimulatedEffect.Cmd.none
-
         Main.SelectAttachments ->
             SimulatedEffect.Cmd.none
 
@@ -2480,12 +2340,6 @@ simulateEffects effect =
 
         Main.Focus _ ->
             SimulatedEffect.Cmd.none
-
-        Main.Speak { id, request } ->
-            SimulatedEffect.Ports.send "speak" (Json.Encode.list identity [ Json.Encode.int id, OpenAI.Speech.encode request ])
-
-        Main.Transcribe { key, request } ->
-            SimulatedEffect.Ports.send "transcribe" (Json.Encode.list Json.Encode.string [ key, request.model, Base64.fromBytes request.audio ])
 
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
