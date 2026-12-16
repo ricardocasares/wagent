@@ -88,14 +88,14 @@ assistant =
     [ Test.test "the page checks on Chrome's model, once" <|
         \() ->
             start flags
-                |> ProgramTest.clickLink "Assistant" "/chat"
+                |> ProgramTest.clickLink "Assistant" "#/chat"
                 |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string "Available" ) ]
-                |> ProgramTest.clickLink "About" "/about"
-                |> ProgramTest.clickLink "Assistant" "/chat"
+                |> ProgramTest.clickLink "About" "#/about"
+                |> ProgramTest.clickLink "Assistant" "#/chat"
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.filter ((==) "CheckModel") >> List.length >> Expect.equal 1)
     , Test.test "opened first, the page checks too" <|
         \() ->
-            startOn "/chat" flags
+            startOn "/wagent/#/chat" flags
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "CheckModel" >> Expect.equal True)
     , Test.test "what keeps the model from working is said" <|
         \() ->
@@ -108,7 +108,7 @@ assistant =
     , Test.test "a check that fails is an error" <|
         \() ->
             start flags
-                |> ProgramTest.clickLink "Assistant" "/chat"
+                |> ProgramTest.clickLink "Assistant" "#/chat"
                 |> toElm "ModelCheckErr" [ ( "error", Json.Encode.string "TypeError: no" ) ]
                 |> ProgramTest.ensureViewHas [ Selector.text "Chrome can't run its model here" ]
                 |> ProgramTest.expectViewHas [ Selector.text "TypeError: no" ]
@@ -212,7 +212,7 @@ pressEnter =
 withModel : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 withModel availability =
     start flags
-        |> ProgramTest.clickLink "Assistant" "/chat"
+        |> ProgramTest.clickLink "Assistant" "#/chat"
         |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string availability ) ]
 
 
@@ -251,7 +251,7 @@ says text =
 
 start : Json.Encode.Value -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 start =
-    startOn "/"
+    startOn "/wagent/"
 
 
 startOn : String -> Json.Encode.Value -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect

@@ -72,7 +72,7 @@ These override everything else in this file:
 
 ## App
 - Flags are decoded in `InteropDefinitions`. A decode failure is the `FailedToBoot` state, never placeholder values.
-- Routes live in `src/Route.elm`.
+- Routes live in `src/Route.elm`, in the URL's fragment (`#/chat`): GitHub Pages serves the app under `/wagent/` and has no rewrites, so asset paths are relative too (`base` in `vite.config.ts`).
 - Theme (`src/Theme.elm`):
   - The OS scheme comes from `matchMedia("(prefers-color-scheme: dark)")`, as a flag and through `SystemColorSchemeChanged`.
   - The user's choice is `Fixed Light | Fixed Dark | System` (default `System`). Loaded with `ReadLocalStorage` on init, saved on pick, under `ollapp.theme`.

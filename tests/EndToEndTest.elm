@@ -571,7 +571,7 @@ tools =
                         [ \run -> FakeWhatsApp.inbox FakeWhatsApp.anaJid run.world.server |> Expect.equal [ ( Nothing, "on my way" ) ]
                         , lookups >> Expect.equal [ Ok """{"result":"Sent to Ana."}""" ]
                         , expectView [ Selector.text "Sent to Ana." ]
-                        , follow "Chats" "/" >> openChat "Ana" >> expectInMessage "on my way" []
+                        , follow "Chats" "#/" >> openChat "Ana" >> expectInMessage "on my way" []
                         ]
         , Test.test "a model with nothing to add once a message is sent isn't an error, but after a lookup it is" <|
             \() ->
@@ -627,14 +627,14 @@ tools =
                         , sentNodes "message" [ ( "type", "poll" ) ] >> List.map (childNodes >> List.filter (.tag >> (==) "meta") >> List.map .attrs) >> Expect.equal [ [ [ ( "polltype", "creation" ) ] ] ]
                         , lookups >> Expect.equal [ Ok """{"result":"Sent to Ana."}""" ]
                         , expectView [ Selector.text "Sent to Ana." ]
-                        , follow "Chats" "/" >> openChat "Ana" >> Expect.all [ expectInMessage "Dinner?" [ Selector.text "Pizza" ], expectInMessage "Dinner?" [ Selector.text "Select one" ] ]
+                        , follow "Chats" "#/" >> openChat "Ana" >> Expect.all [ expectInMessage "Dinner?" [ Selector.text "Pizza" ], expectInMessage "Dinner?" [ Selector.text "Select one" ] ]
                         , reload >> openChat "Ana" >> expectInMessage "Dinner?" [ Selector.text "Sushi" ]
                         ]
         , Test.test "votes show in the chat with who cast them; a new vote replaces the last, an empty one takes it back" <|
             \() ->
                 let
                     sent =
-                        polled |> clickButton "Send message" |> follow "Chats" "/" |> openChat "Ana"
+                        polled |> clickButton "Send message" |> follow "Chats" "#/" |> openChat "Ana"
 
                     votes options run =
                         run |> fromServer (FakeWhatsApp.contactSendsMessage (ballot FakeWhatsApp.anaJid FakeWhatsApp.anaJid options run))
@@ -757,7 +757,7 @@ tools =
                         [ creations >> Expect.equal [ ( "Colegio", [ FakeWhatsApp.anaJid ] ) ]
                         , lookups >> Expect.equal [ Ok """{"result":"Created the group Colegio with Ana."}""" ]
                         , expectView [ Selector.text "Created the group Colegio with Ana." ]
-                        , follow "Chats" "/" >> expectView [ Selector.text "You created the group “Colegio”" ]
+                        , follow "Chats" "#/" >> expectView [ Selector.text "You created the group “Colegio”" ]
                         , calls "2" "send_message" """{"chat":"Colegio","text":"hi all"}""" >> expectView [ Selector.text "Send this to Colegio?" ]
                         ]
         , Test.test "somebody who writes from a LID joins with their phone number" <|
@@ -1325,7 +1325,7 @@ secrets run =
 -}
 asking : String -> Run -> Run
 asking prompt run =
-    { run | test = run.test |> ProgramTest.clickLink "Assistant" "/chat" }
+    { run | test = run.test |> ProgramTest.clickLink "Assistant" "#/chat" }
         |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string "Available" ) ]
         |> prompts prompt
 
@@ -1541,13 +1541,13 @@ chatting =
                         linked
                             |> contactSends "one"
                             |> openChat "Ana"
-                            |> follow "Assistant" "/chat"
+                            |> follow "Assistant" "#/chat"
                             |> contactSends "two"
                 in
                 away
                     |> Expect.all
                         [ expectView [ labelled "Unread messages" ]
-                        , follow "Chats" "/" >> (\run -> ProgramTest.expectViewHasNot [ labelled "Unread messages" ] run.test)
+                        , follow "Chats" "#/" >> (\run -> ProgramTest.expectViewHasNot [ labelled "Unread messages" ] run.test)
                         ]
         , Test.test "the Unread filter shows only chats with something new" <|
             \() ->

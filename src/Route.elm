@@ -13,9 +13,11 @@ type Route
     | NotFound
 
 
+{-| Pages live in the fragment (`#/chat`), so the app works under any path of a static host.
+-}
 fromUrl : Url.Url -> Route
 fromUrl url =
-    Parser.parse parser url
+    Parser.parse parser { url | path = Maybe.withDefault "/" url.fragment }
         |> Maybe.withDefault NotFound
 
 
@@ -37,13 +39,13 @@ toPath : Route -> String
 toPath route =
     case route of
         Home ->
-            "/"
+            "#/"
 
         About ->
-            "/about"
+            "#/about"
 
         Assistant ->
-            "/chat"
+            "#/chat"
 
         NotFound ->
-            "/404"
+            "#/404"
