@@ -3,7 +3,7 @@ module WhatsApp.Tools exposing
     , describe, proposer, sent
     )
 
-{-| What a model may do in the user's WhatsApp, as tools for Chrome's built-in model. It reads what
+{-| What a model may do in the user's WhatsApp, as tools for the model. It reads what
 this device has, without marking anything as read. It can't send or create: it
 proposes a message or a group, which goes out only if the user says so.
 

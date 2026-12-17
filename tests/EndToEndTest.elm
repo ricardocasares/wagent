@@ -36,6 +36,7 @@ import Test.Html.Event as Event
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 import Test.Http
+import Token
 import WhatsApp.AppState as AppState
 import WhatsApp.BinaryNode as BinaryNode
 import WhatsApp.Chat as Chat
@@ -1321,12 +1322,15 @@ secrets run =
     FakeWhatsApp.polls FakeWhatsApp.anaJid run.world.server |> List.filterMap .secret
 
 
-{-| On the assistant's page, with Chrome's model at hand, the prompt sent.
+{-| On the assistant's page, signed in to ChatGPT, the prompt sent.
 -}
 asking : String -> Run -> Run
-asking prompt run =
-    { run | test = run.test |> ProgramTest.clickLink "Assistant" "#/chat" }
-        |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string "Available" ) ]
+asking prompt ({ world } as run) =
+    { run
+        | world = { world | storage = Dict.insert "wagent.codex" (Token.session 1893456000) world.storage }
+        , test = run.test |> ProgramTest.clickLink "Assistant" "#/chat"
+    }
+        |> pump
         |> prompts prompt
 
 
@@ -1432,29 +1436,81 @@ asked =
             )
 
 
-{-| The messages in the latest request, as they go to TypeScript: the role, and
-each part's tag and data.
+{-| The messages in the latest request: the role, and each part's kind
+(`Text`, `Image`, `Audio`, `ToolCall` or `ToolResponse`) and data, the files as
+base64. What the assistant said and the calls it made are one message, and a
+tool's files go with its response.
 -}
 parts : Run -> List ( String, List ( String, Json.Decode.Value ) )
 parts run =
+    let
+        piece =
+            Json.Decode.field "type" Json.Decode.string
+                |> Json.Decode.andThen
+                    (\kind ->
+                        case kind of
+                            "input_image" ->
+                                Json.Decode.field "image_url" (Json.Decode.map (enclosedData >> Tuple.pair "Image") Json.Decode.string)
+
+                            "input_audio" ->
+                                Json.Decode.field "audio_url" (Json.Decode.map (enclosedData >> Tuple.pair "Audio") Json.Decode.string)
+
+                            _ ->
+                                Json.Decode.field "text" (Json.Decode.map (Tuple.pair "Text") Json.Decode.value)
+                    )
+
+        response pieces =
+            case pieces of
+                ( "Text", said ) :: files ->
+                    ( "ToolResponse", Json.Encode.object [ ( "content", said ) ] ) :: files
+
+                _ ->
+                    pieces
+
+        item =
+            Json.Decode.field "type" Json.Decode.string
+                |> Json.Decode.andThen
+                    (\kind ->
+                        case kind of
+                            "message" ->
+                                Json.Decode.map2 Tuple.pair
+                                    (Json.Decode.field "role" (Json.Decode.map (\role -> String.toUpper (String.left 1 role) ++ String.dropLeft 1 role) Json.Decode.string))
+                                    (Json.Decode.field "content" (Json.Decode.list piece))
+
+                            "function_call" ->
+                                Json.Decode.map (\call -> ( "Assistant", [ ( "ToolCall", call ) ] )) Json.Decode.value
+
+                            _ ->
+                                Json.Decode.field "output"
+                                    (Json.Decode.oneOf
+                                        [ Json.Decode.map (\said -> [ ( "Text", Json.Encode.string said ) ]) Json.Decode.string
+                                        , Json.Decode.list piece
+                                        ]
+                                    )
+                                    |> Json.Decode.map (response >> Tuple.pair "Tool")
+                    )
+
+        merged ( role, pieces ) later =
+            case ( role, later ) of
+                ( "Assistant", ( "Assistant", more ) :: rest ) ->
+                    ( role, pieces ++ more ) :: rest
+
+                _ ->
+                    ( role, pieces ) :: later
+    in
     ProgramTest.getOutgoingPortValues "interopFromElm" run.test
         |> Result.withDefault []
-        |> List.filterMap
-            (Json.Decode.decodeValue
-                (Json.Decode.at [ "data", "messages" ]
-                    (Json.Decode.list
-                        (Json.Decode.map2 Tuple.pair
-                            (Json.Decode.field "role" Json.Decode.string)
-                            (Json.Decode.field "content"
-                                (Json.Decode.list (Json.Decode.map2 Tuple.pair (Json.Decode.field "tag" Json.Decode.string) (Json.Decode.field "data" Json.Decode.value)))
-                            )
-                        )
-                    )
-                )
-                >> Result.toMaybe
-            )
+        |> List.filterMap (Json.Decode.decodeValue (Json.Decode.at [ "data", "body", "input" ] (Json.Decode.list item)) >> Result.toMaybe)
         |> List.head
         |> Maybe.withDefault []
+        |> List.foldr merged []
+
+
+{-| The base64 in a data URL.
+-}
+enclosedData : String -> Json.Decode.Value
+enclosedData url =
+    Json.Encode.string (String.join "," (List.drop 1 (String.split "," url)))
 
 
 chatting : Test.Test
@@ -2223,6 +2279,7 @@ appState =
 
 type alias World =
     { db : Dict.Dict String String
+    , storage : Dict.Dict String String -- localStorage
     , server : FakeWhatsApp.Server
     , handled : Int
     , fetched : Int
@@ -2251,7 +2308,7 @@ linked =
 
 start : Dict.Dict String String -> FakeWhatsApp.Server -> { url : String, root : Bytes.Bytes } -> Run
 start db server config =
-    { world = { db = db, server = server, handled = 0, fetched = 0 }
+    { world = { db = db, storage = Dict.empty, server = server, handled = 0, fetched = 0 }
     , test =
         ProgramTest.createApplication
             { init = Main.init config
@@ -2313,6 +2370,9 @@ simulateEffects effect =
                         ]
                     )
                 ]
+
+        Main.Post _ ->
+            SimulatedEffect.Cmd.none
 
         Main.SelectFile ->
             SimulatedEffect.Cmd.none
@@ -2474,15 +2534,16 @@ handle value run =
         "ReadLocalStorage" ->
             case data (Json.Decode.field "key" Json.Decode.string) of
                 Ok key ->
-                    toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string key ), ( "value", Json.Encode.null ) ] run
+                    toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string key ), ( "value", Maybe.withDefault Json.Encode.null (Maybe.map Json.Encode.string (Dict.get key world.storage)) ) ] run
 
                 Err _ ->
                     run
 
         "WriteLocalStorage" ->
-            case data (Json.Decode.field "key" Json.Decode.string) of
-                Ok key ->
-                    toElm "LocalStorageWriteOk" [ ( "key", Json.Encode.string key ) ] run
+            case data (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "value" (Json.Decode.nullable Json.Decode.string))) of
+                Ok ( key, written ) ->
+                    { run | world = { world | storage = Dict.update key (always written) world.storage } }
+                        |> toElm "LocalStorageWriteOk" [ ( "key", Json.Encode.string key ) ]
 
                 Err _ ->
                     run

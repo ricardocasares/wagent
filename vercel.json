@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "bun install --frozen-lockfile",
+  "buildCommand": "bun run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/openai/auth/:path*", "destination": "https://auth.openai.com/:path*" },
+    { "source": "/openai/chatgpt/:path*", "destination": "https://chatgpt.com/backend-api/:path*" }
+  ]
+}

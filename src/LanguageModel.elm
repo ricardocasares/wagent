@@ -1,19 +1,13 @@
 module LanguageModel exposing
-    ( Availability(..)
-    , Message(..), Answer, Call, nothing
-    , Request, Tool, Turn, Role(..), Part(..), turns
+    ( Message(..), Answer, Call, nothing
+    , Tool, request
     )
 
-{-| The model built into Chrome, through its Prompt API (`LanguageModel` in
-JavaScript). `main.ts` makes the calls; this is what goes in and comes out.
+{-| The model behind Codex, through the Responses API with the user's ChatGPT
+account (`Codex.Session`). `main.ts` makes the calls; this is what goes in and
+comes out.
 
-Each request is a session of its own with the whole conversation in it. When
-that no longer fits, Chrome forgets the oldest messages, never the system prompt.
-
-
-# Availability
-
-@docs Availability
+Each request has the whole conversation in it: Codex keeps nothing.
 
 
 # Conversation
@@ -23,33 +17,23 @@ that no longer fits, Chrome forgets the oldest messages, never the system prompt
 
 # Wire
 
-@docs Request, Tool, Turn, Role, Part, turns
+@docs Tool, request
 
 -}
 
+import Base64
 import Bytes
 import Json.Decode as Decode
 import Json.Encode as Encode
 
 
-{-| Whether there is a model to ask: not in this browser (`Unsupported`), not
-with tools, which are behind a flag (`Toolless`), not on this device
-(`Unavailable`), or once it's downloaded.
--}
-type Availability
-    = Unsupported
-    | Toolless
-    | Unavailable
-    | Downloadable
-    | Available
-
-
-{-| What the user says may carry images, and what tools return also sound (raw
-bytes of files the browser can decode). The `ToolResult`s after an `Assistant`
-answer its calls, in their order.
+{-| What the user says may carry images, or be their voice with no text at
+all, and what tools return also has sound (raw bytes of files the browser can
+decode, the sound as WAV). The `ToolResult`s after an `Assistant` answer its
+calls, in their order.
 -}
 type Message
-    = User { content : String, images : List Bytes.Bytes }
+    = User { content : String, images : List Bytes.Bytes, audio : Maybe Bytes.Bytes }
     | Assistant Answer
     | ToolResult { name : String, content : String, images : List Bytes.Bytes, audio : Maybe Bytes.Bytes }
 
@@ -79,17 +63,6 @@ nothing =
     { content = "", calls = [] }
 
 
-{-| Ask for what comes after the last of `messages`. `id` is the caller's, to
-tell replies apart.
--}
-type alias Request =
-    { id : String
-    , system : String
-    , tools : List Tool
-    , messages : List Turn
-    }
-
-
 {-| A function the model may call. `parameters` is a JSON schema.
 -}
 type alias Tool =
@@ -99,74 +72,118 @@ type alias Tool =
     }
 
 
-type alias Turn =
-    { role : Role, content : List Part }
-
-
-type Role
-    = TheUser
-    | TheAssistant
-
-
-type Part
-    = Text String
-    | Image Bytes.Bytes
-    | Audio Bytes.Bytes
-    | ToolCall Call
-    | ToolResponse { id : String, name : String, content : String }
-
-
-{-| The conversation as Chrome takes it. Each tool result names the call it
-answers. Tools can only return text, and nothing may come between the results
-of one turn, so their files follow in a message of the user's.
+{-| The body of a request for what comes after `messages`: streamed, and
+stored nowhere, as Codex wants it.
 -}
-turns : List Message -> List Turn
-turns messages =
+request : { system : String, tools : List Tool, messages : List Message } -> Encode.Value
+request { system, tools, messages } =
+    Encode.object
+        [ ( "model", Encode.string "gpt-6.3-astra" )
+        , ( "stream", Encode.bool True )
+        , ( "store", Encode.bool False )
+        , ( "instructions", Encode.string system )
+        , ( "input", Encode.list identity (input messages) )
+        , ( "tools", Encode.list tool tools )
+        , ( "tool_choice", Encode.string "auto" )
+        ]
+
+
+tool : Tool -> Encode.Value
+tool { name, description, parameters } =
+    Encode.object
+        [ ( "type", Encode.string "function" )
+        , ( "name", Encode.string name )
+        , ( "description", Encode.string description )
+        , ( "parameters", parameters )
+        , ( "strict", Encode.bool False )
+        ]
+
+
+{-| The conversation as Responses API items. Each tool result names the call
+it answers, and carries the pictures and sound the tool found.
+-}
+input : List Message -> List Encode.Value
+input messages =
     let
-        shown files =
-            if List.isEmpty files then
-                []
-
-            else
-                [ { role = TheUser, content = Text "The files the tools returned:" :: files } ]
-
-        next message { calls, files, done } =
+        next message ( calls, done ) =
             case message of
-                ToolResult result ->
-                    { calls = List.drop 1 calls
-                    , files = files ++ List.map Image result.images ++ List.filterMap (Maybe.map Audio) [ result.audio ]
-                    , done =
-                        { role = TheUser
-                        , content = [ ToolResponse { id = List.head calls |> Maybe.map .id |> Maybe.withDefault "", name = result.name, content = result.content } ]
-                        }
-                            :: done
-                    }
-
                 User said ->
-                    { calls = []
-                    , files = []
-                    , done = { role = TheUser, content = Text said.content :: List.map Image said.images } :: shown files ++ done
-                    }
-
-                Assistant answer ->
-                    { calls = answer.calls
-                    , files = []
-                    , done =
-                        { role = TheAssistant
-                        , content =
-                            (if String.isEmpty answer.content then
+                    ( []
+                    , [ item "user"
+                            ((if String.isEmpty said.content then
                                 []
 
-                             else
-                                [ Text answer.content ]
+                              else
+                                [ part "input_text" "text" said.content ]
+                             )
+                                ++ List.map image said.images
+                                ++ List.filterMap (Maybe.map sound) [ said.audio ]
                             )
-                                ++ List.map ToolCall answer.calls
-                        }
-                            :: shown files
-                            ++ done
-                    }
+                      ]
+                        :: done
+                    )
 
-        end =
-            List.foldl next { calls = [], files = [], done = [] } messages
+                Assistant answer ->
+                    ( answer.calls
+                    , ((if String.isEmpty answer.content then
+                            []
+
+                        else
+                            [ item "assistant" [ part "output_text" "text" answer.content ] ]
+                       )
+                        ++ List.map called answer.calls
+                      )
+                        :: done
+                    )
+
+                ToolResult result ->
+                    ( List.drop 1 calls
+                    , [ Encode.object
+                            [ ( "type", Encode.string "function_call_output" )
+                            , ( "call_id", Encode.string (List.head calls |> Maybe.map .id |> Maybe.withDefault "") )
+                            , ( "output"
+                              , case List.map image result.images ++ List.filterMap (Maybe.map sound) [ result.audio ] of
+                                    [] ->
+                                        Encode.string result.content
+
+                                    files ->
+                                        Encode.list identity (part "input_text" "text" result.content :: files)
+                              )
+                            ]
+                      ]
+                        :: done
+                    )
     in
-    List.reverse (shown end.files ++ end.done)
+    List.foldl next ( [], [] ) messages |> Tuple.second |> List.reverse |> List.concat
+
+
+item : String -> List Encode.Value -> Encode.Value
+item role content =
+    Encode.object [ ( "type", Encode.string "message" ), ( "role", Encode.string role ), ( "content", Encode.list identity content ) ]
+
+
+part : String -> String -> String -> Encode.Value
+part kind field value =
+    Encode.object [ ( "type", Encode.string kind ), ( field, Encode.string value ) ]
+
+
+{-| OpenAI looks at the bytes for the format, whatever the URL says.
+-}
+image : Bytes.Bytes -> Encode.Value
+image bytes =
+    part "input_image" "image_url" ("data:image/png;base64," ++ Base64.fromBytes bytes)
+
+
+sound : Bytes.Bytes -> Encode.Value
+sound bytes =
+    part "input_audio" "audio_url" ("data:audio/wav;base64," ++ Base64.fromBytes bytes)
+
+
+called : Call -> Encode.Value
+called { id, name, arguments } =
+    Encode.object
+        [ ( "type", Encode.string "function_call" )
+        , ( "call_id", Encode.string id )
+        , ( "name", Encode.string name )
+        , ( "arguments", Encode.string (Encode.encode 0 arguments) )
+        ]

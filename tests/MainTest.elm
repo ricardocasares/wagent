@@ -1,14 +1,17 @@
 module MainTest exposing (suite)
 
 import Browser.Dom
+import Dict
 import Expect
 import Html.Attributes
+import Http
 import InteropPorts
 import Json.Decode
 import Json.Encode
 import Main
 import ProgramTest
 import SimulatedEffect.Cmd
+import SimulatedEffect.Http
 import SimulatedEffect.Navigation
 import SimulatedEffect.Ports
 import SimulatedEffect.Process
@@ -16,6 +19,7 @@ import SimulatedEffect.Task
 import Test
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
+import Token
 import WhatsApp.Client as Client
 
 
@@ -85,64 +89,103 @@ suite =
 
 assistant : List Test.Test
 assistant =
-    [ Test.test "the page checks on Chrome's model, once" <|
+    [ Test.test "the page looks for a ChatGPT session, once" <|
         \() ->
-            start flags
-                |> ProgramTest.clickLink "Assistant" "#/chat"
-                |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string "Available" ) ]
+            signedOut
                 |> ProgramTest.clickLink "About" "#/about"
                 |> ProgramTest.clickLink "Assistant" "#/chat"
-                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.filter ((==) "CheckModel") >> List.length >> Expect.equal 1)
-    , Test.test "opened first, the page checks too" <|
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
+                    (message "ReadLocalStorage" (Json.Decode.field "key" Json.Decode.string))
+                    (List.filterMap identity >> List.filter ((==) "wagent.codex") >> List.length >> Expect.equal 1)
+    , Test.test "opened first, the page looks too" <|
         \() ->
             startOn "/wagent/#/chat" flags
-                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "CheckModel" >> Expect.equal True)
-    , Test.test "what keeps the model from working is said" <|
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
+                    (message "ReadLocalStorage" (Json.Decode.field "key" Json.Decode.string))
+                    (List.filterMap identity >> List.member "wagent.codex" >> Expect.equal True)
+    , Test.test "signing in shows the code, waits until it's entered, and keeps the session" <|
         \() ->
-            [ ( "Unsupported", "This browser has no built-in model" )
-            , ( "Toolless", "chrome://flags/#prompt-api-tool-use" )
-            , ( "Unavailable", "Chrome can't run its model here" )
-            ]
-                |> List.map (\( availability, said ) () -> withModel availability |> ProgramTest.expectViewHas [ Selector.text said ])
-                |> (\expectations -> Expect.all expectations ())
-    , Test.test "a check that fails is an error" <|
-        \() ->
-            start flags
-                |> ProgramTest.clickLink "Assistant" "#/chat"
-                |> toElm "ModelCheckErr" [ ( "error", Json.Encode.string "TypeError: no" ) ]
-                |> ProgramTest.ensureViewHas [ Selector.text "Chrome can't run its model here" ]
-                |> ProgramTest.expectViewHas [ Selector.text "TypeError: no" ]
-    , Test.test "the model downloads when asked to, then the chat opens" <|
-        \() ->
-            withModel "Downloadable"
-                |> ProgramTest.clickButton "Download"
-                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "DownloadModel" >> Expect.equal True)
-                |> toElm "ModelDownloadProgress" [ ( "loaded", Json.Encode.float 0.42 ) ]
-                |> ProgramTest.ensureViewHas [ Selector.text "42%" ]
-                |> toElm "ModelDownloadOk" []
+            signedOut
+                |> ProgramTest.clickButton "Sign in"
+                |> ProgramTest.simulateHttpOk "POST" usercode """{"device_auth_id":"deviceauth_1","user_code":"ABCD-EFGH","interval":"5"}"""
+                |> ProgramTest.ensureViewHas [ Selector.text "ABCD-EFGH" ]
+                |> ProgramTest.advanceTime 5000
+                |> ProgramTest.simulateHttpResponse "POST" deviceToken (status 403)
+                |> ProgramTest.advanceTime 5000
+                |> ProgramTest.simulateHttpOk "POST" deviceToken """{"authorization_code":"auth-code","code_challenge":"challenge","code_verifier":"verifier"}"""
+                |> ProgramTest.simulateHttpOk "POST" oauthToken (tokens 1893456000)
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "WriteLocalStorage" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "value" Json.Decode.string)))
+                    (List.filterMap identity >> Expect.equal [ ( "wagent.codex", Token.session 1893456000 ) ])
                 |> ProgramTest.expectViewHas [ Selector.text "Ask about your WhatsApp" ]
-    , Test.test "a download that fails can be tried again" <|
+    , Test.test "a code nobody entered in 15 minutes is given up on" <|
         \() ->
-            withModel "Downloadable"
-                |> ProgramTest.clickButton "Download"
-                |> toElm "ModelDownloadErr" [ ( "error", Json.Encode.string "NetworkError: offline" ) ]
-                |> ProgramTest.ensureViewHas [ Selector.text "NetworkError: offline" ]
-                |> ProgramTest.clickButton "Download"
-                |> ProgramTest.expectViewHas [ Selector.text "Downloading Chrome's model…" ]
-    , Test.test "sending a prompt sends the conversation, with the WhatsApp tools" <|
+            signedOut
+                |> ProgramTest.clickButton "Sign in"
+                |> ProgramTest.simulateHttpOk "POST" usercode """{"device_auth_id":"deviceauth_1","user_code":"ABCD-EFGH","interval":"300"}"""
+                |> ProgramTest.advanceTime 300000
+                |> ProgramTest.simulateHttpResponse "POST" deviceToken (status 403)
+                |> ProgramTest.advanceTime 300000
+                |> ProgramTest.simulateHttpResponse "POST" deviceToken (status 403)
+                |> ProgramTest.advanceTime 300000
+                |> ProgramTest.simulateHttpResponse "POST" deviceToken (status 403)
+                |> ProgramTest.ensureViewHas [ Selector.text "The code expired. Sign in again." ]
+                |> ProgramTest.expectViewHas [ Selector.text "Sign in with ChatGPT" ]
+    , Test.test "a sign-in that fails says why and can be tried again" <|
+        \() ->
+            signedOut
+                |> ProgramTest.clickButton "Sign in"
+                |> ProgramTest.simulateHttpResponse "POST" usercode (status 500)
+                |> ProgramTest.ensureViewHas [ Selector.text "Couldn't sign in to ChatGPT." ]
+                |> ProgramTest.ensureViewHas [ Selector.text "HTTP 500" ]
+                |> ProgramTest.clickButton "Sign in"
+                |> ProgramTest.expectViewHas [ Selector.text "Asking OpenAI for a code…" ]
+    , Test.test "sending a prompt sends the conversation, with the session and the WhatsApp tools" <|
         \() ->
             prompted
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm"
                     (message "Prompt"
-                        (Json.Decode.map3 (\id roles tools -> { id = id, roles = roles, tools = tools })
+                        (Json.Decode.map4 (\id account roles tools -> { id = id, account = account, roles = roles, tools = tools })
                             (Json.Decode.field "id" Json.Decode.string)
-                            (Json.Decode.field "messages" (Json.Decode.list (Json.Decode.field "role" Json.Decode.string)))
-                            (Json.Decode.field "tools" (Json.Decode.list (Json.Decode.field "name" Json.Decode.string)))
+                            (Json.Decode.field "account" Json.Decode.string)
+                            (Json.Decode.at [ "body", "input" ] (Json.Decode.list (Json.Decode.field "role" Json.Decode.string)))
+                            (Json.Decode.at [ "body", "tools" ] (Json.Decode.list (Json.Decode.field "name" Json.Decode.string)))
                         )
                     )
                     (List.filterMap identity
-                        >> Expect.equal [ { id = "1", roles = [ "User" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
+                        >> Expect.equal [ { id = "1", account = "account", roles = [ "user" ], tools = [ "list_chats", "read_messages", "open_file", "send_message", "send_poll", "create_group" ] } ]
                     )
+    , Test.test "a session about to expire is renewed and kept before the prompt goes out" <|
+        \() ->
+            withSession 1765789200
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Prompt" >> Expect.equal False)
+                |> ProgramTest.simulateHttpOk "POST" oauthToken (tokens 1893456000)
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
+                    (message "WriteLocalStorage" (Json.Decode.field "value" Json.Decode.string)
+                        |> Json.Decode.andThen
+                            (\written ->
+                                case written of
+                                    Just _ ->
+                                        Json.Decode.succeed written
+
+                                    Nothing ->
+                                        message "Prompt" (Json.Decode.field "token" Json.Decode.string)
+                            )
+                    )
+                    (List.filterMap identity >> Expect.equal [ Token.session 1893456000, Token.access 1893456000 ])
+    , Test.test "a session that can't be renewed is signed out of" <|
+        \() ->
+            withSession 1765789200
+                |> ProgramTest.fillIn "" "Message" "Hi"
+                |> pressEnter
+                |> ProgramTest.simulateHttpResponse "POST" oauthToken (status 401)
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "WriteLocalStorage" (Json.Decode.field "value" (Json.Decode.nullable Json.Decode.string)))
+                    (List.filterMap identity >> Expect.equal [ Nothing ])
+                |> ProgramTest.ensureViewHas [ Selector.text "Couldn't sign in to ChatGPT." ]
+                |> ProgramTest.expectViewHas [ Selector.text "Sign in with ChatGPT" ]
     , Test.test "the reply shows as it arrives, then joins the conversation" <|
         \() ->
             prompted
@@ -179,21 +222,101 @@ assistant =
             prompted
                 |> begins
                 |> says "Hel"
-                |> promptEvent "PromptErr" [ ( "error", Json.Encode.string "InvalidStateError: The model execution session has been destroyed." ) ]
+                |> promptEvent "PromptErr" [ ( "error", Json.Encode.string "Error: HTTP 400: Store must be set to false" ) ]
                 |> ProgramTest.ensureViewHas [ Selector.text "Hel" ]
-                |> ProgramTest.expectViewHas [ Selector.text "InvalidStateError: The model execution session has been destroyed." ]
+                |> ProgramTest.expectViewHas [ Selector.text "Error: HTTP 400: Store must be set to false" ]
     , Test.test "an empty reply is an error" <|
         \() ->
             prompted
                 |> begins
                 |> promptEvent "PromptOk" []
                 |> ProgramTest.expectViewHas [ Selector.text "It had nothing to say. Try asking in another way." ]
-    , Test.test "a chat that is too long says what to do" <|
+    , Test.test "talking sends what was said as sound, reads the answer aloud and listens again" <|
+        \() ->
+            withSession 1893456000
+                |> ProgramTest.clickButton "Talk"
+                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> ProgramTest.ensureViewHas [ Selector.attribute (Html.Attributes.placeholder "Listening…") ]
+                |> toElm "ListenOk" [ ( "data", Json.Encode.string "AAAA" ) ]
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "DecodeMedia" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "data" Json.Decode.string)))
+                    (List.filterMap identity >> Expect.equal [ ( "voice", "AAAA" ) ])
+                |> toElm "MediaDecodeOk" [ ( "key", Json.Encode.string "voice" ), ( "seconds", Json.Encode.float 2 ), ( "frames", Json.Encode.list identity [] ), ( "audio", Json.Encode.string "BBBB" ) ]
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "Prompt" (Json.Decode.at [ "body", "input" ] (Json.Decode.list (Json.Decode.field "content" (Json.Decode.list (Json.Decode.field "audio_url" Json.Decode.string))))))
+                    (List.filterMap identity >> Expect.equal [ [ [ "data:audio/wav;base64,BBBB" ] ] ])
+                |> begins
+                |> says "Hello."
+                |> promptEvent "PromptOk" []
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "Speak" (Json.Decode.map2 Tuple.pair (Json.Decode.field "id" Json.Decode.string) (Json.Decode.field "text" Json.Decode.string)))
+                    (List.filterMap identity >> Expect.equal [ ( "1", "Hello." ) ])
+                |> ProgramTest.ensureViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Interrupt") ]
+                |> toElm "SpeakOk" [ ( "id", Json.Encode.string "1" ) ]
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "Listen" ])
+    , Test.test "ending the talk lets go of the microphone" <|
+        \() ->
+            withSession 1893456000
+                |> ProgramTest.clickButton "Talk"
+                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> ProgramTest.clickButton "Stop talking"
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "StopListening" (Json.Decode.field "recorder" Json.Decode.string))
+                    (List.filterMap identity >> Expect.equal [ "MediaRecorder" ])
+                |> toElm "ListenOk" [ ( "data", Json.Encode.string "AAAA" ) ]
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "DecodeMedia" >> Expect.equal False)
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
+    , Test.test "a microphone that opens after the talk ended is closed" <|
+        \() ->
+            withSession 1893456000
+                |> ProgramTest.clickButton "Talk"
+                |> ProgramTest.clickButton "Stop talking"
+                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "StopListening" >> Expect.equal True)
+    , Test.test "interrupting the answer stops it and listens" <|
         \() ->
             prompted
+                |> ProgramTest.clickButton "Talk"
                 |> begins
-                |> promptEvent "PromptErr" [ ( "error", Json.Encode.string "QuotaExceededError: The input is too large." ) ]
-                |> ProgramTest.expectViewHas [ Selector.text "Something in this chat is too long for the model. Start a new chat, and ask about less at a time." ]
+                |> says "Hello."
+                |> promptEvent "PromptOk" []
+                |> ProgramTest.clickButton "Interrupt"
+                |> toElm "SpeakErr" [ ( "id", Json.Encode.string "1" ), ( "error", Json.Encode.string "interrupted" ) ]
+                |> ProgramTest.ensureViewHasNot [ Selector.attribute (Html.Attributes.attribute "role" "alert") ]
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.filter (\sent -> List.member sent [ "Speak", "StopSpeaking", "Listen" ]) >> Expect.equal [ "Speak", "StopSpeaking", "Listen" ])
+    , Test.test "stopping the reply ends the talk" <|
+        \() ->
+            prompted
+                |> ProgramTest.clickButton "Talk"
+                |> begins
+                |> says "Hel"
+                |> ProgramTest.clickButton "Stop"
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Speak" >> Expect.equal False)
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
+    , Test.test "a reply that fails ends the talk" <|
+        \() ->
+            prompted
+                |> ProgramTest.clickButton "Talk"
+                |> begins
+                |> says "Hel"
+                |> promptEvent "PromptErr" [ ( "error", Json.Encode.string "Error: HTTP 500" ) ]
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Speak" >> Expect.equal False)
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
+    , Test.test "a microphone that can't be used says why" <|
+        \() ->
+            withSession 1893456000
+                |> ProgramTest.clickButton "Talk"
+                |> toElm "ListenErr" [ ( "error", Json.Encode.string "NotAllowedError: Permission denied" ) ]
+                |> ProgramTest.ensureViewHas [ Selector.text "Couldn't talk with the assistant." ]
+                |> ProgramTest.ensureViewHas [ Selector.text "NotAllowedError: Permission denied" ]
+                |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
+    , Test.test "leaving the page ends the talk" <|
+        \() ->
+            withSession 1893456000
+                |> ProgramTest.clickButton "Talk"
+                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> ProgramTest.clickLink "Chats" "#/"
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "StopListening" >> Expect.equal True)
     ]
 
 
@@ -207,25 +330,62 @@ pressEnter =
         )
 
 
-{-| On the assistant's page, with this answer about Chrome's model.
+{-| On the assistant's page, with this session from local storage.
 -}
-withModel : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
-withModel availability =
+withSession : Int -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+withSession exp =
     start flags
         |> ProgramTest.clickLink "Assistant" "#/chat"
-        |> toElm "ModelCheckOk" [ ( "availability", Json.Encode.string availability ) ]
+        |> toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string "wagent.codex" ), ( "value", Json.Encode.string (Token.session exp) ) ]
+
+
+signedOut : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
+signedOut =
+    start flags
+        |> ProgramTest.clickLink "Assistant" "#/chat"
+        |> toElm "LocalStorageReadOk" [ ( "key", Json.Encode.string "wagent.codex" ), ( "value", Json.Encode.null ) ]
 
 
 prompted : ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 prompted =
-    withModel "Available"
+    withSession 1893456000
         |> ProgramTest.fillIn "" "Message" "Hi"
         |> pressEnter
+
+
+usercode : String
+usercode =
+    "/openai/auth/api/accounts/deviceauth/usercode"
+
+
+deviceToken : String
+deviceToken =
+    "/openai/auth/api/accounts/deviceauth/token"
+
+
+oauthToken : String
+oauthToken =
+    "/openai/auth/oauth/token"
+
+
+tokens : Int -> String
+tokens exp =
+    Json.Encode.encode 0 (Json.Encode.object [ ( "access_token", Json.Encode.string (Token.access exp) ), ( "refresh_token", Json.Encode.string "refresh-token" ) ])
+
+
+status : Int -> Http.Response String
+status code =
+    Http.BadStatus_ { url = "", statusCode = code, statusText = "", headers = Dict.empty } ""
 
 
 controller : Json.Encode.Value
 controller =
     Json.Encode.string "AbortController"
+
+
+recorder : Json.Encode.Value
+recorder =
+    Json.Encode.string "MediaRecorder"
 
 
 {-| What becomes of the first prompt (id "1").
@@ -289,6 +449,27 @@ simulateEffects effect =
 
         Main.Fetch _ ->
             SimulatedEffect.Cmd.none
+
+        Main.Post request ->
+            SimulatedEffect.Http.request
+                { method = "POST"
+                , headers = []
+                , url = request.url
+                , body = SimulatedEffect.Http.stringBody request.mime request.body
+                , expect =
+                    SimulatedEffect.Http.expectStringResponse
+                        (\result ->
+                            case result of
+                                Ok msg ->
+                                    msg
+
+                                Err impossible ->
+                                    never impossible
+                        )
+                        (request.expect >> Ok)
+                , timeout = Nothing
+                , tracker = Nothing
+                }
 
         Main.SelectFile ->
             SimulatedEffect.Cmd.none

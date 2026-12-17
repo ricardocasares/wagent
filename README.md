@@ -1,11 +1,11 @@
 # wagent
 
-A WhatsApp Web client written in Elm, with an assistant that runs on the model built into Chrome.
+A WhatsApp Web client written in Elm, with an assistant that runs on Codex, with your ChatGPT account.
 
 **[Open the app](https://ricardocasares.github.io/wagent/)**
 
 - **No server.** The browser talks to WhatsApp directly. The protocol and its encryption are written in Elm (`src/WhatsApp/`), and TypeScript only passes messages to the WebSocket, IndexedDB and other browser APIs. Keys and messages are stored in the browser.
-- **A private assistant.** It can list chats, read messages, open files, and prepare messages, polls and groups. The model runs on your computer, so what it reads isn't sent to an AI service.
+- **An assistant.** It can list chats, read messages, open files, and prepare messages, polls and groups. It runs on Codex, so what it reads and what you attach go to OpenAI.
 - **You approve what goes out.** Messages, polls and groups the assistant prepares wait for your confirmation.
 
 This is an unofficial client, not affiliated with WhatsApp.
@@ -14,7 +14,7 @@ This is an unofficial client, not affiliated with WhatsApp.
 
 Open the app and link it to your account from your phone, like WhatsApp Web.
 
-The assistant needs Chrome 148 or later on a computer, with `chrome://flags/#prompt-api-tool-use` set to Enabled. Chrome downloads the model the first time.
+The assistant signs in with your ChatGPT account, the way the Codex CLI does: it shows a code to enter at OpenAI. chatgpt.com doesn't accept calls from other sites, so they go through a relay: the development server's (`bun run dev`, `vite.config.ts`) or Vercel's (`vercel.json`). The assistant works there, not on GitHub Pages.
 
 ## Development
 

@@ -16,13 +16,6 @@ for (let day = first; day < Date.now() + 366 * 24 * hour; day += 24 * hour) {
   eras.unshift({ start: start / 60_000, offset: offset(start) });
 }
 
-// What Chrome's model is asked to take in and give back, the same each time. The languages are all it knows.
-const languages = ["en", "es", "de", "fr", "ja"];
-const modelOptions: LanguageModelCreateCoreOptions = {
-  expectedInputs: [{ type: "text", languages }, { type: "image" }, { type: "audio" }, { type: "tool-call" }, { type: "tool-response" }],
-  expectedOutputs: [{ type: "text", languages }, { type: "tool-call" }],
-};
-
 const app = Elm.Main.init({
   flags: {
     scheme: colorScheme(darkQuery.matches),
@@ -41,97 +34,56 @@ darkQuery.addEventListener("change", (event) => {
 
 app.ports.interopFromElm.subscribe(async (msg) => {
   switch (msg.tag) {
-    case "CheckModel": {
-      try {
-        if (!("LanguageModel" in window)) {
-          app.ports.interopToElm.send({ tag: "ModelCheckOk", availability: "Unsupported" });
-        } else if (!("LanguageModelToolCall" in window)) {
-          app.ports.interopToElm.send({ tag: "ModelCheckOk", availability: "Toolless" });
-        } else {
-          // Downloading, for another page or an earlier visit: asking for it too joins that download.
-          const availability = (
-            { unavailable: "Unavailable", downloadable: "Downloadable", downloading: "Downloadable", available: "Available" } as const
-          )[await LanguageModel.availability(modelOptions)];
-          app.ports.interopToElm.send({ tag: "ModelCheckOk", availability });
-        }
-      } catch (error) {
-        app.ports.interopToElm.send({ tag: "ModelCheckErr", error: String(error) });
-      }
-      break;
-    }
-
-    case "DownloadModel": {
-      try {
-        const session = await LanguageModel.create({
-          ...modelOptions,
-          monitor: (monitor) =>
-            monitor.addEventListener("downloadprogress", (event) =>
-              app.ports.interopToElm.send({ tag: "ModelDownloadProgress", loaded: (event as ProgressEvent).loaded }),
-            ),
-        });
-        session.destroy();
-        app.ports.interopToElm.send({ tag: "ModelDownloadOk" });
-      } catch (error) {
-        app.ports.interopToElm.send({ tag: "ModelDownloadErr", error: String(error) });
-      }
-      break;
-    }
-
     case "Prompt": {
-      const { id, system, tools, messages } = msg.data;
+      const { id, token, account, body } = msg.data;
       const controller = new AbortController();
-      const { signal } = controller;
-      // Before the session, so Elm can abort while the model loads and reads.
+      // Before the request, so Elm can abort while it waits.
       app.ports.interopToElm.send({ tag: "PromptStarted", id, controller: controller as unknown as JsonValue });
-      let session: LanguageModel | null = null;
       try {
-        const turns = messages.map(
-          ({ role, content }): LanguageModelMessage => ({
-            role: role === "User" ? "user" : "assistant",
-            content: content.map((part): LanguageModelMessageContent => {
-              switch (part.tag) {
-                case "Text":
-                  return { type: "text", value: part.data };
-                case "Image":
-                  return { type: "image", value: Uint8Array.from(atob(part.data), (char) => char.charCodeAt(0)) };
-                case "Audio":
-                  return { type: "audio", value: Uint8Array.from(atob(part.data), (char) => char.charCodeAt(0)) };
-                case "ToolCall": {
-                  const { id: callId, name, arguments: args } = part.data;
-                  return { type: "tool-call", value: new LanguageModelToolCall({ callId, name, arguments: args as object }) };
-                }
-                case "ToolResponse": {
-                  const { id: callId, name, content: value } = part.data;
-                  return { type: "tool-response", value: new LanguageModelToolSuccess({ callId, name, result: [{ type: "text", value }] }) };
-                }
-              }
-            }),
-          }),
-        );
-        session = await LanguageModel.create({
-          ...modelOptions,
-          tools: tools.map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters as object })),
-          initialPrompts: [{ role: "system", content: system }],
-          signal,
+        // Through the dev server's proxy: chatgpt.com doesn't let other origins call it.
+        const response = await fetch("/openai/chatgpt/codex/responses", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "chatgpt-account-id": account, "content-type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller.signal,
         });
-        // One by one, and not as initial prompts: what doesn't fit pushes the oldest out instead of failing.
-        for (const turn of turns.slice(0, -1)) await session.append([turn], { signal });
-        const reader = session.promptStreaming(turns.slice(-1), { signal }).getReader();
+        if (!response.ok) {
+          const problem = await response.json().catch(() => null);
+          throw new Error(`HTTP ${response.status}: ${problem?.error?.message ?? problem?.detail ?? response.statusText}`);
+        }
+        // Server-sent events, a blank line after each: what matters is in their `data`.
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = "";
         for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-          if (typeof chunk.value === "string") {
-            app.ports.interopToElm.send({ tag: "PromptText", id, text: chunk.value });
-          } else if (chunk.value.type === "tool-call") {
-            const { callId, name, arguments: args } = chunk.value.value;
-            app.ports.interopToElm.send({ tag: "PromptCall", id, call: { id: callId, name, arguments: (args ?? {}) as JsonValue } });
-          } else {
-            throw new Error(`the model answered with ${chunk.value.type}`);
+          const events = (buffer + chunk.value).split("\n\n");
+          buffer = events.pop()!;
+          for (const block of events) {
+            const data = block.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("");
+            if (!data) continue;
+            const event = JSON.parse(data);
+            if (event.type === "response.output_text.delta") {
+              app.ports.interopToElm.send({ tag: "PromptText", id, text: event.delta });
+            } else if (event.type === "response.output_item.done" && event.item.type === "function_call") {
+              const { call_id, name, arguments: args } = event.item;
+              let parsed: JsonValue;
+              try {
+                parsed = JSON.parse(args);
+              } catch {
+                parsed = args; // what the model wrote, for the tool to turn down
+              }
+              app.ports.interopToElm.send({ tag: "PromptCall", id, call: { id: call_id, name, arguments: parsed } });
+            } else if (event.type === "response.failed") {
+              throw new Error(event.response?.error?.message ?? "the model failed");
+            } else if (event.type === "response.incomplete") {
+              throw new Error(`the answer was cut short: ${event.response?.incomplete_details?.reason ?? "no reason given"}`);
+            } else if (event.type === "error") {
+              throw new Error(event.message ?? event.error?.message ?? "the model failed");
+            }
           }
         }
         app.ports.interopToElm.send({ tag: "PromptOk", id });
       } catch (error) {
         app.ports.interopToElm.send({ tag: "PromptErr", id, error: String(error) });
-      } finally {
-        session?.destroy();
       }
       break;
     }
@@ -211,6 +163,94 @@ app.ports.interopFromElm.subscribe(async (msg) => {
         app.ports.interopToElm.send({ tag: "MediaDecodeErr", key: msg.data.key, error: String(error) });
       } finally {
         URL.revokeObjectURL(url);
+      }
+      break;
+    }
+
+    case "Listen": {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const recorder = new MediaRecorder(stream);
+        const context = new AudioContext();
+        const analyser = context.createAnalyser();
+        context.createMediaStreamSource(stream).connect(analyser);
+        const samples = new Float32Array(analyser.fftSize);
+        let chunks: Blob[] = [];
+        let waiting = Date.now(); // since when, for them to start
+        let spoke = 0; // when they were last heard: 0 until they start
+        recorder.ondataavailable = (event) => chunks.push(event.data);
+        recorder.onstop = async () => {
+          // Stopped before they said anything: the silence so far is dropped.
+          if (!spoke) return void (chunks = []);
+          try {
+            const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+            app.ports.interopToElm.send({ tag: "ListenOk", data: btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join("")) });
+          } catch (error) {
+            app.ports.interopToElm.send({ tag: "ListenErr", error: String(error) });
+          }
+        };
+        recorder.onerror = (event) => app.ports.interopToElm.send({ tag: "ListenErr", error: String((event as ErrorEvent).error) });
+        const timer = setInterval(() => {
+          // Stopped, here or by Elm: the microphone is let go of.
+          if (recorder.state === "inactive") {
+            clearInterval(timer);
+            stream.getTracks().forEach((track) => track.stop());
+            void context.close();
+            return;
+          }
+          analyser.getFloatTimeDomainData(samples);
+          if (Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length) > 0.02) {
+            spoke = Date.now();
+          } else if (spoke && Date.now() - spoke > 1500) {
+            recorder.stop(); // a pause: they are done
+          } else if (!spoke && Date.now() - waiting > 10_000) {
+            // Starting over keeps a long wait out of the recording.
+            waiting = Date.now();
+            recorder.stop();
+            recorder.start();
+          }
+        }, 100);
+        recorder.start();
+        // Elm keeps the instance as an opaque value and hands it back to stop listening.
+        app.ports.interopToElm.send({ tag: "ListenStarted", recorder: recorder as unknown as JsonValue });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "ListenErr", error: String(error) });
+      }
+      break;
+    }
+
+    case "StopListening": {
+      try {
+        if (!(msg.data.recorder instanceof MediaRecorder)) throw new Error("not a MediaRecorder");
+        // Elm has moved on: nothing more from this recorder. Its timer sees it stop.
+        msg.data.recorder.ondataavailable = msg.data.recorder.onstop = msg.data.recorder.onerror = null;
+        if (msg.data.recorder.state !== "inactive") msg.data.recorder.stop();
+        app.ports.interopToElm.send({ tag: "ListenStopOk" });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "ListenStopErr", error: String(error) });
+      }
+      break;
+    }
+
+    case "Speak": {
+      const { id, text } = msg.data;
+      try {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.onend = () => app.ports.interopToElm.send({ tag: "SpeakOk", id });
+        utterance.onerror = (event) => app.ports.interopToElm.send({ tag: "SpeakErr", id, error: event.error });
+        speechSynthesis.speak(utterance);
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "SpeakErr", id, error: String(error) });
+      }
+      break;
+    }
+
+    case "StopSpeaking": {
+      try {
+        speechSynthesis.cancel();
+        app.ports.interopToElm.send({ tag: "SpeakStopOk" });
+      } catch (error) {
+        app.ports.interopToElm.send({ tag: "SpeakStopErr", error: String(error) });
       }
       break;
     }

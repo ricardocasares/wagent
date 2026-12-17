@@ -6,6 +6,7 @@ import Browser.Dom
 import Browser.Events
 import Browser.Navigation as Nav
 import Bytes
+import Codex
 import Dict
 import File
 import File.Select
@@ -110,10 +111,11 @@ type alias Edges =
     { start : Bool, end : Bool }
 
 
-{-| The assistant's page: a chat with the model built into Chrome. `attached` waits
+{-| The assistant's page: a chat with the model behind Codex. `attached` waits
 for the next prompt; `files` are those that went with earlier ones, each `at`
 its prompt's place in the history, and the model knows them by their number in
 this list. `sent` counts the requests sent, to give each reply its own id.
+`voice` is the conversation aloud, when the user turned it on.
 -}
 type alias Assistant =
     { model : Readiness
@@ -123,20 +125,43 @@ type alias Assistant =
     , files : List { at : Int, file : Tools.Attached }
     , sent : Int
     , turn : Turn
+    , voice : Voice
     }
 
 
-{-| What we know of Chrome's model: the app asks when the page first opens.
+{-| Talking with the assistant, in a loop until the user ends it: the
+microphone opens (TS hands over its `MediaRecorder`), what the user says until
+they pause is decoded to WAV and sent as their message, and the answer with
+that id is read aloud while the microphone stays closed, so the assistant
+doesn't hear itself.
+-}
+type Voice
+    = Muted
+    | Tuning
+    | Listening Json.Decode.Value
+    | Hearing
+    | Thinking
+    | Speaking String
+
+
+{-| Whether there is a ChatGPT session to ask the model with: the app looks
+in local storage when the page first opens. Signing in asks OpenAI for a code,
+then whether the user entered it, as many times as fit in the 15 minutes it
+lasts (`polls`), then trades what it got for the session.
 -}
 type Readiness
     = Unchecked
     | Checking
-    | Checked LanguageModel.Availability
-    | Installing Float -- how much is here, from 0 to 1
+    | SignedOut
+    | Requesting
+    | Linking { code : Codex.Code, polls : Int }
+    | Exchanging
+    | SignedIn Codex.Session
 
 
 {-| The reply in progress: asked for (until TS hands over its
-`AbortController`), then arriving. Events for any other id are from replies
+`AbortController`), then arriving, after the session is renewed if it was about
+to expire. Events for any other id are from replies
 this page already finished with. A message the model wants to send waits for
 the user's word, and a file it wants to open for the file, with the calls that
 came after it. A group waits for the user's word, and then for WhatsApp to
@@ -144,6 +169,7 @@ create it.
 -}
 type Turn
     = Idle
+    | Renewing
     | Starting String
     | Arriving Arrival
     | Confirming { message : Tools.Message, rest : List LanguageModel.Call }
@@ -211,10 +237,10 @@ type Error
     | BadMessage Json.Decode.Error
     | SocketFailed String
     | DatabaseFailed String
-    | CheckFailed String
-    | DownloadFailed String
+    | SignInFailed String
     | PromptFailed String
     | AbortFailed String
+    | VoiceFailed String
 
 
 {-| The real navigation key stays out of the model, so `init` and `update` can
@@ -246,6 +272,7 @@ type Effect
     | PushUrl String
     | Load String
     | Fetch Client.Request
+    | Post { url : String, mime : String, body : String, expect : Http.Response String -> Msg } -- to OpenAI
     | SelectFile
     | ReadFile File.File
     | Delay Float Msg -- `Delay 0` lets the browser render before `msg`
@@ -291,6 +318,27 @@ perform key effect =
                     else
                         Http.bytesBody "application/octet-stream" request.body
                 , expect = Http.expectBytesResponse (Fetched request.transfer) fromResponse
+                , timeout = Nothing
+                , tracker = Nothing
+                }
+
+        Post request ->
+            Http.request
+                { method = "POST"
+                , headers = []
+                , url = request.url
+                , body = Http.stringBody request.mime request.body
+                , expect =
+                    Http.expectStringResponse
+                        (\result ->
+                            case result of
+                                Ok msg ->
+                                    msg
+
+                                Err impossible ->
+                                    never impossible
+                        )
+                        (request.expect >> Ok)
                 , timeout = Nothing
                 , tracker = Nothing
                 }
@@ -424,6 +472,11 @@ themeStorageKey =
     "wagent.theme"
 
 
+codexStorageKey : String
+codexStorageKey =
+    "wagent.codex"
+
+
 initApp : Client.Server -> InteropDefinitions.Flags -> Url.Url -> App
 initApp server flags url =
     { route = Route.fromUrl url
@@ -452,6 +505,7 @@ initApp server flags url =
         , files = []
         , sent = 0
         , turn = Idle
+        , voice = Muted
         }
     }
 
@@ -501,7 +555,12 @@ type Msg
     | SavedName
     | StoppedTyping Int
     | VisibilityChanged Browser.Events.Visibility
-    | ClickedDownloadModel
+    | ClickedSignIn
+    | GotCode (Result String Codex.Code)
+    | TimeToPoll
+    | Polled (Result String (Maybe Codex.Grant))
+    | GotSession (Result String Codex.Session)
+    | Renewed (Result String Codex.Session)
     | ChangedPrompt String
     | ClickedAttachToPrompt
     | PickedAttachments File.File (List File.File)
@@ -509,6 +568,7 @@ type Msg
     | ClickedRemoveAttachment Int
     | SentPrompt
     | ClickedStop
+    | ClickedVoice
     | ApprovedMessage
     | DeclinedMessage
     | ClickedNewChat
@@ -519,6 +579,7 @@ update msg model =
     case model of
         Running app ->
             updateApp msg app
+                |> answered app
                 |> Tuple.mapFirst Running
 
         FailedToBoot _ ->
@@ -535,25 +596,74 @@ updateApp msg app =
             ( app, Load href )
 
         UrlChanged url ->
-            entered { app | route = Route.fromUrl url, edges = resting }
+            if Route.fromUrl url == Route.Assistant then
+                entered { app | route = Route.fromUrl url, edges = resting }
 
-        GotToElm (InteropDefinitions.ModelCheckOk { availability }) ->
-            ( modelled (Checked availability) app, NoEffect )
+            else
+                -- Nobody would know the microphone is open on another page.
+                entered (voiced Muted { app | route = Route.fromUrl url, edges = resting })
+                    |> Tuple.mapSecond (\effect -> Batch [ effect, quiet app.assistant.voice ])
 
-        GotToElm (InteropDefinitions.ModelCheckErr { error }) ->
-            ( modelled (Checked LanguageModel.Unavailable) { app | error = Just (CheckFailed error) }, NoEffect )
+        ClickedSignIn ->
+            ( modelled Requesting app, post GotCode Codex.askCode )
 
-        ClickedDownloadModel ->
-            ( modelled (Installing 0) app, SendToJs InteropDefinitions.DownloadModel )
+        GotCode (Ok code) ->
+            ( modelled (Linking { code = code, polls = ceiling (15 * 60 / code.interval) }) app
+            , Delay (code.interval * 1000) TimeToPoll
+            )
 
-        GotToElm (InteropDefinitions.ModelDownloadProgress { loaded }) ->
-            ( modelled (Installing loaded) app, NoEffect )
+        TimeToPoll ->
+            case app.assistant.model of
+                Linking linking ->
+                    ( app, post Polled (Codex.poll linking.code) )
 
-        GotToElm InteropDefinitions.ModelDownloadOk ->
-            ( modelled (Checked LanguageModel.Available) app, NoEffect )
+                _ ->
+                    ( app, NoEffect )
 
-        GotToElm (InteropDefinitions.ModelDownloadErr { error }) ->
-            ( modelled (Checked LanguageModel.Downloadable) { app | error = Just (DownloadFailed error) }, NoEffect )
+        Polled (Ok Nothing) ->
+            case app.assistant.model of
+                Linking linking ->
+                    if linking.polls <= 1 then
+                        ( modelled SignedOut { app | error = Just (SignInFailed "The code expired. Sign in again.") }, NoEffect )
+
+                    else
+                        ( modelled (Linking { linking | polls = linking.polls - 1 }) app, Delay (linking.code.interval * 1000) TimeToPoll )
+
+                _ ->
+                    ( app, NoEffect )
+
+        Polled (Ok (Just grant)) ->
+            ( modelled Exchanging app, post GotSession (Codex.exchange grant) )
+
+        GotSession (Ok session) ->
+            ( modelled (SignedIn session) app
+            , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Just (Codex.encode session) })
+            )
+
+        Renewed (Ok session) ->
+            prompted session (modelled (SignedIn session) app)
+                |> Tuple.mapSecond
+                    (\effect ->
+                        Batch
+                            [ SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Just (Codex.encode session) })
+                            , effect
+                            ]
+                    )
+
+        Renewed (Err error) ->
+            -- The refresh token may be spent: signing in again gets a new one.
+            ( modelled SignedOut (turned Idle { app | error = Just (SignInFailed error) })
+            , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Nothing })
+            )
+
+        GotCode (Err error) ->
+            ( modelled SignedOut { app | error = Just (SignInFailed error) }, NoEffect )
+
+        Polled (Err error) ->
+            ( modelled SignedOut { app | error = Just (SignInFailed error) }, NoEffect )
+
+        GotSession (Err error) ->
+            ( modelled SignedOut { app | error = Just (SignInFailed error) }, NoEffect )
 
         GotToElm (InteropDefinitions.PromptStarted { id, controller }) ->
             if app.assistant.turn == Starting id then
@@ -642,7 +752,7 @@ updateApp msg app =
                     app.assistant
             in
             case ( chat.model, chat.turn ) of
-                ( Checked LanguageModel.Available, Idle ) ->
+                ( SignedIn _, Idle ) ->
                     if String.isEmpty (String.trim chat.prompt) then
                         ( app, NoEffect )
 
@@ -656,14 +766,23 @@ updateApp msg app =
                                                 ++ [ LanguageModel.User
                                                         { content = chat.prompt
                                                         , images = List.filter isPicture chat.attached |> List.map .content
+                                                        , audio = Nothing
                                                         }
                                                    ]
                                         , files = chat.files ++ List.map (\file -> { at = List.length chat.history, file = file }) chat.attached
                                         , prompt = ""
                                         , attached = []
+
+                                        -- Written while talking: the answer is still read aloud.
+                                        , voice =
+                                            if chat.voice == Muted then
+                                                Muted
+
+                                            else
+                                                Thinking
                                     }
                             }
-                            |> Tuple.mapSecond (\effect -> Batch [ effect, ScrollToEnd MessageScroller.Instant ])
+                            |> Tuple.mapSecond (\effect -> Batch [ quiet chat.voice, effect, ScrollToEnd MessageScroller.Instant ])
 
                 _ ->
                     ( app, NoEffect )
@@ -672,16 +791,78 @@ updateApp msg app =
             case app.assistant.turn of
                 Arriving { controller, partial } ->
                     -- The turn is over: what still comes of this reply is ignored.
-                    ( concluded partial app, Batch [ SendToJs (InteropDefinitions.AbortPrompt controller), MeasureTranscript ] )
+                    ( concluded partial (voiced Muted app), Batch [ SendToJs (InteropDefinitions.AbortPrompt controller), MeasureTranscript ] )
 
                 Opening { rest } ->
-                    ( stopped ("open_file" :: List.map .name rest) app, NoEffect )
+                    ( stopped ("open_file" :: List.map .name rest) (voiced Muted app), NoEffect )
 
                 Creating { rest } ->
-                    ( app |> settled "create_group" (Err "Stopped before WhatsApp answered: the group may have been created.") |> stopped (List.map .name rest), NoEffect )
+                    ( voiced Muted app |> settled "create_group" (Err "Stopped before WhatsApp answered: the group may have been created.") |> stopped (List.map .name rest), NoEffect )
 
                 _ ->
                     ( app, NoEffect )
+
+        ClickedVoice ->
+            case ( app.assistant.model, app.assistant.voice ) of
+                ( SignedIn _, Muted ) ->
+                    if app.assistant.turn == Idle then
+                        ( voiced Tuning app, SendToJs InteropDefinitions.Listen )
+
+                    else
+                        ( voiced Thinking app, NoEffect )
+
+                ( _, Speaking _ ) ->
+                    -- Enough heard: their turn to talk.
+                    ( voiced Tuning app, Batch [ SendToJs InteropDefinitions.StopSpeaking, SendToJs InteropDefinitions.Listen ] )
+
+                ( _, voice ) ->
+                    ( voiced Muted app, quiet voice )
+
+        GotToElm (InteropDefinitions.ListenStarted { recorder }) ->
+            if app.assistant.voice == Tuning then
+                ( voiced (Listening recorder) app, NoEffect )
+
+            else
+                -- The user changed their mind while the microphone opened.
+                ( app, SendToJs (InteropDefinitions.StopListening recorder) )
+
+        GotToElm (InteropDefinitions.ListenOk { data }) ->
+            case app.assistant.voice of
+                Listening _ ->
+                    ( voiced Hearing app, SendToJs (InteropDefinitions.DecodeMedia { key = spoken, video = False, data = data }) )
+
+                _ ->
+                    ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.ListenErr { error }) ->
+            ( voiced Muted { app | error = Just (VoiceFailed error) }, NoEffect )
+
+        GotToElm InteropDefinitions.ListenStopOk ->
+            ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.ListenStopErr { error }) ->
+            ( { app | error = Just (VoiceFailed error) }, NoEffect )
+
+        GotToElm (InteropDefinitions.SpeakOk { id }) ->
+            if app.assistant.voice == Speaking id then
+                ( voiced Tuning app, SendToJs InteropDefinitions.Listen )
+
+            else
+                ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.SpeakErr { id, error }) ->
+            -- Stopping it is an error too, of an answer this page finished with.
+            if app.assistant.voice == Speaking id then
+                ( voiced Muted { app | error = Just (VoiceFailed error) }, NoEffect )
+
+            else
+                ( app, NoEffect )
+
+        GotToElm InteropDefinitions.SpeakStopOk ->
+            ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.SpeakStopErr { error }) ->
+            ( { app | error = Just (VoiceFailed error) }, NoEffect )
 
         ApprovedMessage ->
             case ( app.assistant.turn, app.whatsapp ) of
@@ -757,11 +938,30 @@ updateApp msg app =
                 , NoEffect
                 )
 
+            else if key == codexStorageKey then
+                case Maybe.map Codex.decode value of
+                    Just (Ok session) ->
+                        ( modelled (SignedIn session) app, NoEffect )
+
+                    Just (Err reason) ->
+                        ( modelled SignedOut { app | error = Just (ReadFailed { key = key, reason = reason }) }, NoEffect )
+
+                    Nothing ->
+                        ( modelled SignedOut app, NoEffect )
+
             else
                 ( app, NoEffect )
 
         GotToElm (InteropDefinitions.LocalStorageReadErr { key, error }) ->
-            ( { app | error = Just (ReadFailed { key = key, reason = error }) }, NoEffect )
+            ( (if key == codexStorageKey then
+                modelled SignedOut
+
+               else
+                identity
+              )
+                { app | error = Just (ReadFailed { key = key, reason = error }) }
+            , NoEffect
+            )
 
         GotToElm (InteropDefinitions.LocalStorageWriteOk _) ->
             ( app, NoEffect )
@@ -1177,14 +1377,14 @@ updateApp msg app =
             )
 
 
-{-| Opening the assistant's page checks on Chrome's model, the first time. Coming
-back to an open chat reads what arrived in it.
+{-| Opening the assistant's page looks for a ChatGPT session, the first time.
+Coming back to an open chat reads what arrived in it.
 -}
 entered : App -> ( App, Effect )
 entered app =
     case ( app.route, app.assistant.model ) of
         ( Route.Assistant, Unchecked ) ->
-            ( modelled Checking app, SendToJs InteropDefinitions.CheckModel )
+            ( modelled Checking app, SendToJs (InteropDefinitions.ReadLocalStorage codexStorageKey) )
 
         ( Route.Home, _ ) ->
             case ( app.whatsapp, app.chat ) of
@@ -1199,10 +1399,24 @@ entered app =
 
 
 {-| Asks the model for what comes next in the conversation, with the WhatsApp
-tools.
+tools, once the session is renewed if it's about to expire.
 -}
 ask : App -> ( App, Effect )
 ask app =
+    case app.assistant.model of
+        SignedIn session ->
+            if Codex.expiring app.clock.now session then
+                ( turned Renewing app, post Renewed (Codex.refresh session.refresh) )
+
+            else
+                prompted session app
+
+        _ ->
+            ( turned Idle app, NoEffect )
+
+
+prompted : Codex.Session -> App -> ( App, Effect )
+prompted session app =
     let
         chat =
             app.assistant
@@ -1214,12 +1428,27 @@ ask app =
     , SendToJs
         (InteropDefinitions.Prompt
             { id = id
-            , system = Tools.system app.clock
-            , tools = Tools.all
-            , messages = LanguageModel.turns (List.indexedMap (numbered chat.files) chat.history)
+            , token = session.access
+            , account = session.account
+            , body =
+                LanguageModel.request
+                    { system =
+                        if chat.voice == Muted then
+                            Tools.system app.clock
+
+                        else
+                            Tools.system app.clock ++ "\nThe user is talking to you, and what you answer is read aloud to them: say it as you would in a conversation, without lists or symbols."
+                    , tools = Tools.all
+                    , messages = List.indexedMap (numbered chat.files) chat.history
+                    }
             }
         )
     )
+
+
+post : (Result String a -> Msg) -> Codex.Request a -> Effect
+post toMsg request =
+    Post { url = request.url, mime = request.mime, body = request.body, expect = request.expect >> toMsg }
 
 
 {-| Runs the model's tool calls in order, then asks it what comes next. One
@@ -1425,8 +1654,26 @@ downloaded app =
 -}
 decoded : String -> Result String InteropDefinitions.Decoded -> App -> ( App, Effect )
 decoded key result app =
-    case app.assistant.turn of
-        Opening ({ entry, rest } as opening) ->
+    case ( app.assistant.turn, key == spoken && app.assistant.voice == Hearing ) of
+        ( _, True ) ->
+            let
+                chat =
+                    app.assistant
+            in
+            case result of
+                Ok { audio } ->
+                    case audio of
+                        Just sound ->
+                            ask { app | assistant = { chat | history = chat.history ++ [ LanguageModel.User { content = "", images = [], audio = Just sound } ], voice = Thinking } }
+                                |> Tuple.mapSecond (\effect -> Batch [ effect, ScrollToEnd MessageScroller.Instant ])
+
+                        Nothing ->
+                            ( voiced Tuning app, SendToJs InteropDefinitions.Listen )
+
+                Err error ->
+                    ( voiced Muted { app | error = Just (VoiceFailed error) }, NoEffect )
+
+        ( Opening ({ entry, rest } as opening), False ) ->
             case ( opening.stage == Decoding && Media.key entry == key, result ) of
                 ( True, Ok media ) ->
                     opened
@@ -1481,6 +1728,62 @@ turned turn app =
             app.assistant
     in
     { app | assistant = { chat | turn = turn } }
+
+
+voiced : Voice -> App -> App
+voiced voice app =
+    let
+        chat =
+            app.assistant
+    in
+    { app | assistant = { chat | voice = voice } }
+
+
+{-| The key of what the user said, for `DecodeMedia`: no file's key (`Media.key`).
+-}
+spoken : String
+spoken =
+    "voice"
+
+
+{-| What ends what this voice was doing in the browser.
+-}
+quiet : Voice -> Effect
+quiet voice =
+    case voice of
+        Listening recorder ->
+            SendToJs (InteropDefinitions.StopListening recorder)
+
+        Speaking _ ->
+            SendToJs InteropDefinitions.StopSpeaking
+
+        _ ->
+            NoEffect
+
+
+{-| Once the turn the user talked in is over, however it ended: its answer is
+read aloud, and with nothing to read (a message went out) it is their turn
+again. After an error the conversation aloud is over.
+-}
+answered : App -> ( App, Effect ) -> ( App, Effect )
+answered before ( app, effect ) =
+    if app.assistant.voice == Thinking && app.assistant.turn == Idle then
+        case ( app.error == before.error, List.head (List.reverse app.assistant.history) ) of
+            ( True, Just (LanguageModel.Assistant { content }) ) ->
+                let
+                    id =
+                        String.fromInt app.assistant.sent
+                in
+                ( voiced (Speaking id) app, Batch [ effect, SendToJs (InteropDefinitions.Speak { id = id, text = content }) ] )
+
+            ( True, _ ) ->
+                ( voiced Tuning app, Batch [ effect, SendToJs InteropDefinitions.Listen ] )
+
+            ( False, _ ) ->
+                ( voiced Muted app, effect )
+
+    else
+        ( app, effect )
 
 
 returned : { name : String, content : String, images : List Bytes.Bytes, audio : Maybe Bytes.Bytes } -> App -> App
@@ -1779,23 +2082,17 @@ viewError error =
                 DatabaseFailed reason ->
                     ( "Couldn't save WhatsApp data. It may be lost on reload.", reason )
 
-                CheckFailed reason ->
-                    ( "Couldn't check on Chrome's model.", reason )
-
-                DownloadFailed reason ->
-                    ( "Couldn't download Chrome's model.", reason )
+                SignInFailed reason ->
+                    ( "Couldn't sign in to ChatGPT.", reason )
 
                 PromptFailed reason ->
-                    ( "The assistant couldn't answer."
-                    , if String.startsWith "QuotaExceededError" reason then
-                        "Something in this chat is too long for the model. Start a new chat, and ask about less at a time."
-
-                      else
-                        reason
-                    )
+                    ( "The assistant couldn't answer.", reason )
 
                 AbortFailed reason ->
                     ( "Couldn't stop the assistant's answer.", reason )
+
+                VoiceFailed reason ->
+                    ( "Couldn't talk with the assistant.", reason )
     in
     div [ class "fixed inset-x-4 bottom-4 z-50 mx-auto max-w-lg text-foreground" ]
         [ Alert.new
@@ -2030,7 +2327,7 @@ viewPage app =
             [ Empty.new
                 |> Empty.icon (icon Phosphor.chatsCircle)
                 |> Empty.title [ text "wagent" ]
-                |> Empty.description [ text "A WhatsApp Web client written in Elm, with an assistant that runs on Chrome's built-in model. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
+                |> Empty.description [ text "A WhatsApp Web client written in Elm, with an assistant that runs on Codex, with your ChatGPT account. Built with elmcn, Vite, elm-ts-interop and Tailwind, run with Bun." ]
                 |> Empty.toHtml []
             ]
 
@@ -3616,42 +3913,34 @@ viewAssistant whatsapp chat edges =
             []
 
         Checking ->
-            [ viewWaiting "Looking for Chrome's model…" ]
+            [ viewWaiting "Looking for your ChatGPT sign-in…" ]
 
-        Checked LanguageModel.Unsupported ->
-            hurdle "This browser has no built-in model"
-                [ text "The assistant runs on the one in Chrome: open wagent in Chrome 148 or later, on a computer." ]
-                []
-
-        Checked LanguageModel.Toolless ->
-            hurdle "Chrome's model can't use your WhatsApp yet"
-                [ text "Open ", code [ class "whitespace-nowrap select-all" ] [ text "chrome://flags/#prompt-api-tool-use" ], text ", set it to Enabled and relaunch Chrome." ]
-                []
-
-        Checked LanguageModel.Unavailable ->
-            hurdle "Chrome can't run its model here"
-                [ text "It needs 22 GB of free disk space and a GPU with more than 4 GB of memory." ]
-                []
-
-        Checked LanguageModel.Downloadable ->
-            hurdle "Download Chrome's model"
-                [ text "It's a few gigabytes. Chrome downloads it once and keeps it for every site." ]
+        SignedOut ->
+            hurdle "Sign in with ChatGPT"
+                [ text "The assistant runs on Codex, with your ChatGPT plan. What it looks up in your WhatsApp, and what you attach, goes to OpenAI." ]
                 [ Button.new
-                    |> Button.text "Download"
-                    |> Button.startIcon (icon Phosphor.downloadSimple)
-                    |> Button.toHtml [ onClick ClickedDownloadModel ]
+                    |> Button.text "Sign in"
+                    |> Button.startIcon (icon Phosphor.signIn)
+                    |> Button.toHtml [ onClick ClickedSignIn ]
                 ]
 
-        Installing loaded ->
-            hurdle "Downloading Chrome's model…"
-                [ text "You can go on using your chats." ]
-                [ Progress.new (100 * loaded)
-                    |> Progress.label [ text "Downloaded" ]
-                    |> Progress.formatValue (\percentage -> String.fromInt (round percentage) ++ "%")
-                    |> Progress.toHtml [ class "w-64" ]
+        Requesting ->
+            [ viewWaiting "Asking OpenAI for a code…" ]
+
+        Linking linking ->
+            hurdle "Enter this code at OpenAI"
+                [ text "Open "
+                , a [ href Codex.verification, target "_blank", rel "noreferrer", class "underline" ] [ text "auth.openai.com/codex/device" ]
+                , text ", sign in, and enter the code. It expires in 15 minutes."
+                ]
+                [ code [ class "font-mono text-2xl tracking-widest select-all" ] [ text linking.code.user ]
+                , viewBusy "Waiting for you to sign in…"
                 ]
 
-        Checked LanguageModel.Available ->
+        Exchanging ->
+            [ viewWaiting "Signing in…" ]
+
+        SignedIn _ ->
             [ viewConversation whatsapp chat edges ]
 
 
@@ -3665,6 +3954,9 @@ viewConversation whatsapp chat edges =
             case chat.turn of
                 Idle ->
                     []
+
+                Renewing ->
+                    [ viewAnswer True LanguageModel.nothing ]
 
                 Starting _ ->
                     [ viewAnswer True LanguageModel.nothing ]
@@ -3708,7 +4000,7 @@ viewConversation whatsapp chat edges =
                     |> Empty.icon (icon Phosphor.robot)
                     |> Empty.title [ text "Ask about your WhatsApp" ]
                     |> Empty.description
-                        [ text "Ask “What's the last message I got?”, or have it send somebody a text or files you attach. You approve what it sends. It runs on this computer: what it looks up, and what you attach, stays here." ]
+                        [ text "Ask “What's the last message I got?”, or have it send somebody a text or files you attach. You approve what it sends. It runs on Codex: what it looks up, and what you attach, goes to OpenAI." ]
                     |> Empty.toHtml [ class "h-full" ]
 
               else
@@ -3751,7 +4043,14 @@ viewConversation whatsapp chat edges =
                 [ InputGroup.textarea
                     [ id "prompt"
                     , attribute "aria-label" "Message"
-                    , placeholder "Message"
+                    , placeholder
+                        (case chat.voice of
+                            Listening _ ->
+                                "Listening…"
+
+                            _ ->
+                                "Message"
+                        )
                     , rows 1
                     , value chat.prompt
                     , onInput ChangedPrompt
@@ -3765,7 +4064,31 @@ viewConversation whatsapp chat edges =
                         |> Button.toHtml [ onClick ClickedAttachToPrompt, class "[&_svg]:size-4!" ]
                     ]
                 , InputGroup.end [ class "py-1!" ]
-                    [ let
+                    [ case chat.voice of
+                        Muted ->
+                            InputGroup.button
+                                |> Button.icon (icon Phosphor.microphone)
+                                |> Button.label "Talk"
+                                |> Button.toHtml [ onClick ClickedVoice, class "[&_svg]:size-4!" ]
+
+                        Listening _ ->
+                            InputGroup.button
+                                |> Button.icon (icon Phosphor.microphone)
+                                |> Button.label "Stop talking"
+                                |> Button.toHtml [ onClick ClickedVoice, class "animate-pulse bg-primary! text-primary-foreground! [&_svg]:size-4!" ]
+
+                        Speaking _ ->
+                            InputGroup.button
+                                |> Button.icon (icon Phosphor.speakerHigh)
+                                |> Button.label "Interrupt"
+                                |> Button.toHtml [ onClick ClickedVoice, class "bg-primary! text-primary-foreground! [&_svg]:size-4!" ]
+
+                        _ ->
+                            InputGroup.button
+                                |> Button.icon (icon Phosphor.microphone)
+                                |> Button.label "Stop talking"
+                                |> Button.toHtml [ onClick ClickedVoice, class "bg-primary! text-primary-foreground! [&_svg]:size-4!" ]
+                    , let
                         stop =
                             InputGroup.button
                                 |> Button.icon (icon Phosphor.stop)
@@ -3837,7 +4160,12 @@ viewSaid files message =
 
                       else
                         div [ class "flex flex-wrap justify-end gap-1" ] (List.map (Html.Lazy.lazy viewAttached) files)
-                    , p [ class "min-w-0 justify-self-start break-words whitespace-pre-wrap" ] [ text user.content ]
+                    , case user.audio of
+                        Just sound ->
+                            div [ class "w-64 max-w-full" ] [ Html.Lazy.lazy2 viewPlayer "audio/wav" sound ]
+
+                        Nothing ->
+                            p [ class "min-w-0 justify-self-start break-words whitespace-pre-wrap" ] [ text user.content ]
                     ]
                 )
 
