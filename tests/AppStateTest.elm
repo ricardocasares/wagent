@@ -415,6 +415,16 @@ snapshots =
                 , AppState.decodeSnapshot AppState.RegularLow snapshot Dict.empty 0 |> Result.map (always ())
                 )
                     |> Expect.equal ( True, Err (AppState.MissingKey "AQID") )
+        , Test.test "decodes a snapshot of thousands of records" <|
+            \() ->
+                let
+                    snapshot =
+                        snapshotAfter [ first ]
+                in
+                -- Setting a record again leaves the state as it was.
+                AppState.decodeSnapshot AppState.RegularLow { snapshot | records = List.concat (List.repeat 20000 snapshot.records) } keyring 1
+                    |> Result.map (.state >> summary)
+                    |> Expect.equal (Ok (summary first.state))
         , Test.test "decodes robotina's snapshot blob" <|
             \() ->
                 AppState.snapshotFromBytes (Hex.toBytes "0a020805126f0a220a20606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f12420a40707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf1a050a030102031a205455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727322050a03010203")

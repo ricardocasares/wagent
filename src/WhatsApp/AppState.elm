@@ -516,7 +516,7 @@ mix operation index value state =
 
 
 type alias Working =
-    { state : State, mutations : List ( String, Mutation ), skipped : Int }
+    { state : State, mutations : Latest, skipped : Int }
 
 
 {-| Every record is mixed into the hash, decodable or not: the server's MAC
@@ -529,49 +529,61 @@ decodeRecords keys report records working =
             Ok working
 
         ( operation, record ) :: rest ->
-            decodeRecord keys operation record
-                |> Result.andThen
-                    (\decoded ->
-                        let
-                            mixed =
-                                { working | state = mix operation record.index (drop (Bytes.width record.value - 32) record.value) working.state }
-                        in
-                        decodeRecords keys
-                            report
-                            rest
-                            (case decoded of
-                                Just m ->
-                                    if report then
-                                        { mixed | mutations = upsert m mixed.mutations }
+            -- A `case`, not `Result.andThen`: the call below has to be a tail call, or a big account's snapshot overflows the stack.
+            case decodeRecord keys operation record of
+                Err error ->
+                    Err error
 
-                                    else
-                                        mixed
+                Ok decoded ->
+                    let
+                        mixed =
+                            { working | state = mix operation record.index (drop (Bytes.width record.value - 32) record.value) working.state }
+                    in
+                    decodeRecords keys
+                        report
+                        rest
+                        (case decoded of
+                            Just m ->
+                                if report then
+                                    { mixed | mutations = upsert m mixed.mutations }
 
-                                Nothing ->
-                                    { mixed | skipped = mixed.skipped + 1 }
-                            )
-                    )
+                                else
+                                    mixed
+
+                            Nothing ->
+                                { mixed | skipped = mixed.skipped + 1 }
+                        )
 
 
-upsert : Mutation -> List ( String, Mutation ) -> List ( String, Mutation )
-upsert m list =
+{-| The latest mutation of each index, numbered in the order the indexes
+first came.
+-}
+type alias Latest =
+    { count : Int, mutations : Dict.Dict String ( Int, Mutation ) }
+
+
+fresh : Latest
+fresh =
+    { count = 0, mutations = Dict.empty }
+
+
+upsert : Mutation -> Latest -> Latest
+upsert m latest =
     let
         k =
             Json.Encode.encode 0 (Json.Encode.list Json.Encode.string m.index)
     in
-    if List.any (\( key, _ ) -> key == k) list then
-        List.map
-            (\( key, old ) ->
-                if key == k then
-                    ( key, m )
+    case Dict.get k latest.mutations of
+        Just ( at, _ ) ->
+            { latest | mutations = Dict.insert k ( at, m ) latest.mutations }
 
-                else
-                    ( key, old )
-            )
-            list
+        Nothing ->
+            { count = latest.count + 1, mutations = Dict.insert k ( latest.count, m ) latest.mutations }
 
-    else
-        list ++ [ ( k, m ) ]
+
+ordered : Latest -> List Mutation
+ordered latest =
+    Dict.values latest.mutations |> List.sortBy Tuple.first |> List.map Tuple.second
 
 
 {-| A whole collection from a snapshot: a fresh state at its version, whose
@@ -580,14 +592,14 @@ MAC must match. Mutations are reported only when the snapshot is newer than
 -}
 decodeSnapshot : Collection -> Snapshot -> Dict.Dict String Keys -> Int -> Result Error Decoded
 decodeSnapshot c snapshot keys since =
-    decodeRecords keys (snapshot.version > since) (List.map (Tuple.pair Set) snapshot.records) { state = empty, mutations = [], skipped = 0 }
+    decodeRecords keys (snapshot.version > since) (List.map (Tuple.pair Set) snapshot.records) { state = empty, mutations = fresh, skipped = 0 }
         |> Result.andThen
             (\working ->
                 lookup keys snapshot.keyId
                     |> Result.andThen
                         (\key ->
                             if same (snapshotMac working.state.hash snapshot.version c key.snapshot) snapshot.mac then
-                                Ok { state = { version = snapshot.version, hash = working.state.hash, values = working.state.values }, mutations = List.map Tuple.second working.mutations, skipped = working.skipped }
+                                Ok { state = { version = snapshot.version, hash = working.state.hash, values = working.state.values }, mutations = ordered working.mutations, skipped = working.skipped }
 
                             else
                                 Err (Mac ("the " ++ name c ++ " snapshot at version " ++ String.fromInt snapshot.version ++ " does not verify"))
@@ -636,8 +648,8 @@ decodePatches c patches initial keys since =
                 )
                 result
     in
-    List.foldl step (Ok { state = initial, mutations = [], skipped = 0 }) patches
-        |> Result.map (\working -> { state = working.state, mutations = List.map Tuple.second working.mutations, skipped = working.skipped })
+    List.foldl step (Ok { state = initial, mutations = fresh, skipped = 0 }) patches
+        |> Result.map (\working -> { state = working.state, mutations = ordered working.mutations, skipped = working.skipped })
 
 
 {-| A resolved collection on top of `state`: the snapshot first, then the
@@ -662,7 +674,7 @@ apply c keys since state resolved =
                         |> Result.map
                             (\next ->
                                 { state = next.state
-                                , mutations = List.foldl upsert (List.foldl upsert [] first.mutations) next.mutations |> List.map Tuple.second
+                                , mutations = List.foldl upsert (List.foldl upsert fresh first.mutations) next.mutations |> ordered
                                 , skipped = first.skipped + next.skipped
                                 }
                             )
