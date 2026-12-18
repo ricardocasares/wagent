@@ -6,19 +6,21 @@ import Browser.Dom
 import Browser.Events
 import Browser.Navigation as Nav
 import Bytes
+import Bytes.Decode
 import Codex
 import Dict
 import File
 import File.Select
-import Html exposing (Attribute, Html, a, aside, audio, code, div, form, h1, h2, header, img, label, li, main_, nav, p, pre, section, span, text, ul, video)
-import Html.Attributes exposing (alt, attribute, autocomplete, class, classList, controls, disabled, download, href, id, placeholder, rel, rows, src, target, title, type_, value)
-import Html.Events exposing (onClick, onInput, onSubmit)
+import Html exposing (Attribute, Html, a, aside, audio, button, code, div, form, h1, h2, header, img, label, li, main_, nav, p, pre, section, span, text, ul, video)
+import Html.Attributes exposing (alt, attribute, autocomplete, autoplay, class, classList, controls, disabled, download, href, id, placeholder, property, rel, rows, src, style, target, title, type_, value)
+import Html.Events exposing (on, onClick, onInput, onSubmit)
 import Html.Keyed
 import Html.Lazy
 import Http
 import InteropDefinitions
 import InteropPorts
 import Json.Decode
+import Json.Encode
 import LanguageModel
 import Phosphor
 import Process
@@ -30,6 +32,7 @@ import Task
 import Theme
 import Time
 import UI.Alert as Alert
+import UI.AlertDialog as AlertDialog
 import UI.Attachment as Attachment
 import UI.Avatar as Avatar
 import UI.Badge as Badge
@@ -37,13 +40,13 @@ import UI.Button as Button
 import UI.Card as Card
 import UI.DropdownMenu as DropdownMenu
 import UI.Empty as Empty
-import UI.Input as Input
 import UI.InputGroup as InputGroup
 import UI.MessageScroller as MessageScroller
-import UI.Popover as Popover
 import UI.Progress as Progress
 import UI.Separator as Separator
+import UI.Skeleton as Skeleton
 import UI.Spinner as Spinner
+import UI.Toast as Toast
 import UI.ToggleGroup as ToggleGroup
 import Url
 import WhatsApp.AppState as AppState
@@ -76,7 +79,8 @@ type alias App =
     { route : Route.Route
     , scheme : Theme.ColorScheme
     , theme : Theme.Preference
-    , error : Maybe Error
+    , error : Maybe Error -- on its way to the toaster: `update` shows it
+    , toaster : Toast.Toaster Msg
     , clock : When.Clock
     , whatsapp : WhatsApp
     , chat : Maybe String
@@ -88,11 +92,21 @@ type alias App =
     , limit : Int -- how many of the open chat's messages show, from the latest
     , details : Bool
     , edges : Edges
-    , phone : String
-    , name : String
+    , leaving : Bool -- asking whether to log out
     , edits : Int
+    , viewing : Maybe Chat.Entry -- the photo that fills the page
+    , player : Maybe Player
     , assistant : Assistant
     }
+
+
+{-| The voice message that plays, or waits where it was paused, by its
+`Media.key`. Elm can't tell an `<audio>` to play or pause, so the element is
+only on the page while it plays, and starts by itself `from` there; a new
+`turn` is a new element. `at` is how far it has got since. In seconds.
+-}
+type alias Player =
+    { key : String, playing : Bool, from : Float, at : Float, rate : Float, turn : Int }
 
 
 {-| Which chats the list shows.
@@ -286,6 +300,7 @@ type Effect
     | MarkPlace String -- a row's id
     | RestorePlace MessageScroller.Place
     | Focus String
+    | Toasting (Cmd Msg) -- the toaster's timers and measuring
 
 
 perform : Nav.Key -> Effect -> Cmd Msg
@@ -302,6 +317,9 @@ perform key effect =
 
         SendToJs message ->
             InteropPorts.fromElm message
+
+        Toasting cmd ->
+            cmd
 
         PushUrl url ->
             Nav.pushUrl key url
@@ -486,6 +504,7 @@ initApp server flags url =
     , scheme = flags.scheme
     , theme = Theme.System
     , error = Nothing
+    , toaster = Toast.init
     , clock = flags.clock
     , whatsapp = OpeningDatabase server flags.seed
     , chat = Nothing
@@ -497,9 +516,10 @@ initApp server flags url =
     , limit = page
     , details = False
     , edges = resting
-    , phone = ""
-    , name = ""
+    , leaving = False
     , edits = 0
+    , viewing = Nothing
+    , player = Nothing
     , assistant =
         { model = Unchecked
         , history = []
@@ -524,7 +544,7 @@ type Msg
     | GotToElm InteropDefinitions.ToElm
     | GotBadMessage Json.Decode.Error
     | PickedTheme Theme.Preference
-    | DismissedError
+    | GotToast (Toast.Msg Msg)
     | ClickedLinkWhatsApp
     | TimerElapsed Client.Timer
     | Ticked Time.Posix
@@ -552,11 +572,19 @@ type Msg
     | PickedFile File.File
     | LoadedFile Tools.Attached
     | ClickedDownload Chat.Entry
+    | ClickedPicture Chat.Entry
+    | ClosedViewer
+    | PressedKey String -- while a photo fills the page
+    | ClickedPlay String
+    | ClickedSpeed
+    | Sought String Float
+    | Played Float
+    | Ended
     | ModifiedChat String AppState.Modification
-    | ChangedPhone String
-    | RequestedCode
-    | ChangedName String
-    | SavedName
+    | ClickedAbout
+    | ClickedLogout
+    | CancelledLogout
+    | ConfirmedLogout
     | StoppedTyping Int
     | VisibilityChanged Browser.Events.Visibility
     | ClickedSignIn
@@ -586,6 +614,7 @@ update msg model =
         Running app ->
             updateApp msg app
                 |> answered app
+                |> toasted
                 |> Tuple.mapFirst Running
 
         FailedToBoot _ ->
@@ -658,28 +687,46 @@ updateApp msg app =
                     ( app, NoEffect )
 
         Polled (Ok (Just grant)) ->
-            ( modelled Exchanging app, post GotSession (Codex.exchange grant) )
+            case app.assistant.model of
+                Linking _ ->
+                    ( modelled Exchanging app, post GotSession (Codex.exchange grant) )
+
+                _ ->
+                    ( app, NoEffect )
 
         GotSession (Ok session) ->
-            ( modelled (SignedIn session) app
-            , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Just (Codex.encode session) })
-            )
+            -- Not after logging out meanwhile.
+            if app.assistant.model == Exchanging then
+                ( modelled (SignedIn session) app
+                , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Just (Codex.encode session) })
+                )
+
+            else
+                ( app, NoEffect )
 
         Renewed (Ok session) ->
-            prompted session (modelled (SignedIn session) app)
-                |> Tuple.mapSecond
-                    (\effect ->
-                        Batch
-                            [ SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Just (Codex.encode session) })
-                            , effect
-                            ]
-                    )
+            if app.assistant.turn == Renewing then
+                prompted session (modelled (SignedIn session) app)
+                    |> Tuple.mapSecond
+                        (\effect ->
+                            Batch
+                                [ SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Just (Codex.encode session) })
+                                , effect
+                                ]
+                        )
+
+            else
+                ( app, NoEffect )
 
         Renewed (Err error) ->
-            -- The refresh token may be spent: signing in again gets a new one.
-            ( modelled SignedOut (turned Idle { app | error = Just (SignInFailed error) })
-            , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Nothing })
-            )
+            if app.assistant.turn == Renewing then
+                -- The refresh token may be spent: signing in again gets a new one.
+                ( modelled SignedOut (turned Idle { app | error = Just (SignInFailed error) })
+                , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Nothing })
+                )
+
+            else
+                ( app, NoEffect )
 
         GotCode (Err error) ->
             ( modelled SignedOut { app | error = Just (SignInFailed error) }, NoEffect )
@@ -1096,7 +1143,7 @@ updateApp msg app =
                                 Nothing
 
                         ( next, effect ) =
-                            step (Client.received data >> attend (ready.client ()) reading) ready app |> gathered
+                            step (Client.received data >> attend (ready.client ()) reading app.limit) ready app |> gathered
                     in
                     if shownCount next == shownCount app then
                         ( next, effect )
@@ -1161,7 +1208,19 @@ updateApp msg app =
 
         Marked place ->
             -- At the very top, the browser wouldn't keep the reader's place itself.
-            ( { app | limit = app.limit + page }, place |> Result.map RestorePlace |> Result.withDefault NoEffect )
+            let
+                more =
+                    { app | limit = app.limit + page }
+
+                restore =
+                    place |> Result.map RestorePlace |> Result.withDefault NoEffect
+            in
+            case ( app.whatsapp, app.chat ) of
+                ( Ready ready, Just jid ) ->
+                    step (Client.preload jid more.limit) ready more |> Tuple.mapSecond (\effect -> Batch [ effect, restore ])
+
+                _ ->
+                    ( more, restore )
 
         ChangedSearch search ->
             ( { app | search = search }, NoEffect )
@@ -1185,7 +1244,7 @@ updateApp msg app =
                                 else
                                     ""
                         }
-                        |> step (Client.pause >> andThen (Client.read jid) >> andThen (Client.subscribe jid)) ready
+                        |> step (Client.pause >> andThen (Client.read jid) >> andThen (Client.subscribe jid) >> andThen (Client.preload jid page)) ready
                         |> Tuple.mapSecond (\effect -> Batch [ effect, Focus "draft" ])
 
                 _ ->
@@ -1235,27 +1294,51 @@ updateApp msg app =
                 _ ->
                     ( app, NoEffect )
 
-        ChangedPhone phone ->
-            ( { app | phone = phone }, NoEffect )
+        ClickedAbout ->
+            ( app, PushUrl (Route.toPath Route.About) )
 
-        RequestedCode ->
-            case app.whatsapp of
-                Ready ready ->
-                    step (Client.linkWithCode app.phone) ready app
+        ClickedLogout ->
+            ( { app | leaving = True }, NoEffect )
 
-                _ ->
-                    ( app, NoEffect )
+        CancelledLogout ->
+            ( { app | leaving = False }, NoEffect )
 
-        ChangedName name ->
-            ( { app | name = name }, NoEffect )
+        ConfirmedLogout ->
+            let
+                chat =
+                    app.assistant
 
-        SavedName ->
-            case app.whatsapp of
-                Ready ready ->
-                    step (Client.setName app.name) ready { app | name = "" }
+                -- Whatever still comes of a turn or a sign-in under way is ignored.
+                left =
+                    { app
+                        | leaving = False
+                        , drafts = Dict.empty
+                        , search = ""
+                        , filter = All
+                        , assistant = { chat | model = SignedOut, history = [], files = [], prompt = "", attached = [], turn = Idle, voice = Muted }
+                    }
 
-                _ ->
-                    ( app, NoEffect )
+                ( next, unlinked ) =
+                    case app.whatsapp of
+                        Ready ready ->
+                            step Client.unlink ready (open Nothing left)
+
+                        _ ->
+                            ( left, NoEffect )
+            in
+            ( next
+            , Batch
+                [ unlinked
+                , SendToJs (InteropDefinitions.WriteLocalStorage { key = codexStorageKey, value = Nothing })
+                , quiet chat.voice
+                , case chat.turn of
+                    Arriving { controller } ->
+                        SendToJs (InteropDefinitions.AbortPrompt controller)
+
+                    _ ->
+                        NoEffect
+                ]
+            )
 
         VisibilityChanged visibility ->
             case app.whatsapp of
@@ -1395,6 +1478,100 @@ updateApp msg app =
                 _ ->
                     ( app, NoEffect )
 
+        ClickedPicture entry ->
+            case app.whatsapp of
+                Ready ready ->
+                    step (Client.download entry) ready { app | viewing = Just entry }
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClosedViewer ->
+            ( { app | viewing = Nothing }, NoEffect )
+
+        PressedKey key ->
+            case ( app.whatsapp, app.viewing ) of
+                ( Ready ready, Just entry ) ->
+                    let
+                        turn by =
+                            case beside by entry (photos (ready.client ()) entry.chat) of
+                                Just other ->
+                                    step (Client.download other) ready { app | viewing = Just other }
+
+                                Nothing ->
+                                    ( app, NoEffect )
+                    in
+                    case key of
+                        "Escape" ->
+                            ( { app | viewing = Nothing }, NoEffect )
+
+                        "ArrowLeft" ->
+                            turn -1
+
+                        "ArrowRight" ->
+                            turn 1
+
+                        _ ->
+                            ( app, NoEffect )
+
+                _ ->
+                    ( app, NoEffect )
+
+        ClickedPlay key ->
+            ( { app
+                | player =
+                    Just
+                        (case app.player of
+                            Just player ->
+                                if player.key == key then
+                                    { player | playing = not player.playing, from = player.at, turn = player.turn + 1 }
+
+                                else
+                                    { player | key = key, playing = True, from = 0, at = 0, turn = player.turn + 1 }
+
+                            Nothing ->
+                                { key = key, playing = True, from = 0, at = 0, rate = 1, turn = 0 }
+                        )
+              }
+            , NoEffect
+            )
+
+        ClickedSpeed ->
+            ( { app
+                | player =
+                    app.player
+                        |> Maybe.map
+                            (\player ->
+                                { player
+                                    | rate =
+                                        if player.rate == 1 then
+                                            1.5
+
+                                        else if player.rate == 1.5 then
+                                            2
+
+                                        else
+                                            1
+                                }
+                            )
+              }
+            , NoEffect
+            )
+
+        Sought key seconds ->
+            let
+                player =
+                    app.player |> Maybe.withDefault { key = key, playing = False, from = 0, at = 0, rate = 1, turn = 0 }
+            in
+            ( { app | player = Just { player | key = key, playing = player.playing && player.key == key, from = seconds, at = seconds, turn = player.turn + 1 } }, NoEffect )
+
+        Played seconds ->
+            ( { app | player = Maybe.map (\player -> { player | at = seconds }) app.player }, NoEffect )
+
+        Ended ->
+            -- It stays, at its start, with the speed it was played at.
+            ( { app | player = Maybe.map (\player -> { player | playing = False, from = 0, at = 0 }) app.player }, NoEffect )
+
         ModifiedChat jid modification ->
             case app.whatsapp of
                 Ready ready ->
@@ -1417,8 +1594,9 @@ updateApp msg app =
         GotBadMessage error ->
             ( { app | error = Just (BadMessage error) }, NoEffect )
 
-        DismissedError ->
-            ( { app | error = Nothing }, NoEffect )
+        GotToast toastMsg ->
+            Toast.update GotToast toastMsg app.toaster
+                |> Tuple.mapBoth (\toaster -> { app | toaster = toaster }) Toasting
 
         PickedTheme preference ->
             ( { app | theme = preference }
@@ -1443,7 +1621,7 @@ entered app =
         ( Route.Home, _ ) ->
             case ( app.whatsapp, app.chat ) of
                 ( Ready ready, Just jid ) ->
-                    step (Client.read jid >> andThen (Client.subscribe jid)) ready app
+                    step (Client.read jid >> andThen (Client.subscribe jid) >> andThen (Client.preload jid app.limit)) ready app
 
                 _ ->
                     ( app, NoEffect )
@@ -1879,6 +2057,13 @@ open chat app =
         , drafts = drafts
         , mode = Writing
         , limit = page
+        , viewing = Nothing
+        , player =
+            if chat == app.chat then
+                app.player
+
+            else
+                Nothing
         , edges =
             if chat == app.chat then
                 app.edges
@@ -1911,15 +2096,17 @@ step input ready app =
     run outs { ready | client = \() -> client } app
 
 
-{-| Then, with a chat open, reads what arrived in it straight away, and once
+{-| Then, with a chat open, reads what arrived in it straight away, fetches
+the photos and voice messages among the `limit` messages it shows, and once
 (back) online asks for its presence, which a new connection doesn't send.
 -}
-attend : Client.Client -> Maybe String -> ( Client.Client, List Client.Out ) -> ( Client.Client, List Client.Out )
-attend before chat ( client, outs ) =
+attend : Client.Client -> Maybe String -> Int -> ( Client.Client, List Client.Out ) -> ( Client.Client, List Client.Out )
+attend before chat limit ( client, outs ) =
     case chat of
         Just jid ->
             ( client, outs )
                 |> andThen (Client.read jid)
+                |> andThen (Client.preload jid limit)
                 |> andThen
                     (if Client.status client == Client.Online && Client.status before /= Client.Online then
                         Client.subscribe jid
@@ -2017,6 +2204,13 @@ subscriptions model =
             Sub.batch
                 [ InteropPorts.toElm fromJs
                 , Browser.Events.onVisibilityChange VisibilityChanged
+                , case app.viewing of
+                    Just _ ->
+                        Browser.Events.onKeyDown (Json.Decode.map PressedKey (Json.Decode.field "key" Json.Decode.string))
+
+                    Nothing ->
+                        Sub.none
+                , Toast.subscriptions GotToast app.toaster
 
                 -- "Today" and the times in the list move on.
                 , Time.every 60000 Ticked
@@ -2068,14 +2262,25 @@ viewApp app =
             [ viewRail app
             , main_ [ class "relative flex min-h-0 min-w-0" ] (viewPage app)
             ]
-        , app.error
-            |> Maybe.map viewError
-            |> Maybe.withDefault (text "")
+        , Toast.view GotToast app.toaster
         ]
 
 
-viewError : Error -> Html Msg
-viewError error =
+{-| An error becomes a toast that stays until it is closed.
+-}
+toasted : ( App, Effect ) -> ( App, Effect )
+toasted ( app, effect ) =
+    case app.error of
+        Just error ->
+            Toast.update GotToast (Toast.add (toast error)) app.toaster
+                |> Tuple.mapBoth (\toaster -> { app | error = Nothing, toaster = toaster }) (\cmd -> Batch [ effect, Toasting cmd ])
+
+        Nothing ->
+            ( app, effect )
+
+
+toast : Error -> Toast.Toast Toast.Ready Msg
+toast error =
     let
         ( summary, details ) =
             case error of
@@ -2109,21 +2314,12 @@ viewError error =
                 CopyFailed reason ->
                     ( "Couldn't copy the code.", reason )
     in
-    div [ class "fixed inset-x-4 bottom-4 z-50 mx-auto max-w-lg text-foreground" ]
-        [ Alert.new
-            |> Alert.destructive
-            |> Alert.icon (icon Phosphor.warningCircle)
-            |> Alert.title [ text summary ]
-            |> Alert.description [ span [ class "break-words" ] [ text details ] ]
-            |> Alert.action
-                (Button.new
-                    |> Button.text "Dismiss"
-                    |> Button.outline
-                    |> Button.extraSmall
-                    |> Button.toHtml [ onClick DismissedError ]
-                )
-            |> Alert.toHtml [ class "pr-22! shadow-lg" ]
-        ]
+    Toast.new
+        |> Toast.title summary
+        |> Toast.description details
+        |> Toast.error
+        |> Toast.highPriority
+        |> Toast.timeout 0
 
 
 icon : Phosphor.Icon -> Html msg
@@ -2191,14 +2387,23 @@ viewRail app =
             ]
         , link Route.Assistant "Assistant" Phosphor.robot
         , div [ class "mt-auto flex flex-col items-center gap-1" ]
-            [ link Route.About "About" Phosphor.info
-            , viewThemePicker app.theme
-            , case app.whatsapp of
-                Ready { client } ->
-                    viewProfile (client ()) app.name
+            [ viewMenu
+                (case app.whatsapp of
+                    Ready { client } ->
+                        Just (client ())
 
-                _ ->
-                    text ""
+                    _ ->
+                        Nothing
+                )
+                (case app.assistant.model of
+                    SignedIn _ ->
+                        True
+
+                    _ ->
+                        False
+                )
+                app.theme
+                app.leaving
             ]
         ]
 
@@ -2239,8 +2444,12 @@ viewUnread client =
             ]
 
 
-viewThemePicker : Theme.Preference -> Html Msg
-viewThemePicker current =
+{-| The menu at the foot of the rail: who we are to our contacts and how the
+connection is doing, the theme, the about page, and logging out of WhatsApp
+and ChatGPT (asked twice: it deletes what this browser has).
+-}
+viewMenu : Maybe Client.Client -> Bool -> Theme.Preference -> Bool -> Html Msg
+viewMenu client chatgpt current leaving =
     let
         glyph preference =
             case preference of
@@ -2252,84 +2461,124 @@ viewThemePicker current =
 
                 Theme.System ->
                     Phosphor.monitor
-    in
-    DropdownMenu.new
-        |> DropdownMenu.id "theme"
-        |> DropdownMenu.trigger
-            (attribute "aria-label" "Theme"
-                :: title "Theme"
-                :: class "size-9! text-muted-foreground"
-                :: Button.toAttributes
-                    (Button.new
-                        |> Button.ghost
-                        |> Button.large
+
+        account =
+            client
+                |> Maybe.andThen
+                    (\c ->
+                        Client.linkedTo c
+                            |> Maybe.map
+                                (\paired ->
+                                    let
+                                        shown =
+                                            Maybe.withDefault (Name.address c paired.jid) paired.name
+                                    in
+                                    { jid = paired.jid
+                                    , shown = shown
+                                    , status =
+                                        case Client.status c of
+                                            Client.Online ->
+                                                ( "Online as " ++ shown, "bg-primary!" )
+
+                                            Client.Busy label ->
+                                                ( label, "bg-muted-foreground!" )
+
+                                            Client.Failed reason ->
+                                                ( reason, "bg-destructive!" )
+
+                                            _ ->
+                                                ( "Offline", "bg-muted-foreground!" )
+                                    }
+                                )
                     )
-            )
-            [ glyphOf Phosphor.Regular "size-5" (glyph current) ]
-        |> DropdownMenu.content
-            (List.map
-                (\preference ->
-                    DropdownMenu.radioItem (preference == current)
-                        [ onClick (PickedTheme preference) ]
-                        [ icon (glyph preference), text (Theme.toString preference) ]
-                )
-                Theme.all
-            )
-        |> DropdownMenu.right
-        |> DropdownMenu.alignEnd
-        |> DropdownMenu.toHtml []
 
+        themes =
+            DropdownMenu.label [ text "Theme" ]
+                :: List.map
+                    (\preference ->
+                        DropdownMenu.radioItem (preference == current)
+                            [ onClick (PickedTheme preference) ]
+                            [ icon (glyph preference), text (Theme.toString preference) ]
+                    )
+                    Theme.all
 
-{-| Who we are to our contacts, and how the connection is doing.
--}
-viewProfile : Client.Client -> String -> Html Msg
-viewProfile client name =
-    case Client.linkedTo client of
-        Just account ->
-            let
-                shown =
-                    Maybe.withDefault (Name.address client account.jid) account.name
+        about =
+            [ DropdownMenu.separator
+            , DropdownMenu.item [ onClick ClickedAbout ] [ icon Phosphor.info, text "About" ]
+            ]
 
-                ( status, dot ) =
-                    case Client.status client of
-                        Client.Online ->
-                            ( "Online as " ++ shown, "bg-primary!" )
+        logout =
+            if account /= Nothing || chatgpt then
+                [ DropdownMenu.separator
+                , DropdownMenu.item [ onClick ClickedLogout ] [ icon Phosphor.signOut, text "Logout" ]
+                    |> DropdownMenu.destructive
+                ]
 
-                        Client.Busy label ->
-                            ( label, "bg-muted-foreground!" )
-
-                        Client.Failed reason ->
-                            ( reason, "bg-destructive!" )
-
-                        _ ->
-                            ( "Offline", "bg-muted-foreground!" )
-            in
-            Popover.new
-                |> Popover.id "profile"
-                |> Popover.trigger
-                    [ attribute "aria-label" "Your profile"
-                    , title "Your profile"
-                    , class "mt-1 rounded-full outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
-                    ]
-                    [ avatar account.jid shown
-                        |> Avatar.badge [ class dot ] []
-                        |> Avatar.toHtml []
-                    ]
-                |> Popover.title [ text status ]
-                |> Popover.content
-                    [ form [ onSubmit SavedName, class "flex gap-2" ]
-                        [ Input.view [ id "name", attribute "aria-label" "Your name", placeholder "Your name", autocomplete False, value name, onInput ChangedName ]
-                        , Button.new
-                            |> Button.text "Set name"
-                            |> Button.toHtml [ type_ "submit" ]
+            else
+                []
+    in
+    div [ class "contents" ]
+        [ DropdownMenu.new
+            |> DropdownMenu.id "menu"
+            |> DropdownMenu.trigger
+                (case account of
+                    Just _ ->
+                        [ attribute "aria-label" "Menu"
+                        , title "Menu"
+                        , class "mt-1 rounded-full outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
                         ]
-                    ]
-                |> Popover.right
-                |> Popover.alignEnd
-                |> Popover.toHtml []
 
-        Nothing ->
-            text ""
+                    Nothing ->
+                        attribute "aria-label" "Menu"
+                            :: title "Menu"
+                            :: class "size-9! text-muted-foreground"
+                            :: Button.toAttributes
+                                (Button.new
+                                    |> Button.ghost
+                                    |> Button.large
+                                )
+                )
+                [ case account of
+                    Just { jid, shown, status } ->
+                        avatar jid shown
+                            |> Avatar.badge [ class (Tuple.second status) ] []
+                            |> Avatar.toHtml []
+
+                    Nothing ->
+                        glyphOf Phosphor.Regular "size-5" Phosphor.userCircle
+                ]
+            |> DropdownMenu.content
+                (case account of
+                    Just { status } ->
+                        DropdownMenu.label [ text (Tuple.first status) ]
+                            :: DropdownMenu.separator
+                            :: themes
+                            ++ about
+                            ++ logout
+
+                    Nothing ->
+                        themes ++ about ++ logout
+                )
+            |> DropdownMenu.right
+            |> DropdownMenu.alignEnd
+            |> DropdownMenu.toHtml [ class "w-52" ]
+        , AlertDialog.new
+            |> AlertDialog.id "logout"
+            |> AlertDialog.open leaving CancelledLogout
+            |> AlertDialog.title [ text "Log out?" ]
+            |> AlertDialog.description [ text "Unlinks WhatsApp, deletes everything stored here and signs you out of ChatGPT." ]
+            |> AlertDialog.cancel
+                (Button.new
+                    |> Button.text "Stay logged in"
+                    |> Button.outline
+                )
+            |> AlertDialog.action ConfirmedLogout
+                (Button.new
+                    |> Button.text "Log out and delete"
+                    |> Button.destructive
+                )
+            |> AlertDialog.toHtml []
+        ]
 
 
 viewPage : App -> List (Html Msg)
@@ -2369,12 +2618,45 @@ viewBar =
     header [ class "flex h-12 shrink-0 items-center gap-2 border-b bg-background px-3" ]
 
 
+{-| Stands where an `Empty` will: its icon, title and description.
+-}
 viewWaiting : String -> Html msg
 viewWaiting label =
-    Empty.new
-        |> Empty.media [ Spinner.view [ class "size-5 text-muted-foreground" ] ]
-        |> Empty.title [ text label ]
-        |> Empty.toHtml []
+    div [ attribute "role" "status", attribute "aria-label" label, class "flex w-full min-w-0 flex-1 flex-col items-center justify-center gap-4 p-6" ]
+        [ Skeleton.view [ class "size-8 rounded-lg" ]
+        , Skeleton.view [ class "h-5 w-48 max-w-full" ]
+        , Skeleton.view [ class "h-4 w-72 max-w-full" ]
+        ]
+
+
+{-| Stands where the chats will: the list's search, filters and rows, beside
+the pane a chat opens in.
+-}
+viewChatsLoading : List (Html msg)
+viewChatsLoading =
+    [ aside
+        [ attribute "role" "status"
+        , attribute "aria-label" "Loading your chats…"
+        , class "flex w-80 shrink-0 flex-col border-r bg-background max-md:w-full max-md:border-r-0"
+        ]
+        [ div [ class "grid gap-2 px-2 pt-2 pb-1.5" ]
+            [ Skeleton.view [ class "h-8 w-full" ]
+            , Skeleton.view [ class "h-6 w-56" ]
+            ]
+        , div [ class "min-h-0 flex-1 overflow-hidden pb-2" ]
+            (List.repeat 12
+                (div [ class "flex w-full items-center gap-2.5 px-3 py-1.5" ]
+                    [ Skeleton.view [ class "size-9 shrink-0 rounded-full" ]
+                    , div [ class "grid min-w-0 flex-1 gap-1.5 py-[0.2125rem]" ]
+                        [ Skeleton.view [ class "h-3.5 w-32" ]
+                        , Skeleton.view [ class "h-3 w-48" ]
+                        ]
+                    ]
+                )
+            )
+        ]
+    , div [ class "flex-1 bg-wallpaper max-md:hidden" ] []
+    ]
 
 
 
@@ -2385,10 +2667,10 @@ viewWhatsApp : App -> List (Html Msg)
 viewWhatsApp app =
     case app.whatsapp of
         OpeningDatabase _ _ ->
-            [ viewWaiting "Loading your chats…" ]
+            viewChatsLoading
 
         ReadingDatabase _ _ _ ->
-            [ viewWaiting "Loading your chats…" ]
+            viewChatsLoading
 
         Unavailable reason ->
             [ Empty.new
@@ -2414,7 +2696,7 @@ viewWhatsApp app =
                                         -- Another chat is another transcript, opened at its end.
                                         , Html.Keyed.node "div"
                                             [ class "min-h-0 flex-1" ]
-                                            [ ( jid, Html.Lazy.lazy5 viewTranscript client jid app.limit app.edges app.clock ) ]
+                                            [ ( jid, Html.Lazy.lazy6 viewTranscript client jid app.limit app.edges app.clock app.player ) ]
                                         , viewComposer client jid app.mode app.draft
                                         ]
                                     , if app.details then
@@ -2422,6 +2704,12 @@ viewWhatsApp app =
 
                                       else
                                         text ""
+                                    , case app.viewing of
+                                        Just entry ->
+                                            Html.Lazy.lazy3 viewViewer client app.clock entry
+
+                                        Nothing ->
+                                            text ""
                                     ]
 
                                 Nothing ->
@@ -2434,34 +2722,27 @@ viewWhatsApp app =
                            )
 
                 Nothing ->
-                    [ viewLinking (Client.status client) app.phone ]
+                    [ viewLinking (Client.status client) ]
 
 
-{-| Linking a phone, by QR or with a code.
+{-| Linking a phone, by QR.
 -}
-viewLinking : Client.Status -> String -> Html Msg
-viewLinking status phone =
+viewLinking : Client.Status -> Html Msg
+viewLinking status =
     let
         link label =
             Button.new
                 |> Button.text label
                 |> Button.startIcon (icon Phosphor.qrCode)
-                |> Button.large
                 |> Button.toHtml [ onClick ClickedLinkWhatsApp ]
-
-        byPhone =
-            form [ onSubmit RequestedCode, class "flex w-full max-w-sm gap-2" ]
-                [ Input.view [ id "phone", attribute "aria-label" "Your phone number", type_ "tel", placeholder "Your phone number", value phone, onInput ChangedPhone ]
-                , Button.new
-                    |> Button.text "Link with phone number"
-                    |> Button.outline
-                    |> Button.toHtml [ type_ "submit" ]
-                ]
 
         content =
             case status of
                 Client.Busy label ->
-                    [ viewWaiting label ]
+                    -- as big as the QR it waits for
+                    [ Skeleton.view [ class "size-66 rounded-lg" ]
+                    , p [ attribute "role" "status", class "text-muted-foreground" ] [ text label ]
+                    ]
 
                 Client.ShowQr data ->
                     [ case QRCode.fromString data of
@@ -2473,11 +2754,6 @@ viewLinking status phone =
                     , p [ class "text-muted-foreground" ] [ text "WhatsApp → Settings → Linked devices → Link a device" ]
                     ]
 
-                Client.ShowCode code ->
-                    [ p [ id "pairing-code", class "rounded-lg bg-muted px-6 py-4 font-mono text-4xl tracking-widest" ] [ text (String.left 4 code ++ "-" ++ String.dropLeft 4 code) ]
-                    , p [ class "max-w-sm text-muted-foreground" ] [ text "Enter this code on your phone: WhatsApp → Settings → Linked devices → Link a device → Link with phone number instead" ]
-                    ]
-
                 Client.Failed reason ->
                     [ Alert.new
                         |> Alert.destructive
@@ -2485,34 +2761,31 @@ viewLinking status phone =
                         |> Alert.title [ text reason ]
                         |> Alert.toHtml [ class "w-auto!" ]
                     , link "Try again"
-                    , byPhone
                     ]
 
                 _ ->
-                    [ link "Link WhatsApp"
-                    , byPhone
-                    ]
+                    [ link "Link WhatsApp" ]
     in
-    div [ class "grid flex-1 place-content-center bg-wallpaper p-4" ]
-        [ Card.new
-            |> Card.title [ text "Link a device" ]
-            |> Card.description [ text "wagent connects to your account like WhatsApp Web does. Your keys and messages stay in this browser." ]
-            |> Card.content [ class "grid justify-items-center gap-4 py-4 text-center" ] content
-            |> Card.toHtml [ class "w-full max-w-lg" ]
-        ]
+    Empty.new
+        |> Empty.icon (icon Phosphor.qrCode)
+        |> Empty.title [ text "Link a device" ]
+        |> Empty.description [ text "Your keys and messages stay in this browser." ]
+        |> Empty.content content
+        |> Empty.toHtml []
 
 
-{-| How the connection is doing, unless all is well: the chats stay readable.
+{-| How the connection is doing, unless all is well: the chats stay readable,
+and stay where they are (it floats over the foot of the list).
 -}
 viewConnection : Client.Status -> Html Msg
 viewConnection status =
     case status of
         Client.Busy label ->
-            div [ attribute "role" "status", class "flex items-center gap-2 border-b bg-muted px-3 py-1.5 text-xs text-muted-foreground" ]
+            div [ attribute "role" "status", class "absolute inset-x-2 bottom-2 z-10 flex items-center gap-2 rounded-md border bg-muted px-3 py-1.5 text-xs text-muted-foreground shadow-sm" ]
                 [ Spinner.view [ class "size-3!" ], text label ]
 
         Client.Failed reason ->
-            div [ attribute "role" "alert", class "flex items-center gap-2 border-b bg-destructive/10 px-3 py-1.5 text-xs text-destructive" ]
+            div [ attribute "role" "alert", class "absolute inset-x-2 bottom-2 z-10 flex items-center gap-2 rounded-md border border-destructive/30 bg-background px-3 py-1.5 text-xs text-destructive shadow-sm" ]
                 [ glyphOf Phosphor.Regular "size-4" Phosphor.warningCircle
                 , span [ class "min-w-0 flex-1" ] [ text reason ]
                 , Button.new
@@ -2628,7 +2901,7 @@ viewChats client search filter open_ drafts clock =
     in
     aside
         [ attribute "aria-label" "Chats"
-        , class "flex w-80 shrink-0 flex-col border-r bg-background max-md:w-full max-md:border-r-0"
+        , class "relative flex w-80 shrink-0 flex-col border-r bg-background max-md:w-full max-md:border-r-0"
         , classList [ ( "max-md:hidden", open_ /= Nothing ) ]
         ]
         [ viewConnection (Client.status client)
@@ -2968,8 +3241,8 @@ a row sit together under their name. `limit` keeps the transcript short enough
 to lay out every row, and not guess at the height of those off screen, so the
 scrollbar is true and the reader's place holds.
 -}
-viewTranscript : Client.Client -> String -> Int -> Edges -> When.Clock -> Html Msg
-viewTranscript client jid limit edges clock =
+viewTranscript : Client.Client -> String -> Int -> Edges -> When.Clock -> Maybe Player -> Html Msg
+viewTranscript client jid limit edges clock player =
     let
         entries =
             Chat.messages jid (Client.chats client)
@@ -3002,7 +3275,7 @@ viewTranscript client jid limit edges clock =
              else
                 []
             )
-                ++ [ viewEntry client clock textOf opens entry ]
+                ++ [ viewEntry client clock textOf opens player entry ]
     in
     MessageScroller.new
         |> MessageScroller.id transcript
@@ -3047,8 +3320,8 @@ one it quotes (its text, or ours when the reply didn't carry it), its file,
 what it says, how far ours got, the reactions to it and, on hover, what we can
 do with it.
 -}
-viewEntry : Client.Client -> When.Clock -> (String -> Maybe String) -> Bool -> Chat.Entry -> MessageScroller.Item Msg
-viewEntry client clock textOf opens entry =
+viewEntry : Client.Client -> When.Clock -> (String -> Maybe String) -> Bool -> Maybe Player -> Chat.Entry -> MessageScroller.Item Msg
+viewEntry client clock textOf opens player entry =
     let
         key =
             "message-" ++ entry.id
@@ -3114,7 +3387,7 @@ viewEntry client clock textOf opens entry =
                     text ""
 
                   else
-                    attachment |> Maybe.map (viewAttachment entry) |> Maybe.withDefault (text "")
+                    attachment |> Maybe.map (viewAttachment player entry) |> Maybe.withDefault (text "")
                 , p [ class "flow-root break-words whitespace-pre-wrap" ]
                     ((if deleted then
                         [ span [ class "text-foreground/60 italic" ] [ text entry.text ] ]
@@ -3399,12 +3672,12 @@ dataUrl mimetype bytes =
     "data:" ++ mimetype ++ ";base64," ++ Base64.fromBytes bytes
 
 
-{-| The file once it is here (images and stickers inline, players for audio
-and video, a download link for documents), else its thumbnail and a button
-to fetch it.
+{-| A photo, a sticker or a voice message as WhatsApp shows them, which come
+by themselves. Any other file once it is here (players for audio and video, a
+download link for documents), else its thumbnail and a button to fetch it.
 -}
-viewAttachment : Chat.Entry -> Media.Attachment -> Html Msg
-viewAttachment entry attachment =
+viewAttachment : Maybe Player -> Chat.Entry -> Media.Attachment -> Html Msg
+viewAttachment player entry attachment =
     let
         media =
             attachment.media
@@ -3493,42 +3766,44 @@ viewAttachment entry attachment =
                     content
     in
     div [ class "py-0.5" ]
-        [ case attachment.content of
-            Media.Ready bytes ->
-                case media.kind of
-                    Message.Image ->
-                        img [ src (dataUrl mimetype bytes), alt (Maybe.withDefault "Photo" (caption entry media)), class "max-h-64 max-w-full rounded-md" ] []
+        [ case ( media.kind, media.voice, attachment.content ) of
+            ( Message.Image, _, _ ) ->
+                viewPhoto entry attachment
 
-                    Message.Sticker ->
-                        img [ src (dataUrl mimetype bytes), alt "Sticker", class "size-32" ] []
+            ( Message.Sticker, _, Media.Ready bytes ) ->
+                Html.Lazy.lazy4 viewPicture "size-32" "Sticker" mimetype bytes
 
-                    Message.Video ->
-                        video [ src (dataUrl mimetype bytes), controls True, class "max-h-64 max-w-full rounded-md" ] []
+            ( Message.Sticker, _, _ ) ->
+                button [ type_ "button", onClick (ClickedDownload entry), attribute "aria-label" "Download sticker", class "block" ]
+                    [ Skeleton.view [ class "size-32 rounded-md" ] ]
 
-                    Message.Audio ->
-                        audio [ src (dataUrl mimetype bytes), controls True, class "h-9 w-64 max-w-full" ] []
+            ( Message.Audio, Just voice, _ ) ->
+                viewVoice player entry mimetype voice attachment.content
 
-                    Message.Document ->
-                        file
-                            |> Attachment.description (mimetype ++ " · click to save")
-                            |> Attachment.link [ href (dataUrl mimetype bytes), download (Maybe.withDefault "file" media.name), attribute "aria-label" ("Save " ++ name) ]
-                            |> Attachment.toHtml []
+            ( Message.Video, _, Media.Ready bytes ) ->
+                Html.Lazy.lazy2 viewVideo mimetype bytes
 
-            Media.Remote ->
+            ( Message.Audio, Nothing, Media.Ready bytes ) ->
+                div [ class "w-64 max-w-full" ] [ Html.Lazy.lazy2 viewPlayer mimetype bytes ]
+
+            ( Message.Document, _, Media.Ready bytes ) ->
+                Html.Lazy.lazy4 viewSaved name (Maybe.withDefault "file" media.name) mimetype bytes
+
+            ( _, _, Media.Remote ) ->
                 file
                     |> Attachment.description mimetype
                     |> Attachment.actions [ fetch "Download" ]
                     |> Attachment.toHtml []
                     |> withThumbnail
 
-            Media.Downloading ->
+            ( _, _, Media.Downloading ) ->
                 file
                     |> Attachment.description "Downloading…"
                     |> Attachment.processing
                     |> Attachment.toHtml []
                     |> withThumbnail
 
-            Media.Failed reason ->
+            ( _, _, Media.Failed reason ) ->
                 file
                     |> Attachment.description ("Couldn't get the file: " ++ reason)
                     |> Attachment.error
@@ -3536,6 +3811,398 @@ viewAttachment entry attachment =
                     |> Attachment.toHtml []
                     |> withThumbnail
         ]
+
+
+{-| These turn a file into a `data:` URL, which is a lot of work for a big
+one: they are drawn lazily, so only when the file changes.
+-}
+viewPicture : String -> String -> String -> Bytes.Bytes -> Html msg
+viewPicture classes described mimetype bytes =
+    img [ src (dataUrl mimetype bytes), alt described, class classes ] []
+
+
+viewVideo : String -> Bytes.Bytes -> Html msg
+viewVideo mimetype bytes =
+    video [ src (dataUrl mimetype bytes), controls True, class "max-h-64 max-w-full rounded-md" ] []
+
+
+viewSaved : String -> String -> String -> Bytes.Bytes -> Html msg
+viewSaved name filename mimetype bytes =
+    Attachment.new
+        |> Attachment.title name
+        |> Attachment.icon (icon Phosphor.fileText)
+        |> Attachment.small
+        |> Attachment.description (mimetype ++ " · click to save")
+        |> Attachment.link [ href (dataUrl mimetype bytes), download filename, attribute "aria-label" ("Save " ++ name) ]
+        |> Attachment.toHtml []
+
+
+{-| A photo in the box it will fill, so that nothing moves when it arrives:
+the message says its size, or else its thumbnail has its shape. Until it is
+here, the blurred thumbnail shows. Once it is, a click opens it.
+-}
+viewPhoto : Chat.Entry -> Media.Attachment -> Html Msg
+viewPhoto entry { media, content } =
+    let
+        boxed =
+            case ( media.size, media.thumbnail ) of
+                ( Nothing, Nothing ) ->
+                    False
+
+                _ ->
+                    True
+
+        frame =
+            case ( media.size, content ) of
+                ( Just { width, height }, _ ) ->
+                    let
+                        ratio =
+                            clamp 0.5 2 (toFloat width / toFloat height)
+                    in
+                    [ class "max-w-full"
+                    , style "width" (String.fromInt (round (320 * min 1 ratio)) ++ "px")
+                    , style "aspect-ratio" (String.fromFloat ratio)
+                    ]
+
+                ( Nothing, Media.Ready _ ) ->
+                    [ class "w-64 max-w-full" ]
+
+                ( Nothing, _ ) ->
+                    [ class "w-64 max-w-full", classList [ ( "aspect-4/3", not boxed ) ] ]
+
+        thumbnail =
+            case media.thumbnail of
+                Just bytes ->
+                    img
+                        [ src (dataUrl "image/jpeg" bytes)
+                        , alt ""
+                        , class "scale-110 blur-sm"
+                        , class
+                            (if media.size == Nothing then
+                                "block w-full"
+
+                             else
+                                "absolute inset-0 size-full object-cover"
+                            )
+                        ]
+                        []
+
+                Nothing ->
+                    text ""
+
+        badge inside =
+            span [ class "absolute inset-0 grid place-items-center" ]
+                [ span [ class "grid size-10 place-items-center rounded-full bg-foreground/60 text-background" ] [ inside ] ]
+
+        ( name, action, front ) =
+            case content of
+                Media.Ready bytes ->
+                    ( "Open photo"
+                    , [ onClick (ClickedPicture entry) ]
+                    , Html.Lazy.lazy4 viewPicture
+                        (if boxed then
+                            "absolute inset-0 size-full object-cover"
+
+                         else
+                            "block w-full"
+                        )
+                        (Maybe.withDefault "Photo" (caption entry media))
+                        (Maybe.withDefault "image/jpeg" media.mimetype)
+                        bytes
+                    )
+
+                Media.Remote ->
+                    ( "Download photo", [ onClick (ClickedDownload entry) ], badge (glyphOf Phosphor.Regular "size-5" Phosphor.downloadSimple) )
+
+                Media.Downloading ->
+                    ( "Downloading photo", [ disabled True ], badge (Spinner.view [ class "size-5!" ]) )
+
+                Media.Failed reason ->
+                    ( "Try again: " ++ reason, [ onClick (ClickedDownload entry) ], badge (glyphOf Phosphor.Regular "size-5" Phosphor.arrowClockwise) )
+    in
+    button
+        ([ type_ "button", attribute "aria-label" name, title name, class "relative block overflow-hidden rounded-md bg-muted" ] ++ action ++ frame)
+        [ thumbnail, front ]
+
+
+{-| A voice message: how loud it is along the way, which is also where to
+click to play it from there, with how long it is, or how far it got.
+-}
+viewVoice : Maybe Player -> Chat.Entry -> String -> Message.Voice -> Media.Content -> Html Msg
+viewVoice player entry mimetype voice content =
+    let
+        key =
+            Media.key entry
+
+        active =
+            player
+                |> Maybe.andThen
+                    (\current ->
+                        if current.key == key then
+                            Just current
+
+                        else
+                            Nothing
+                    )
+
+        total =
+            toFloat (max 1 voice.seconds)
+
+        reached =
+            active |> Maybe.map .at |> Maybe.withDefault 0
+
+        bars =
+            case levels voice.waveform of
+                [] ->
+                    List.repeat 48 0
+
+                heard ->
+                    heard
+
+        control name weight glyph attrs =
+            Button.new
+                |> Button.icon (glyphOf weight "" glyph)
+                |> Button.label name
+                |> Button.ghost
+                |> Button.small
+                |> Button.rounded
+                |> Button.toHtml attrs
+
+        seek =
+            case content of
+                Media.Ready _ ->
+                    [ class "cursor-pointer"
+                    , on "click"
+                        (Json.Decode.map2 (\x width -> Sought key (clamp 0 total (total * x / width)))
+                            (Json.Decode.field "offsetX" Json.Decode.float)
+                            (Json.Decode.at [ "currentTarget", "clientWidth" ] Json.Decode.float)
+                        )
+                    ]
+
+                _ ->
+                    []
+    in
+    div [ class "flex w-64 max-w-full items-center gap-1.5 pt-1" ]
+        [ case content of
+            Media.Ready _ ->
+                if Maybe.map .playing active == Just True then
+                    control "Pause voice message" Phosphor.Fill Phosphor.pause [ onClick (ClickedPlay key) ]
+
+                else
+                    control "Play voice message" Phosphor.Fill Phosphor.play [ onClick (ClickedPlay key) ]
+
+            Media.Remote ->
+                control "Download voice message" Phosphor.Regular Phosphor.downloadSimple [ onClick (ClickedDownload entry) ]
+
+            Media.Downloading ->
+                span [ class "grid size-8 shrink-0 place-items-center" ] [ Spinner.view [] ]
+
+            Media.Failed reason ->
+                control ("Try again: " ++ reason) Phosphor.Regular Phosphor.arrowClockwise [ onClick (ClickedDownload entry), title ("Try again: " ++ reason) ]
+        , div [ class "grid min-w-0 flex-1 grid-cols-1 gap-0.5" ]
+            [ div
+                ([ attribute "role" "slider"
+                 , attribute "aria-label" "Position"
+                 , attribute "aria-valuemin" "0"
+                 , attribute "aria-valuemax" (String.fromInt voice.seconds)
+                 , attribute "aria-valuenow" (String.fromInt (floor reached))
+                 , class "flex h-6 items-center gap-px"
+                 ]
+                    ++ seek
+                )
+                (List.indexedMap
+                    (\index level ->
+                        span
+                            [ class "pointer-events-none flex-1 rounded-full"
+                            , classList
+                                [ ( "bg-primary", (toFloat index + 0.5) / toFloat (List.length bars) <= reached / total )
+                                , ( "bg-foreground/30", (toFloat index + 0.5) / toFloat (List.length bars) > reached / total )
+                                ]
+                            , style "height" (String.fromInt (clamp 10 100 level) ++ "%")
+                            ]
+                            []
+                    )
+                    bars
+                )
+            , div [ class "flex h-5 items-center justify-between text-[10px] text-foreground/60 tabular-nums" ]
+                (case active of
+                    Just current ->
+                        [ span [] [ text (minutes (floor current.at)) ]
+                        , Button.new
+                            |> Button.text
+                                (if current.rate == 1 then
+                                    "1×"
+
+                                 else
+                                    String.fromFloat current.rate ++ "×"
+                                )
+                            |> Button.outline
+                            |> Button.extraSmall
+                            |> Button.rounded
+                            |> Button.toHtml [ onClick ClickedSpeed, attribute "aria-label" "Playback speed", class "h-5! px-1.5! text-[10px]!" ]
+                        ]
+
+                    Nothing ->
+                        [ span [] [ text (minutes voice.seconds) ] ]
+                )
+            ]
+        , case ( active, content ) of
+            ( Just current, Media.Ready bytes ) ->
+                if current.playing then
+                    Html.Keyed.node "div"
+                        [ class "hidden" ]
+                        [ ( String.fromInt current.turn, Html.Lazy.lazy4 viewSound mimetype bytes current.from current.rate ) ]
+
+                else
+                    text ""
+
+            _ ->
+                text ""
+        ]
+
+
+{-| The sound of the voice message that plays: it starts by itself, `from`
+there. `src` comes first: loading puts the speed back to the default one.
+-}
+viewSound : String -> Bytes.Bytes -> Float -> Float -> Html Msg
+viewSound mimetype bytes from rate =
+    audio
+        [ src (dataUrl mimetype bytes)
+        , autoplay True
+        , property "currentTime" (Json.Encode.float from)
+        , property "defaultPlaybackRate" (Json.Encode.float rate)
+        , property "playbackRate" (Json.Encode.float rate)
+        , on "timeupdate" (Json.Decode.map Played (Json.Decode.at [ "target", "currentTime" ] Json.Decode.float))
+        , on "ended" (Json.Decode.succeed Ended)
+        , on "error" (Json.Decode.succeed Ended)
+        ]
+        []
+
+
+{-| A voice message's waveform: how loud each part of it is, from 0 to 100.
+-}
+levels : Bytes.Bytes -> List Int
+levels bytes =
+    Bytes.Decode.decode
+        (Bytes.Decode.loop ( Bytes.width bytes, [] )
+            (\( left, heard ) ->
+                if left <= 0 then
+                    Bytes.Decode.succeed (Bytes.Decode.Done (List.reverse heard))
+
+                else
+                    Bytes.Decode.map (\level -> Bytes.Decode.Loop ( left - 1, level :: heard )) Bytes.Decode.unsignedInt8
+            )
+        )
+        bytes
+        |> Maybe.withDefault []
+
+
+{-| Seconds as `1:09`.
+-}
+minutes : Int -> String
+minutes seconds =
+    String.fromInt (seconds // 60) ++ ":" ++ String.padLeft 2 '0' (String.fromInt (modBy 60 seconds))
+
+
+{-| The photos of a chat, oldest first: what the viewer steps through.
+-}
+photos : Client.Client -> String -> List Chat.Entry
+photos client jid =
+    Chat.messages jid (Client.chats client)
+        |> List.filter
+            (\entry ->
+                (entry.revision /= Chat.Deleted)
+                    && (Client.attachment entry client |> Maybe.map (\{ media } -> media.kind == Message.Image) |> Maybe.withDefault False)
+            )
+
+
+{-| The entry `by` places after one, in a list.
+-}
+beside : Int -> Chat.Entry -> List Chat.Entry -> Maybe Chat.Entry
+beside by entry entries =
+    List.indexedMap Tuple.pair entries
+        |> List.filter (\( _, other ) -> other.id == entry.id)
+        |> List.head
+        |> Maybe.andThen
+            (\( index, _ ) ->
+                if index + by < 0 then
+                    Nothing
+
+                else
+                    List.head (List.drop (index + by) entries)
+            )
+
+
+{-| A photo over the whole page, with who sent it and when, its caption, a
+link to save it and the way to the chat's photos before and after it (the
+arrow keys too; Escape closes it).
+-}
+viewViewer : Client.Client -> When.Clock -> Chat.Entry -> Html Msg
+viewViewer client clock entry =
+    case Client.attachment entry client of
+        Just { media, content } ->
+            let
+                mimetype =
+                    Maybe.withDefault "image/jpeg" media.mimetype
+
+                turn by name glyph =
+                    case beside by entry (photos client entry.chat) of
+                        Just other ->
+                            iconButton name glyph [ onClick (ClickedPicture other) ]
+
+                        Nothing ->
+                            span [ class "size-8 shrink-0" ] []
+            in
+            div [ attribute "role" "dialog", attribute "aria-modal" "true", attribute "aria-label" "Photo", class "fixed inset-0 z-50 flex flex-col bg-background/95 backdrop-blur-sm" ]
+                [ header [ class "flex h-12 shrink-0 items-center gap-2 px-3" ]
+                    [ div [ class "grid min-w-0 flex-1 grid-cols-1 leading-tight" ]
+                        [ span [ class "truncate text-sm font-medium" ] [ text (Name.author client entry) ]
+                        , span [ class "truncate text-xs text-muted-foreground" ] [ text (When.seen clock entry.timestamp) ]
+                        ]
+                    , case content of
+                        Media.Ready bytes ->
+                            Html.Lazy.lazy2 viewSave mimetype bytes
+
+                        _ ->
+                            text ""
+                    , iconButton "Close photo" Phosphor.x [ onClick ClosedViewer ]
+                    ]
+                , div [ class "flex min-h-0 flex-1 items-center gap-2 px-3" ]
+                    [ turn -1 "Previous photo" Phosphor.caretLeft
+                    , div [ class "relative flex h-full min-w-0 flex-1 items-center justify-center" ]
+                        (case ( content, media.thumbnail ) of
+                            ( Media.Ready bytes, _ ) ->
+                                [ Html.Lazy.lazy4 viewPicture "max-h-full max-w-full rounded-md object-contain" (Maybe.withDefault "Photo" (caption entry media)) mimetype bytes ]
+
+                            ( Media.Failed reason, _ ) ->
+                                [ p [ class "text-muted-foreground" ] [ text ("Couldn't get the photo: " ++ reason) ] ]
+
+                            ( _, Just bytes ) ->
+                                [ img [ src (dataUrl "image/jpeg" bytes), alt "", class "h-full max-w-full rounded-md object-contain blur-md" ] []
+                                , span [ class "absolute inset-0 grid place-items-center" ] [ Spinner.view [ class "size-6!" ] ]
+                                ]
+
+                            ( _, Nothing ) ->
+                                [ Spinner.view [ class "size-6!" ] ]
+                        )
+                    , turn 1 "Next photo" Phosphor.caretRight
+                    ]
+                , p [ class "min-h-10 shrink-0 px-6 py-3 text-center break-words" ]
+                    [ text (Maybe.withDefault "" (caption entry media) |> Name.mentions client) ]
+                ]
+
+        Nothing ->
+            text ""
+
+
+viewSave : String -> Bytes.Bytes -> Html msg
+viewSave mimetype bytes =
+    Button.new
+        |> Button.icon (icon Phosphor.downloadSimple)
+        |> Button.label "Save photo"
+        |> Button.ghost
+        |> Button.small
+        |> Button.toAnchor [ href (dataUrl mimetype bytes), download "photo" ]
 
 
 {-| Enter sends and Shift+Enter breaks the line (an Enter that picks from an
@@ -3696,13 +4363,13 @@ viewDetails client jid clock =
                     (\( entry, { media, content } ) ->
                         case ( media.kind, content, media.thumbnail ) of
                             ( Message.Image, Media.Ready bytes, _ ) ->
-                                Just ( entry, dataUrl (Maybe.withDefault "image/jpeg" media.mimetype) bytes )
+                                Just ( entry, Maybe.withDefault "image/jpeg" media.mimetype, bytes )
 
                             ( Message.Image, _, Just bytes ) ->
-                                Just ( entry, dataUrl "image/jpeg" bytes )
+                                Just ( entry, "image/jpeg", bytes )
 
                             ( Message.Video, _, Just bytes ) ->
-                                Just ( entry, dataUrl "image/jpeg" bytes )
+                                Just ( entry, "image/jpeg", bytes )
 
                             _ ->
                                 Nothing
@@ -3763,12 +4430,12 @@ viewDetails client jid clock =
                             [ heading "Photos and videos" (List.length pictures)
                             , div [ class "grid grid-cols-4 gap-1" ]
                                 (List.take 12 pictures
-                                    |> List.map (\( entry, url ) -> img [ src url, alt (Tuple.second (gist client entry)), title (When.seen clock entry.timestamp), class "aspect-square w-full rounded-md object-cover" ] [])
+                                    |> List.map (\( entry, mimetype, bytes ) -> img [ src (dataUrl mimetype bytes), alt (Tuple.second (gist client entry)), title (When.seen clock entry.timestamp), class "aspect-square w-full rounded-md object-cover" ] [])
                                 )
                             ]
                         ]
                    )
-                ++ block "Documents" (List.map (\( entry, attachment ) -> viewAttachment entry attachment) documents)
+                ++ block "Documents" (List.map (\( entry, attachment ) -> viewAttachment Nothing entry attachment) documents)
                 ++ block "Starred messages"
                     (entries
                         |> List.filter (\entry -> Sync.starred entry sync)
@@ -3938,7 +4605,7 @@ viewAssistant whatsapp chat edges =
 
         SignedOut ->
             hurdle "Sign in with ChatGPT"
-                [ text "The assistant runs on Codex, with your ChatGPT plan. What it looks up in your WhatsApp, and what you attach, goes to OpenAI." ]
+                [ text "What it reads and what you attach goes to OpenAI." ]
                 [ Button.new
                     |> Button.text "Sign in"
                     |> Button.startIcon (icon Phosphor.signIn)
@@ -3946,7 +4613,16 @@ viewAssistant whatsapp chat edges =
                 ]
 
         Requesting ->
-            [ viewWaiting "Asking OpenAI for a code…" ]
+            -- the next hurdle, with the code and its button still to come
+            hurdle "Enter this code at OpenAI"
+                [ text "Open "
+                , a [ href Codex.verification, target "_blank", rel "noreferrer", class "underline" ] [ text "auth.openai.com/codex/device" ]
+                , text ", sign in, and enter the code. It expires in 15 minutes."
+                ]
+                [ Skeleton.view [ class "h-8 w-44" ]
+                , Skeleton.view [ class "h-7 w-28" ]
+                , viewBusy "Asking OpenAI for a code…"
+                ]
 
         Linking linking ->
             hurdle "Enter this code at OpenAI"

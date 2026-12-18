@@ -1,10 +1,10 @@
 module WhatsApp.Client exposing
     ( Client, Status(..), Out(..), Server, Timer(..)
-    , whatsApp, load, link, opened, received, closed, timer, elapsed, status, linkedTo
+    , whatsApp, load, link, unlink, opened, received, closed, timer, elapsed, status, linkedTo
     , chats, sendText, sendPoll, subject, groupInfo, read, sendReply, react, edit, revoke
-    , Transfer, Request, fetched, resume, sendMedia, download, attachment
+    , Transfer, Request, fetched, resume, sendMedia, download, preload, attachment
     , appState, modify
-    , linkWithCode, presence, subscribe, compose, pause, setVisible, setName
+    , presence, subscribe, compose, pause, setVisible
     , Creation(..), createGroup, creation, knownGroups
     )
 
@@ -14,11 +14,11 @@ are socket events and the timer it asks for; outputs are what to do with the soc
 what to persist.
 
 @docs Client, Status, Out, Server, Timer
-@docs whatsApp, load, link, opened, received, closed, timer, elapsed, status, linkedTo
+@docs whatsApp, load, link, unlink, opened, received, closed, timer, elapsed, status, linkedTo
 @docs chats, sendText, sendPoll, subject, groupInfo, read, sendReply, react, edit, revoke
-@docs Transfer, Request, fetched, resume, sendMedia, download, attachment
+@docs Transfer, Request, fetched, resume, sendMedia, download, preload, attachment
 @docs appState, modify
-@docs linkWithCode, presence, subscribe, compose, pause, setVisible, setName
+@docs presence, subscribe, compose, pause, setVisible
 @docs Creation, createGroup, creation, knownGroups
 
 -}
@@ -49,7 +49,6 @@ import WhatsApp.MediaCrypto as MediaCrypto
 import WhatsApp.Message as Message
 import WhatsApp.Messages as Messages
 import WhatsApp.Noise as Noise
-import WhatsApp.Pairing as Pairing
 import WhatsApp.Presence as Presence
 import WhatsApp.Proto as Proto
 import WhatsApp.Receipt as Receipt
@@ -61,17 +60,16 @@ type Client
     = Client Model
 
 
-{-| Where to connect, the root key its certificate chain must lead back to,
-and the PBKDF2 rounds its clients stretch a pairing code with. Tests point
-this at a fake server, with few rounds: each takes time.
+{-| Where to connect, and the root key its certificate chain must lead back
+to. Tests point this at a fake server.
 -}
 type alias Server =
-    { url : String, root : Bytes.Bytes, rounds : Int }
+    { url : String, root : Bytes.Bytes }
 
 
 whatsApp : Server
 whatsApp =
-    { url = "wss://web.whatsapp.com/ws/chat", root = Noise.root, rounds = 131072 }
+    { url = "wss://web.whatsapp.com/ws/chat", root = Noise.root }
 
 
 type alias Model =
@@ -152,8 +150,6 @@ type Query
     | AppStateSync Sync.Round
     | AppStatePatch Sync.Sent
     | KeyBundle (List String)
-    | CodeRequest
-    | CodeFinish
 
 
 type Problem
@@ -162,14 +158,12 @@ type Problem
     | StreamError String
     | LoggedOut
     | QrTimedOut
-    | CodeTimedOut
 
 
 type Status
     = Unlinked
     | Busy String
     | ShowQr String
-    | ShowCode String
     | Online
     | Failed String
 
@@ -315,65 +309,38 @@ link ((Client model) as client) =
             ( client, [] )
 
         _ ->
-            case model.device of
-                Device.Unpaired creds ->
-                    if creds.code == Nothing then
-                        connect client
-
-                    else
-                        let
-                            device =
-                                Device.Unpaired { creds | code = Nothing }
-                        in
-                        connect (Client { model | device = device })
-                            |> Tuple.mapSecond ((::) (saveDevice device))
-
-                Device.Paired _ _ ->
-                    connect client
+            connect client
 
 
-{-| Start linking this device with a pairing code for the account behind a
-phone number, instead of a QR: the code shows once the server is ready for
-linking, and the phone asks for it.
+{-| Takes this device off the account and forgets everything it knew: keys,
+sessions, messages. The server only hears of it while we are logged in. The
+device can be linked again, with fresh keys.
 -}
-linkWithCode : String -> Client -> ( Client, List Out )
-linkWithCode phone client =
-    case Pairing.jid phone of
-        Just jid ->
-            link client
-                |> andThen
-                    (\(Client model) ->
-                        case model.device of
-                            Device.Unpaired creds ->
-                                let
-                                    ( random, drbg ) =
-                                        Drbg.bytes 5 model.drbg
+unlink : Client -> ( Client, List Out )
+unlink ((Client model) as client) =
+    case ( model.device, Creds.generate model.drbg ) of
+        ( Device.Paired _ account, Just ( creds, drbg ) ) ->
+            let
+                device =
+                    Device.Unpaired creds
 
-                                    device =
-                                        Device.Unpaired { creds | code = Just { text = Pairing.code random, jid = jid } }
-
-                                    next =
-                                        Client { model | device = device, drbg = drbg }
-                                in
-                                (case model.session of
-                                    Live { phase } ->
-                                        case phase of
-                                            ShowingRef _ ->
-                                                requestCode next
-
-                                            _ ->
-                                                ( next, [] )
-
-                                    _ ->
-                                        ( next, [] )
+                ( _, told ) =
+                    whenReady client
+                        (\_ ->
+                            send
+                                (iq "wagent.unlink"
+                                    "set"
+                                    "md"
+                                    [ { tag = "remove-companion-device", attrs = [ ( "jid", account.jid ), ( "reason", "user_initiated" ) ], content = BinaryNode.Empty } ]
                                 )
-                                    |> Tuple.mapSecond ((::) (saveDevice device))
+                                client
+                        )
+            in
+            ( Client { model | device = device, store = Messages.clear, chats = Chat.empty, groups = Dict.empty, media = Media.empty, history = HistorySync.empty, sync = Sync.empty, presences = Dict.empty, drbg = drbg, session = Offline }
+            , told ++ [ Close, saveDevice device, forget model ]
+            )
 
-                            Device.Paired _ _ ->
-                                ( Client model, [] )
-                    )
-
-        Nothing ->
+        _ ->
             ( client, [] )
 
 
@@ -563,11 +530,7 @@ elapsed which ((Client model) as client) =
                             ( Client { model | session = Live { connected | phase = ShowingRef { current = next, next = more, first = False } } }, [] )
 
                         [] ->
-                            if (Device.creds model.device).code == Nothing then
-                                ( Client { model | session = Stopped QrTimedOut }, [ Close ] )
-
-                            else
-                                ( Client { model | session = Stopped CodeTimedOut }, [ Close ] )
+                            ( Client { model | session = Stopped QrTimedOut }, [ Close ] )
 
                 _ ->
                     ( client, [] )
@@ -630,9 +593,6 @@ handleNode node client =
 
                         Just "server_sync" ->
                             requestSync (AppState.serverSync node)
-
-                        Just "link_code_companion_reg" ->
-                            confirmCode node
 
                         _ ->
                             notified node
@@ -826,20 +786,6 @@ answered pending ok node client =
                         |> Tuple.mapSecond ((::) (Save saves))
                 )
 
-        CodeRequest ->
-            if ok then
-                ( client, [] )
-
-            else
-                stop (PairingFailed "the server refused to send a pairing code") client
-
-        CodeFinish ->
-            if ok then
-                ( client, [] )
-
-            else
-                stop (PairingFailed "the phone did not accept the pairing code") client
-
 
 
 -- LINKING
@@ -859,7 +805,6 @@ pairDevice id node ((Client model) as client) =
                 first :: more ->
                     send (result id [])
                         (Client { model | session = Live { connected | phase = ShowingRef { current = first, next = more, first = True } } })
-                        |> andThen requestCode
 
                 [] ->
                     stop (PairingFailed "no QR refs") client
@@ -934,7 +879,7 @@ pairSuccess id node ((Client model) as client) =
                             }
 
                         device =
-                            Device.Paired { creds | code = Nothing } account
+                            Device.Paired creds account
 
                         reply =
                             result id
@@ -2517,80 +2462,6 @@ sendKeyRequest ids client =
 
 
 
--- PAIRING CODE
-
-
-{-| Asks the phone to prompt for our pairing code, if we have one: our
-pairing key goes along wrapped under the code.
--}
-requestCode : Client -> ( Client, List Out )
-requestCode ((Client model) as client) =
-    case model.device of
-        Device.Unpaired creds ->
-            case creds.code of
-                Just code ->
-                    let
-                        ( salt, drbg1 ) =
-                            Drbg.bytes 32 model.drbg
-
-                        ( iv, drbg2 ) =
-                            Drbg.bytes 16 drbg1
-
-                        wrapped =
-                            Pairing.wrap model.server.rounds code.text { salt = salt, iv = iv } creds.pairing.public
-                    in
-                    query CodeRequest
-                        (\id -> Pairing.hello { id = id, jid = code.jid, wrapped = wrapped, noise = creds.noise.public })
-                        (Client { model | drbg = drbg2 })
-
-                Nothing ->
-                    ( client, [] )
-
-        Device.Paired _ _ ->
-            ( client, [] )
-
-
-{-| The phone took our code: answer with our key bundle and switch to the
-ADV secret we now share, which its `<pair-success>` will be signed with.
--}
-confirmCode : BinaryNode.Node -> Client -> ( Client, List Out )
-confirmCode node ((Client model) as client) =
-    case ( model.device, Pairing.confirmation node ) of
-        ( Device.Unpaired creds, Just confirmed ) ->
-            case creds.code of
-                Just code ->
-                    let
-                        ( random, drbg1 ) =
-                            Drbg.bytes 32 model.drbg
-
-                        ( salt, drbg2 ) =
-                            Drbg.bytes 32 drbg1
-
-                        ( iv, drbg3 ) =
-                            Drbg.bytes 12 drbg2
-                    in
-                    case Pairing.finish { rounds = model.server.rounds, code = code.text, creds = creds } { random = random, salt = salt, iv = iv } confirmed of
-                        Just finished ->
-                            let
-                                device =
-                                    Device.Unpaired { creds | advSecret = finished.advSecret }
-                            in
-                            query CodeFinish
-                                (\id -> Pairing.finishNode { id = id, jid = code.jid, identity = creds.identity.public, bundle = finished.bundle, ref = confirmed.ref })
-                                (Client { model | device = device, drbg = drbg3 })
-                                |> Tuple.mapSecond ((::) (saveDevice device))
-
-                        Nothing ->
-                            stop (PairingFailed "cannot read the phone's pairing key") client
-
-                Nothing ->
-                    ( client, [] )
-
-        _ ->
-            ( client, [] )
-
-
-
 -- PRESENCE
 
 
@@ -2641,31 +2512,6 @@ setVisible visible ((Client model) as client) =
 
     else
         announce (Client { model | visible = visible })
-
-
-{-| Our push name: what contacts see us as. It goes out with our presence.
--}
-setName : String -> Client -> ( Client, List Out )
-setName name ((Client model) as client) =
-    case ( model.device, String.trim name ) of
-        ( Device.Paired creds account, trimmed ) ->
-            if trimmed == "" then
-                ( client, [] )
-
-            else
-                let
-                    device =
-                        Device.Paired creds { account | name = Just trimmed }
-
-                    sync =
-                        model.sync
-                in
-                -- the synced push name (shown, and announced) changes too
-                announce (Client { model | device = device, sync = { sync | pushName = Just trimmed } })
-                    |> Tuple.mapSecond ((++) [ saveDevice device, Save [ ( "push-name", Just trimmed ) ] ])
-
-        ( Device.Unpaired _, _ ) ->
-            ( client, [] )
 
 
 {-| Asks to hear whether a contact is online, e.g. when their chat opens.
@@ -2756,12 +2602,7 @@ status (Client model) =
                     Busy "Waiting for a QR code…"
 
                 ( ShowingRef { current }, _ ) ->
-                    case (Device.creds model.device).code of
-                        Just code ->
-                            ShowCode code.text
-
-                        Nothing ->
-                            ShowQr (qrData (Device.creds model.device) current)
+                    ShowQr (qrData (Device.creds model.device) current)
 
                 ( Linked, _ ) ->
                     Busy "Linked, logging in…"
@@ -2795,9 +2636,6 @@ status (Client model) =
 
                     QrTimedOut ->
                         "The QR code expired."
-
-                    CodeTimedOut ->
-                        "The pairing code expired."
                 )
 
 
@@ -3057,13 +2895,40 @@ startDownload k ((Client model) as client) =
             ( client, [] )
 
 
+{-| Downloads the photos, stickers and voice messages among a chat's latest
+`limit` messages that are still on the CDN: the ones the chat shows.
+-}
+preload : String -> Int -> Client -> ( Client, List Out )
+preload jid limit ((Client model) as client) =
+    let
+        entries =
+            Chat.messages jid model.chats
+    in
+    List.drop (List.length entries - limit) entries
+        |> List.filter
+            (\entry ->
+                case Media.attachment entry model.media of
+                    Just { media, content } ->
+                        case content of
+                            Media.Remote ->
+                                Media.eager media
+
+                            _ ->
+                                False
+
+                    Nothing ->
+                        False
+            )
+        |> List.foldl (\entry -> andThen (startDownload (Media.key entry))) ( client, [] )
+
+
 attachment : Chat.Entry -> Client -> Maybe Media.Attachment
 attachment entry (Client model) =
     Media.attachment entry model.media
 
 
-{-| A received message's media is kept with its entry; small images and
-stickers are downloaded right away. A history-sync notification from our own
+{-| A received message's media is kept with its entry; small images, stickers
+and voice messages are downloaded right away. A history-sync notification from our own
 phone is acknowledged with a `hist_sync` receipt and queued.
 -}
 receivedMedia : BinaryNode.Node -> Messages.Received -> Client -> ( Client, List Out )
@@ -3074,7 +2939,7 @@ receivedMedia node r ((Client model) as client) =
                 ( Just entry, Just m ) ->
                     let
                         small =
-                            List.member m.kind [ Message.Image, Message.Sticker ]
+                            Media.eager m
                                 && (Maybe.andThen .length m.reference |> Maybe.map (\n -> n <= 1000000) |> Maybe.withDefault False)
 
                         attached =
@@ -3141,6 +3006,7 @@ sendMedia file ((Client model) as client) =
                             , reference = Just { key = mediaKey, path = Nothing, url = Nothing, sha256 = Just encrypted.sha256, encSha256 = Just encrypted.encSha256, length = Just encrypted.length }
                             , timestamp = Just model.clock
                             , voice = file.voice
+                            , size = Nothing
                             }
 
                         entry =

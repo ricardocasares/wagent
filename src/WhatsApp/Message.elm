@@ -837,7 +837,8 @@ hex bytes =
 {-| An image, video, audio, document or sticker message: what to show before
 downloading (caption, file name, thumbnail) and where the encrypted file is.
 `reference` is `Nothing` when the message carries no media key. `timestamp`
-is when the media key was made.
+is when the media key was made. `size` is an image's, video's or sticker's, in
+pixels.
 -}
 type alias MediaMessage =
     { kind : Kind
@@ -848,6 +849,7 @@ type alias MediaMessage =
     , reference : Maybe MediaCrypto.Reference
     , timestamp : Maybe Int
     , voice : Maybe Voice
+    , size : Maybe { width : Int, height : Int }
     }
 
 
@@ -901,6 +903,8 @@ type alias Fields =
     , timestamp : Int
     , thumbnail : Int
     , name : Int
+    , height : Int
+    , width : Int
     }
 
 
@@ -908,19 +912,19 @@ fields : Kind -> Fields
 fields kind =
     case kind of
         Image ->
-            { message = 3, url = 1, mimetype = 2, caption = 3, sha256 = 4, length = 5, key = 8, encSha256 = 9, path = 11, timestamp = 12, thumbnail = 16, name = 0 }
+            { message = 3, url = 1, mimetype = 2, caption = 3, sha256 = 4, length = 5, key = 8, encSha256 = 9, path = 11, timestamp = 12, thumbnail = 16, name = 0, height = 6, width = 7 }
 
         Video ->
-            { message = 9, url = 1, mimetype = 2, caption = 7, sha256 = 3, length = 4, key = 6, encSha256 = 11, path = 13, timestamp = 14, thumbnail = 16, name = 0 }
+            { message = 9, url = 1, mimetype = 2, caption = 7, sha256 = 3, length = 4, key = 6, encSha256 = 11, path = 13, timestamp = 14, thumbnail = 16, name = 0, height = 9, width = 10 }
 
         Audio ->
-            { message = 8, url = 1, mimetype = 2, caption = 0, sha256 = 3, length = 4, key = 7, encSha256 = 8, path = 9, timestamp = 10, thumbnail = 0, name = 0 }
+            { message = 8, url = 1, mimetype = 2, caption = 0, sha256 = 3, length = 4, key = 7, encSha256 = 8, path = 9, timestamp = 10, thumbnail = 0, name = 0, height = 0, width = 0 }
 
         Document ->
-            { message = 7, url = 1, mimetype = 2, caption = 20, sha256 = 4, length = 5, key = 7, encSha256 = 9, path = 10, timestamp = 11, thumbnail = 16, name = 8 }
+            { message = 7, url = 1, mimetype = 2, caption = 20, sha256 = 4, length = 5, key = 7, encSha256 = 9, path = 10, timestamp = 11, thumbnail = 16, name = 8, height = 0, width = 0 }
 
         Sticker ->
-            { message = 26, url = 1, mimetype = 5, caption = 0, sha256 = 2, length = 9, key = 4, encSha256 = 3, path = 8, timestamp = 10, thumbnail = 16, name = 0 }
+            { message = 26, url = 1, mimetype = 5, caption = 0, sha256 = 2, length = 9, key = 4, encSha256 = 3, path = 8, timestamp = 10, thumbnail = 16, name = 0, height = 6, width = 7 }
 
 
 {-| A media message of `kind` and the `contextInfo` (field 17 in every kind)
@@ -942,7 +946,7 @@ mediaDecoder raw kind =
             Decode.optional n (Decode.map Just uint64) set
     in
     Decode.message
-        { url = Nothing, mimetype = Nothing, caption = Nothing, sha256 = Nothing, length = Nothing, key = Nothing, encSha256 = Nothing, path = Nothing, timestamp = Nothing, thumbnail = Nothing, name = Nothing, context = Nothing, ptt = False, seconds = 0, waveform = Nothing }
+        { url = Nothing, mimetype = Nothing, caption = Nothing, sha256 = Nothing, length = Nothing, key = Nothing, encSha256 = Nothing, path = Nothing, timestamp = Nothing, thumbnail = Nothing, name = Nothing, context = Nothing, ptt = False, seconds = 0, waveform = Nothing, height = 0, width = 0 }
         (Decode.optional 17 (Decode.map Just (contextDecoder raw)) (\v r -> { r | context = v })
             :: (List.filter (\( n, _ ) -> n /= 0)
                     [ ( f.url, string f.url (\v r -> { r | url = v }) )
@@ -956,6 +960,8 @@ mediaDecoder raw kind =
                     , ( f.timestamp, int f.timestamp (\v r -> { r | timestamp = v }) )
                     , ( f.thumbnail, bytes f.thumbnail (\v r -> { r | thumbnail = v }) )
                     , ( f.name, string f.name (\v r -> { r | name = v }) )
+                    , ( f.height, Decode.optional f.height Decode.uint32 (\v r -> { r | height = v }) )
+                    , ( f.width, Decode.optional f.width Decode.uint32 (\v r -> { r | width = v }) )
                     ]
                     |> List.map Tuple.second
                )
@@ -990,6 +996,12 @@ mediaDecoder raw kind =
                   , voice =
                         if r.ptt then
                             Just { seconds = r.seconds, waveform = Maybe.withDefault (Encode.encode (Encode.message [])) r.waveform }
+
+                        else
+                            Nothing
+                  , size =
+                        if r.width > 0 && r.height > 0 then
+                            Just { width = r.width, height = r.height }
 
                         else
                             Nothing
@@ -1043,6 +1055,8 @@ media m =
                             , field f.path Encode.string (get .path)
                             , field f.timestamp (toInt64 >> Encode.int64) m.timestamp
                             , field f.thumbnail Encode.bytes m.thumbnail
+                            , field f.height Encode.uint32 (Maybe.map .height m.size)
+                            , field f.width Encode.uint32 (Maybe.map .width m.size)
                             , Maybe.map (\voice -> ( 5, Encode.uint32 voice.seconds )) m.voice
                             , Maybe.map (\_ -> ( 6, Encode.bool True )) m.voice
                             , Maybe.map (\voice -> ( 19, Encode.bytes voice.waveform )) m.voice

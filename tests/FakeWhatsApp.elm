@@ -21,7 +21,6 @@ module FakeWhatsApp exposing
     , contactTyping
     , disconnect
     , download
-    , enterCode
     , forgetMedia
     , groupJid
     , http
@@ -114,20 +113,7 @@ type alias Model =
     , syncRequests : List (List (List ( String, String )))
     , keyRequests : List (List String)
     , snapshots : Bool
-    , linking : Maybe Linking
     , anaOnline : Bool
-    }
-
-
-{-| A device asked to link with a pairing code: the phone number it named, its
-wrapped pairing key, and, once the user typed the code on the phone, the
-phone's pairing key pair and the device's (unwrapped with what was typed).
--}
-type alias Linking =
-    { jid : String
-    , wrapped : Bytes.Bytes
-    , ref : Bytes.Bytes
-    , typed : Maybe { ephemeral : Creds.KeyPair, companion : Bytes.Bytes }
     }
 
 
@@ -222,7 +208,6 @@ new =
                 , syncRequests = []
                 , keyRequests = []
                 , snapshots = False
-                , linking = Nothing
                 , anaOnline = False
                 }
 
@@ -281,19 +266,11 @@ messages jid (Server model) =
     Dict.get jid model.parties |> Maybe.map (.got >> List.reverse) |> Maybe.withDefault []
 
 
-{-| The PBKDF2 rounds a pairing code is stretched with here: WhatsApp's
-131072 take over a second each time.
--}
-rounds : Int
-rounds =
-    2
-
-
 {-| Where the client should connect, trusting this server's root key.
 -}
 config : Server -> Client.Server
 config (Server model) =
-    { url = "wss://whatsapp.test/ws/chat", root = model.root.public, rounds = rounds }
+    { url = "wss://whatsapp.test/ws/chat", root = model.root.public }
 
 
 phoneJid : String
@@ -657,9 +634,6 @@ respond node ((Server model) as server) =
         ( "iq", _, Just "pair-device-sign" ) ->
             -- Linked: the server restarts the stream so the device logs in.
             sendNode (\_ -> { tag = "stream:error", attrs = [ ( "code", "515" ) ], content = BinaryNode.Empty }) server
-
-        ( "iq", Just "md", Just "link_code_companion_reg" ) ->
-            linkCode id node server
 
         ( "presence", _, _ ) ->
             if BinaryNode.attr "type" node == Just "subscribe" && BinaryNode.attr "to" node == Just anaJid then
@@ -1627,7 +1601,7 @@ upload kind content (Server model) =
 {-| Ana sends a file: an image, a document, …, with a caption and a
 thumbnail.
 -}
-contactSendsMedia : { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String } -> Server -> ( Server, List Output )
+contactSendsMedia : { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String, voice : Maybe Message.Voice } -> Server -> ( Server, List Output )
 contactSendsMedia file server =
     let
         cryptoKind =
@@ -1660,7 +1634,8 @@ contactSendsMedia file server =
             , thumbnail = Just (bytes [ 255, 216, 255, 224 ])
             , reference = Just reference
             , timestamp = Just 1765700000
-            , voice = Nothing
+            , voice = file.voice
+            , size = Nothing
             }
         ).bytes
         uploaded
@@ -2323,146 +2298,6 @@ syncRequests (Server model) =
 keyRequests : Server -> List (List String)
 keyRequests (Server model) =
     List.reverse model.keyRequests
-
-
-
--- PAIRING CODE
-
-
-{-| `companion_hello`: the phone behind `jid` shows a prompt; `companion_finish`:
-the phone checks the device's key bundle, and links it if the code typed was
-right.
--}
-linkCode : String -> BinaryNode.Node -> Server -> ( Server, List Output )
-linkCode id node ((Server model) as server) =
-    let
-        reg =
-            BinaryNode.child "link_code_companion_reg" node
-
-        part tag =
-            reg |> Maybe.andThen (BinaryNode.child tag) |> Maybe.andThen dataOf
-
-        reply kind children =
-            sendNode (\_ -> { tag = "iq", attrs = [ ( "from", "s.whatsapp.net" ), ( "type", kind ), ( "id", id ) ], content = nodes children })
-
-        refused =
-            reply "error" [ { tag = "error", attrs = [ ( "code", "401" ), ( "text", "not-authorized" ) ], content = BinaryNode.Empty } ] server
-    in
-    case ( Maybe.andThen (BinaryNode.attr "stage") reg, Maybe.andThen (BinaryNode.attr "jid") reg ) of
-        ( Just "companion_hello", Just jid ) ->
-            case part "link_code_pairing_wrapped_companion_ephemeral_pub" of
-                Just wrapped ->
-                    reply "result"
-                        [ { tag = "link_code_companion_reg", attrs = [], content = nodes [ { tag = "link_code_pairing_ref", attrs = [], content = BinaryNode.Data pairingRef } ] } ]
-                        (Server { model | linking = Just { jid = jid, wrapped = wrapped, ref = pairingRef, typed = Nothing } })
-
-                Nothing ->
-                    refused
-
-        ( Just "companion_finish", _ ) ->
-            case ( model.linking |> Maybe.andThen .typed, Dict.get ownerJid model.parties ) of
-                ( Just typed, Just phone ) ->
-                    case Maybe.map3 (\bundle identity ref -> ( bundle, identity, ref )) (part "link_code_pairing_wrapped_key_bundle") (part "companion_identity_public") (part "link_code_pairing_ref") of
-                        Just ( bundle, identity, ref ) ->
-                            let
-                                shared =
-                                    dh typed.ephemeral.private typed.companion
-
-                                payload =
-                                    Crypto.aesGcmDecrypt
-                                        { key = Crypto.hkdf { salt = slice 0 32 bundle, info = utf8 "link_code_pairing_key_bundle_encryption_key", length = 32 } shared
-                                        , iv = slice 32 12 bundle
-                                        , aad = empty
-                                        }
-                                        (drop 44 bundle)
-                            in
-                            case payload of
-                                Just plain ->
-                                    if same (slice 0 32 plain) identity && same (slice 32 32 plain) phone.creds.identity.public && same ref pairingRef then
-                                        let
-                                            advSecret =
-                                                Crypto.hkdf { salt = empty, info = utf8 "adv_secret", length = 32 } (concat [ shared, dh phone.creds.identity.private identity, slice 64 32 plain ])
-
-                                            ( done, outputs ) =
-                                                reply "result" [] (Server { model | linking = Nothing })
-                                        in
-                                        scanQr { identity = identity, advSecret = advSecret } done
-                                            |> Tuple.mapSecond ((++) outputs)
-
-                                    else
-                                        refused
-
-                                Nothing ->
-                                    -- the code typed on the phone was not the device's
-                                    refused
-
-                        Nothing ->
-                            refused
-
-                _ ->
-                    refused
-
-        _ ->
-            refused
-
-
-{-| The user types a code on the phone: it unwraps the device's pairing key
-with it, and confirms with its own identity and pairing key, wrapped with the
-same code.
--}
-enterCode : String -> Server -> ( Server, List Output )
-enterCode typed ((Server model) as server) =
-    case ( model.linking, Dict.get ownerJid model.parties, Creds.keyPair model.drbg ) of
-        ( Just linking, Just phone, Just ( ephemeral, drbg1 ) ) ->
-            let
-                ( salt, drbg2 ) =
-                    Drbg.bytes 32 drbg1
-
-                ( iv, drbg3 ) =
-                    Drbg.bytes 16 drbg2
-
-                key s =
-                    Crypto.pbkdf2Sha256 { salt = s, iterations = rounds, length = 32 } (utf8 typed)
-
-                companion =
-                    Crypto.aesCtr { key = key (slice 0 32 linking.wrapped), iv = slice 32 16 linking.wrapped } (drop 48 linking.wrapped)
-                        |> Maybe.withDefault empty
-
-                wrapped =
-                    Crypto.aesCtr { key = key salt, iv = iv } ephemeral.public
-                        |> Maybe.map (\body -> concat [ salt, iv, body ])
-                        |> Maybe.withDefault empty
-
-                leaf tag content =
-                    { tag = tag, attrs = [], content = BinaryNode.Data content }
-            in
-            sendNode
-                (\id ->
-                    { tag = "notification"
-                    , attrs = [ ( "from", "s.whatsapp.net" ), ( "type", "link_code_companion_reg" ), ( "id", id ) ]
-                    , content =
-                        nodes
-                            [ { tag = "link_code_companion_reg"
-                              , attrs = []
-                              , content =
-                                    nodes
-                                        [ leaf "link_code_pairing_ref" linking.ref
-                                        , leaf "primary_identity_pub" phone.creds.identity.public
-                                        , leaf "link_code_pairing_wrapped_primary_ephemeral_pub" wrapped
-                                        ]
-                              }
-                            ]
-                    }
-                )
-                (Server { model | drbg = drbg3, linking = Just { linking | typed = Just { ephemeral = ephemeral, companion = companion } } })
-
-        _ ->
-            ( server, [] )
-
-
-pairingRef : Bytes.Bytes
-pairingRef =
-    utf8 "2@pairing-ref"
 
 
 

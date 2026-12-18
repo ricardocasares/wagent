@@ -2,7 +2,7 @@ module WhatsApp.Media exposing
     ( Store, Attachment, Content(..), Upload, Stage(..)
     , empty, load, key, save, attach, attachment, setContent
     , Conn, connQuery, conn, fresh
-    , kindOf, cryptoKind, uploaded
+    , kindOf, cryptoKind, uploaded, eager
     )
 
 {-| Media in chats: what each message's attachment is and whether we have its
@@ -12,7 +12,7 @@ says where and how to upload. A port of robotina's `Media.ts`, as pure steps.
 @docs Store, Attachment, Content, Upload, Stage
 @docs empty, load, key, save, attach, attachment, setContent
 @docs Conn, connQuery, conn, fresh
-@docs kindOf, cryptoKind, uploaded
+@docs kindOf, cryptoKind, uploaded, eager
 
 -}
 
@@ -215,6 +215,14 @@ cryptoKind kind =
             MediaCrypto.Sticker
 
 
+{-| Whether a file is fetched without being asked for: photos, stickers and
+voice messages are, as in WhatsApp.
+-}
+eager : Message.MediaMessage -> Bool
+eager m =
+    m.kind == Message.Image || m.kind == Message.Sticker || m.voice /= Nothing
+
+
 {-| Where the CDN put an upload: `{ "url", "direct_path" }`. A `direct_path`
 that isn't a path is refused; without one, the path comes from the `url`.
 -}
@@ -270,6 +278,7 @@ encodeMedia m =
             ++ optional "thumbnail" bytes m.thumbnail
             ++ optional "timestamp" Encode.int m.timestamp
             ++ optional "voice" (\voice -> Encode.object [ ( "seconds", Encode.int voice.seconds ), ( "waveform", bytes voice.waveform ) ]) m.voice
+            ++ optional "size" (\size -> Encode.object [ ( "width", Encode.int size.width ), ( "height", Encode.int size.height ) ]) m.size
             ++ optional "reference"
                 (\r ->
                     Encode.object
@@ -324,12 +333,15 @@ mediaDecoder =
                 (optional "encSha256" bytes)
                 (optional "length" Decode.int)
     in
-    Decode.map8 Message.MediaMessage
-        (Decode.field "kind" kind)
-        (optional "caption" Decode.string)
-        (optional "mimetype" Decode.string)
-        (optional "name" Decode.string)
-        (optional "thumbnail" bytes)
-        (optional "reference" reference)
-        (optional "timestamp" Decode.int)
-        (optional "voice" (Decode.map2 Message.Voice (Decode.field "seconds" Decode.int) (Decode.field "waveform" bytes)))
+    Decode.map2 (<|)
+        (Decode.map8 Message.MediaMessage
+            (Decode.field "kind" kind)
+            (optional "caption" Decode.string)
+            (optional "mimetype" Decode.string)
+            (optional "name" Decode.string)
+            (optional "thumbnail" bytes)
+            (optional "reference" reference)
+            (optional "timestamp" Decode.int)
+            (optional "voice" (Decode.map2 Message.Voice (Decode.field "seconds" Decode.int) (Decode.field "waveform" bytes)))
+        )
+        (optional "size" (Decode.map2 (\width height -> { width = width, height = height }) (Decode.field "width" Decode.int) (Decode.field "height" Decode.int)))

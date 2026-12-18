@@ -67,7 +67,7 @@ These override everything else in this file:
 - JS resources (e.g. a `WebSocket`) live in Elm as an opaque `Json.Decode.Value`: TS passes the instance in its `…Ok` reply and Elm hands it back with each request; TS keeps no module-level state and checks it with `instanceof`.
 - A request from Elm always gets a reply: a `<Action>Ok` or `<Action>Err { key, error }`.
 - The `toElm` subscription splits decoding: `GotToElm ToElm` for valid messages, `GotBadMessage Json.Decode.Error` otherwise.
-- Never ignore errors from TS: `…Err` replies and undecodable messages become an `Error` (`ReadFailed`, `WriteFailed`, `BadMessage`) in `App.error`, shown in a dismissible banner.
+- Never ignore errors from TS: `…Err` replies and undecodable messages become an `Error` (`ReadFailed`, `WriteFailed`, `BadMessage`) in `App.error`, which `Main.update` hands to the toaster (`UI.Toast`, `App.toaster`): an error toast that stays until closed. The toaster's commands go out as `Toasting`.
 - localStorage: `ReadLocalStorage { key }` replies `LocalStorageReadOk { key, value }` / `LocalStorageReadErr`; `WriteLocalStorage { key, value }` (a `null` value deletes the key) replies `LocalStorageWriteOk { key }` / `LocalStorageWriteErr`.
 
 ## App
@@ -79,6 +79,8 @@ These override everything else in this file:
   - Elm sets `.dark` on its root element; `@custom-variant dark` in `src/main.css` makes Tailwind's `dark:` follow it.
 - Tailwind scans `.elm` files via `@source` in `src/main.css`.
 - UI: elmcn components in `src/UI/`, as installed (`bunx --bun shadcn@latest add ricardocasares/elmcn/<name>`): restyle at the call site with `class "…!"`, don't edit them. Full-height panes, 13px text, rows under 50px. Colors are tokens in `src/main.css` (`bg-wallpaper`, `bg-bubble`, `bg-bubble-own`, `text-tick` are the app's own), not hex values.
+- The menu at the foot of the rail (`Main.viewMenu`) has the account's status, the theme, the about page and "Logout" (shown when WhatsApp is linked or ChatGPT is signed in). Logging out asks first (`UI.AlertDialog`, open while `App.leaving`), then does both: `Client.unlink` tells the server (`remove-companion-device`, only when logged in), deletes everything stored and leaves a device with fresh keys to link; the Codex session and the assistant's conversation go too, and what a turn or sign-in under way still answers is ignored.
+- Loading shows skeletons (`UI.Skeleton`) the size of what they wait for, and status floats over the page (`viewConnection`): nothing moves when content arrives.
 - Names come from `src/WhatsApp/Name.elm`, never straight from a JID: the contact's name, else their push name, else their number. The same person has a LID and a phone number, so look people up with `Sync.called`, `Sync.contact` and `Sync.person`, not `Dict.get jid`. `Sync.names` keeps push names and the names history gives groups; `Client.lookUpAll` asks for missing group subjects on login. Mentions and notices are named when shown (`Name.mentions`, `Name.notice`).
 - Times show in the reader's zone through `src/When.elm`; its `Clock` comes from the `now` and `zone` flags and ticks every minute.
 
@@ -99,3 +101,4 @@ These override everything else in this file:
 
 ## Learnings
 When the user corrects your approach, add a concrete one-line rule here ("Always use X for Y"). Tighten an existing line instead of adding a near-duplicate, and delete rules that no longer prevent a mistake.
+- Drive a DOM element from Elm when its properties and events can do it, not through a port: a voice message plays by drawing its `<audio autoplay>` (pausing removes it) and setting `currentTime` and `playbackRate` as properties.

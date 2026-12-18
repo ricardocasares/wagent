@@ -92,7 +92,7 @@ assistant =
     [ Test.test "the page looks for a ChatGPT session, once" <|
         \() ->
             signedOut
-                |> ProgramTest.clickLink "About" "#/about"
+                |> ProgramTest.clickButton "About"
                 |> ProgramTest.clickLink "Assistant" "#/chat"
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm"
                     (message "ReadLocalStorage" (Json.Decode.field "key" Json.Decode.string))
@@ -118,6 +118,20 @@ assistant =
                     (message "WriteLocalStorage" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "value" Json.Decode.string)))
                     (List.filterMap identity >> Expect.equal [ ( "wagent.codex", Token.session 1893456000 ) ])
                 |> ProgramTest.expectViewHas [ Selector.text "Ask about your WhatsApp" ]
+    , Test.test "logging out signs out of ChatGPT, and forgets the session and the conversation" <|
+        \() ->
+            prompted
+                |> ProgramTest.clickButton "Logout"
+                |> ProgramTest.clickButton "Log out and delete"
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "WriteLocalStorage" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "value" (Json.Decode.nullable Json.Decode.string))))
+                    (List.filterMap identity >> Expect.equal [ ( "wagent.codex", Nothing ) ])
+                |> ProgramTest.ensureViewHasNot [ Selector.text "Hi" ]
+                |> ProgramTest.expectViewHas [ Selector.text "Sign in with ChatGPT" ]
+    , Test.test "signed out of everything, there is nothing to log out of" <|
+        \() ->
+            signedOut
+                |> ProgramTest.expectViewHasNot [ Selector.text "Logout" ]
     , Test.test "the code can be copied" <|
         \() ->
             signedOut
@@ -535,6 +549,9 @@ simulateEffects effect =
             SimulatedEffect.Cmd.none
 
         Main.Focus _ ->
+            SimulatedEffect.Cmd.none
+
+        Main.Toasting _ ->
             SimulatedEffect.Cmd.none
 
         Main.Delay ms msg ->

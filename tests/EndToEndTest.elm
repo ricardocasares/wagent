@@ -262,16 +262,51 @@ suite =
         , Test.test "an image from a contact is downloaded and shown" <|
             \() ->
                 linked
-                    |> contactSendsMedia { kind = Message.Image, content = picture, mimetype = "image/png", caption = Just "a cat", name = Nothing }
+                    |> contactSendsMedia { kind = Message.Image, content = picture, mimetype = "image/png", caption = Just "a cat", name = Nothing, voice = Nothing }
                     |> openChat "Ana"
                     |> Expect.all
                         [ expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.src ("data:image/png;base64," ++ Base64.fromBytes picture)) ]
                         , expectView [ Selector.text "a cat" ]
                         ]
+        , Test.test "a photo stored earlier is downloaded again when its chat opens" <|
+            \() ->
+                linked
+                    |> contactSendsMedia { kind = Message.Image, content = picture, mimetype = "image/png", caption = Nothing, name = Nothing, voice = Nothing }
+                    |> reload
+                    |> openChat "Ana"
+                    |> expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.src ("data:image/png;base64," ++ Base64.fromBytes picture)) ]
+        , Test.test "a photo opens to fill the page, and closes" <|
+            \() ->
+                linked
+                    |> contactSendsMedia { kind = Message.Image, content = picture, mimetype = "image/png", caption = Just "a cat", name = Nothing, voice = Nothing }
+                    |> openChat "Ana"
+                    |> clickButton "Open photo"
+                    |> Expect.all
+                        [ expectView
+                            [ Selector.attribute (Html.Attributes.attribute "role" "dialog")
+                            , Selector.containing [ Selector.tag "img", Selector.attribute (Html.Attributes.src ("data:image/png;base64," ++ Base64.fromBytes picture)) ]
+                            , Selector.containing [ Selector.tag "a", Selector.attribute (Html.Attributes.download "photo") ]
+                            ]
+                        , clickButton "Close photo" >> (\run -> ProgramTest.expectViewHasNot [ Selector.attribute (Html.Attributes.attribute "role" "dialog") ] run.test)
+                        ]
+        , Test.test "a voice message is downloaded, and plays and pauses" <|
+            \() ->
+                linked
+                    |> contactSendsMedia { kind = Message.Audio, content = picture, mimetype = "audio/ogg", caption = Nothing, name = Nothing, voice = Just { seconds = 69, waveform = Hex.toBytes "0a32645a" } }
+                    |> openChat "Ana"
+                    |> Expect.all
+                        [ expectView [ Selector.text "1:09" ]
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.tag "audio" ] run.test
+                        , clickButton "Play voice message"
+                            >> expectView [ Selector.tag "audio", Selector.attribute (Html.Attributes.src ("data:audio/ogg;base64," ++ Base64.fromBytes picture)), Selector.attribute (Html.Attributes.autoplay True) ]
+                        , clickButton "Play voice message"
+                            >> clickButton "Pause voice message"
+                            >> (\run -> ProgramTest.expectViewHasNot [ Selector.tag "audio" ] run.test)
+                        ]
         , Test.test "a document shows its thumbnail, and downloads on demand" <|
             \() ->
                 linked
-                    |> contactSendsMedia { kind = Message.Document, content = picture, mimetype = "application/pdf", caption = Nothing, name = Just "report.pdf" }
+                    |> contactSendsMedia { kind = Message.Document, content = picture, mimetype = "application/pdf", caption = Nothing, name = Just "report.pdf", voice = Nothing }
                     |> openChat "Ana"
                     |> Expect.all
                         [ expectView [ Selector.tag "img", Selector.attribute (Html.Attributes.alt "Thumbnail") ]
@@ -281,7 +316,7 @@ suite =
         , Test.test "a received file whose blob is gone can't be had" <|
             \() ->
                 linked
-                    |> contactSendsMedia { kind = Message.Document, content = picture, mimetype = "application/pdf", caption = Nothing, name = Just "report.pdf" }
+                    |> contactSendsMedia { kind = Message.Document, content = picture, mimetype = "application/pdf", caption = Nothing, name = Just "report.pdf", voice = Nothing }
                     |> openChat "Ana"
                     |> withServer FakeWhatsApp.forgetMedia
                     |> clickButton "Download"
@@ -365,44 +400,6 @@ suite =
                     , \() -> older |> reload |> reload |> Expect.all [ group "Family 2.0", metadataQueries >> Expect.equal [ "@g.us" ] ]
                     ]
                     ()
-        , Test.test "links with a pairing code typed on the phone instead of a QR" <|
-            \() ->
-                fresh
-                    |> requestCode "+1 (555) 123-4567"
-                    |> Expect.all
-                        [ \run -> expectView [ Selector.text (codeShown run) ] run
-                        , expectView [ Selector.text "Link with phone number instead" ]
-                        , \run -> ProgramTest.expectViewHasNot [ Selector.id "qr" ] run.test
-                        , \run -> companionReg run |> Expect.equal [ ( "companion_hello", "15551234567@s.whatsapp.net" ) ]
-                        ]
-        , Test.test "the phone confirming the code links the device, logs in and uploads pre-keys" <|
-            \() ->
-                fresh
-                    |> requestCode "+1 (555) 123-4567"
-                    |> typeCode
-                    |> Expect.all
-                        [ expectView [ Selector.text "Online as +15551234567" ]
-                        , \run -> FakeWhatsApp.preKeys run.world.server |> Expect.equal 812
-                        , \run -> companionReg run |> Expect.equal [ ( "companion_hello", "15551234567@s.whatsapp.net" ), ( "companion_finish", "15551234567@s.whatsapp.net" ) ]
-                        , \run -> sentTags run |> List.member "pair-device-sign" |> Expect.equal True
-                        , \run -> storedDevice run |> Maybe.map (\d -> ( isPaired d, (Device.creds d).code )) |> Expect.equal (Just ( True, Nothing ))
-                        ]
-        , Test.test "a wrong code typed on the phone does not link" <|
-            \() ->
-                fresh
-                    |> requestCode "15551234567"
-                    |> enterCode "AAAAAAAA"
-                    |> Expect.all
-                        [ expectView [ Selector.text "Linking failed: the phone did not accept the pairing code" ]
-                        , \run -> storedDevice run |> Maybe.map isPaired |> Expect.equal (Just False)
-                        ]
-        , Test.test "the pairing code expires with the server's refs" <|
-            \() ->
-                fresh
-                    |> requestCode "15551234567"
-                    |> elapse Client.RotateQr
-                    |> elapse Client.RotateQr
-                    |> expectView [ Selector.text "The pairing code expired." ]
         , Test.test "opening a chat subscribes to the contact's presence and shows when they were last seen" <|
             \() ->
                 linked
@@ -456,28 +453,36 @@ suite =
                         [ \run -> chatstates run |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ), ( FakeWhatsApp.anaJid, "paused" ) ]
                         , \run -> wait 5000 run |> chatstates |> Expect.equal [ ( FakeWhatsApp.anaJid, "composing" ), ( FakeWhatsApp.anaJid, "paused" ) ]
                         ]
-        , Test.test "setting our push name announces us as available under it" <|
+        , Test.test "logging out asks first, and cancelling keeps everything" <|
             \() ->
                 linked
-                    |> setName "Rick"
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi Ana"
+                    |> clickButton "Logout"
+                    |> clickButton "Stay logged in"
                     |> Expect.all
-                        [ expectView [ Selector.text "Online as Rick" ]
-                        , \run -> presences run |> Expect.equal [ [ ( "name", "Rick" ), ( "type", "available" ) ] ]
-                        , \run -> storedDevice run |> Maybe.andThen accountName |> Expect.equal (Just "Rick")
+                        [ expectView [ Selector.text "Online as +15551234567" ]
+                        , \run -> storedDevice run |> Maybe.map isPaired |> Expect.equal (Just True)
+                        , \run -> unlinks run |> Expect.equal []
                         ]
-        , Test.test "with a push name, logging in announces us, and leaving the page says we are away" <|
+        , Test.test "logging out takes the device off the account and deletes all it stored" <|
             \() ->
                 linked
-                    |> setName "Rick"
-                    |> reload
-                    |> visibility Browser.Events.Hidden
+                    |> startChat FakeWhatsApp.anaJid
+                    |> say "hi Ana"
+                    |> clickButton "Logout"
+                    |> clickButton "Log out and delete"
                     |> Expect.all
-                        [ expectView [ Selector.text "Online as Rick" ]
-                        , \run -> presences run |> Expect.equal [ [ ( "name", "Rick" ), ( "type", "available" ) ], [ ( "name", "Rick" ), ( "type", "available" ) ], [ ( "name", "Rick" ), ( "type", "unavailable" ) ] ]
+                        [ expectView [ Selector.text "Link a device" ]
+                        , \run -> ProgramTest.expectViewHasNot [ Selector.text "hi Ana" ] run.test
+                        , \run -> unlinks run |> List.map (List.filter (Tuple.first >> (==) "reason")) |> Expect.equal [ [ ( "reason", "user_initiated" ) ] ]
+                        , \run -> Dict.keys run.world.db |> Expect.equal [ "device" ]
+                        , \run -> storedDevice run |> Maybe.map isPaired |> Expect.equal (Just False)
+                        , \run -> reload run |> expectView [ Selector.text "Link a device" ]
                         ]
         , Test.test "a server whose certificates don't lead to the root key is refused" <|
             \() ->
-                start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot, rounds = 2 }
+                start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot }
                     |> clickButton "Link WhatsApp"
                     |> expectView [ Selector.text "The secure handshake failed." ]
         , chatting
@@ -1100,9 +1105,9 @@ anaGot run =
             )
 
 
-attached : Message.Kind -> { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String }
+attached : Message.Kind -> { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String, voice : Maybe Message.Voice }
 attached kind =
-    { kind = kind, content = picture, mimetype = "application/octet-stream", caption = Nothing, name = Nothing }
+    { kind = kind, content = picture, mimetype = "application/octet-stream", caption = Nothing, name = Nothing, voice = Nothing }
 
 
 {-| Ana sent a file, and the model found it and opens it.
@@ -2414,6 +2419,9 @@ simulateEffects effect =
         Main.Focus _ ->
             SimulatedEffect.Cmd.none
 
+        Main.Toasting _ ->
+            SimulatedEffect.Cmd.none
+
         Main.Delay ms msg ->
             SimulatedEffect.Process.sleep ms |> SimulatedEffect.Task.perform (\_ -> msg)
 
@@ -2730,7 +2738,7 @@ fromServer act run =
         |> pump
 
 
-contactSendsMedia : { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String } -> Run -> Run
+contactSendsMedia : { kind : Message.Kind, content : Bytes.Bytes, mimetype : String, caption : Maybe String, name : Maybe String, voice : Maybe Message.Voice } -> Run -> Run
 contactSendsMedia file =
     fromServer (FakeWhatsApp.contactSendsMedia file)
 
@@ -2866,56 +2874,6 @@ searchFor text run =
     pump { run | test = ProgramTest.fillIn "search" "Search or start a chat" text run.test }
 
 
-requestCode : String -> Run -> Run
-requestCode phone run =
-    pump
-        { run
-            | test =
-                run.test
-                    |> ProgramTest.fillIn "phone" "Your phone number" phone
-                    |> ProgramTest.clickButton "Link with phone number"
-        }
-
-
-{-| The code the device asked the phone for, as it keeps it.
--}
-pairingCode : Run -> Maybe String
-pairingCode run =
-    storedDevice run |> Maybe.andThen (\device -> (Device.creds device).code) |> Maybe.map .text
-
-
-{-| The code as the page shows it: `ABCD-EFGH`.
--}
-codeShown : Run -> String
-codeShown run =
-    pairingCode run |> Maybe.map (\code -> String.left 4 code ++ "-" ++ String.dropLeft 4 code) |> Maybe.withDefault "no code"
-
-
-{-| The user reads the code off the page and types it on the phone.
--}
-typeCode : Run -> Run
-typeCode run =
-    case pairingCode run of
-        Just code ->
-            enterCode code run
-
-        Nothing ->
-            { run | test = ProgramTest.fail "typeCode" "no pairing code stored" run.test }
-
-
-enterCode : String -> Run -> Run
-enterCode code run =
-    let
-        world =
-            run.world
-
-        ( server, outputs ) =
-            FakeWhatsApp.enterCode code world.server
-    in
-    deliver outputs { run | world = { world | server = server } }
-        |> pump
-
-
 contactOnline : Bool -> Run -> Run
 contactOnline online run =
     let
@@ -2952,29 +2910,9 @@ wait ms run =
     pump { run | test = ProgramTest.advanceTime ms run.test }
 
 
-setName : String -> Run -> Run
-setName name run =
-    pump
-        { run
-            | test =
-                run.test
-                    |> ProgramTest.fillIn "name" "Your name" name
-                    |> ProgramTest.clickButton "Set name"
-        }
-
-
 visibility : Browser.Events.Visibility -> Run -> Run
 visibility which run =
     pump { run | test = ProgramTest.update (Main.VisibilityChanged which) run.test }
-
-
-{-| The stage and phone JID of every `link_code_companion_reg` the server got.
--}
-companionReg : Run -> List ( String, String )
-companionReg run =
-    FakeWhatsApp.received run.world.server
-        |> List.filterMap (BinaryNode.child "link_code_companion_reg")
-        |> List.map (\reg -> ( BinaryNode.attr "stage" reg |> Maybe.withDefault "", BinaryNode.attr "jid" reg |> Maybe.withDefault "" ))
 
 
 {-| The attributes of every `<presence>` the server got.
@@ -3005,14 +2943,13 @@ chatstates run =
             )
 
 
-accountName : Device.Device -> Maybe String
-accountName device =
-    case device of
-        Device.Paired _ account ->
-            account.name
-
-        Device.Unpaired _ ->
-            Nothing
+{-| The attributes of every `remove-companion-device` the server got.
+-}
+unlinks : Run -> List (List ( String, String ))
+unlinks run =
+    FakeWhatsApp.received run.world.server
+        |> List.concatMap (BinaryNode.children "remove-companion-device")
+        |> List.map .attrs
 
 
 {-| The `class` and `error` of every ack the server got, but for the

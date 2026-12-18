@@ -77,6 +77,7 @@ suite =
                                 , length = Just 100100
                                 , timestamp = Just 1700000000
                                 , name = Nothing
+                                , size = Just { width = 800, height = 600 }
                                 }
                             )
                         )
@@ -103,6 +104,7 @@ suite =
                     , reference = Just { key = Hex.toBytes "0102", path = Just "/v/x?y=1", url = Just "https://mmg.whatsapp.net/v/x?y=1", sha256 = Just (Hex.toBytes "03"), encSha256 = Just (Hex.toBytes "04"), length = Just 5000000000 }
                     , timestamp = Just 1765700000
                     , voice = Nothing
+                    , size = Nothing
                     }
                     |> .bytes
                     |> Message.decode
@@ -120,6 +122,7 @@ suite =
                                 , length = Just 5000000000
                                 , timestamp = Just 1765700000
                                 , name = Just "notes.txt"
+                                , size = Nothing
                                 }
                             )
                         )
@@ -299,7 +302,7 @@ content =
                     |> Expect.equal (Just { id = "3EB0Q", participant = Just "1@s.whatsapp.net", message = Just (Message.Text "quoted") })
         , Test.test "a media message goes in a media stanza naming its mediatype" <|
             \() ->
-                Message.media { kind = Message.Sticker, caption = Nothing, mimetype = Just "image/webp", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Nothing }
+                Message.media { kind = Message.Sticker, caption = Nothing, mimetype = Just "image/webp", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Nothing, size = Nothing }
                     |> (\e -> ( e.attrs, e.enc ))
                     |> Expect.equal ( [ ( "type", "media" ) ], [ ( "mediatype", "sticker" ) ] )
         , Test.test "a poll encodes as Baileys', with one answer to pick or several" <|
@@ -335,7 +338,7 @@ content =
             \() ->
                 let
                     encoded =
-                        Message.media { kind = Message.Audio, caption = Nothing, mimetype = Just "audio/ogg; codecs=opus", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Just { seconds = 9, waveform = Hex.toBytes "00326400" } }
+                        Message.media { kind = Message.Audio, caption = Nothing, mimetype = Just "audio/ogg; codecs=opus", name = Nothing, thumbnail = Nothing, reference = Nothing, timestamp = Nothing, voice = Just { seconds = 9, waveform = Hex.toBytes "00326400" }, size = Nothing }
                 in
                 ( encoded.enc, Hex.fromBytes encoded.bytes )
                     |> Expect.equal
@@ -431,7 +434,7 @@ summary body =
 
 {-| A media body with its bytes as hex, to compare.
 -}
-located : Message.Body -> Maybe { kind : String, caption : Maybe String, thumbnail : Maybe String, key : String, sha256 : Maybe String, path : Maybe String, url : Maybe String, length : Maybe Int, timestamp : Maybe Int, name : Maybe String }
+located : Message.Body -> Maybe { kind : String, caption : Maybe String, thumbnail : Maybe String, key : String, sha256 : Maybe String, path : Maybe String, url : Maybe String, length : Maybe Int, timestamp : Maybe Int, name : Maybe String, size : Maybe { width : Int, height : Int } }
 located body =
     case body of
         Message.Media m ->
@@ -448,6 +451,7 @@ located body =
                         , length = r.length
                         , timestamp = m.timestamp
                         , name = m.name
+                        , size = m.size
                         }
                     )
 

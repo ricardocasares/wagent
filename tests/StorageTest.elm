@@ -4,13 +4,11 @@ module StorageTest exposing (suite)
 -}
 
 import Bytes.Encode
-import Curve25519
 import Dict
 import Drbg
 import Expect
 import Hex
 import Json.Decode
-import Json.Encode
 import Test
 import WhatsApp.Chat as Chat
 import WhatsApp.Creds as Creds
@@ -32,30 +30,6 @@ suite =
                     |> roundTrip
                     |> Result.map summary
                     |> Expect.equal (Ok (summary (Device.Paired creds account)))
-        , Test.test "an unpaired device waiting for a pairing code round-trips with it" <|
-            \() ->
-                Device.Unpaired { creds | code = Just { text = "1MN5YX5S", jid = "15551234567@s.whatsapp.net" } }
-                    |> roundTrip
-                    |> Result.map summary
-                    |> Expect.equal (Ok (summary (Device.Unpaired { creds | code = Just { text = "1MN5YX5S", jid = "15551234567@s.whatsapp.net" } })))
-        , Test.test "a device stored before pairing codes still loads, with a pairing key derived from its noise key" <|
-            \() ->
-                let
-                    old =
-                        Device.Paired creds account |> Device.encode |> withoutPairing
-
-                    pairing value =
-                        Json.Decode.decodeValue Device.decoder value
-                            |> Result.map (Device.creds >> .pairing)
-                            |> Result.map (\k -> ( Hex.fromBytes k.public, Curve25519.publicKey k.private |> Maybe.map Hex.fromBytes ))
-                in
-                Expect.all
-                    [ \_ -> Json.Decode.decodeValue Device.decoder old |> Result.map (summary >> List.take 15) |> Expect.equal (Ok (List.take 15 (summary (Device.Paired creds account))))
-                    , \_ -> pairing old |> Result.map (\( public, derived ) -> Just public == derived) |> Expect.equal (Ok True)
-                    , \_ -> pairing old |> Expect.equal (pairing (withoutPairing (Device.encode (Device.Paired creds account))))
-                    , \_ -> pairing old |> Result.map Tuple.first |> Expect.notEqual (Ok (Hex.fromBytes creds.pairing.public))
-                    ]
-                    ()
         , Test.test "a chat entry round-trips" <|
             \() ->
                 Json.Decode.decodeValue Chat.decoder (Chat.encode entry)
@@ -187,9 +161,6 @@ summary device =
             , String.fromInt c.registrationId
             , Hex.fromBytes c.advSecret
             , String.fromInt c.nextPreKeyId
-            , Hex.fromBytes c.pairing.public
-            , Hex.fromBytes c.pairing.private
-            , c.code |> Maybe.map (\code -> code.text ++ " " ++ code.jid) |> Maybe.withDefault "-"
             ]
     in
     case device of
@@ -208,36 +179,6 @@ summary device =
                 :: Hex.fromBytes a.deviceSignature
                 :: String.fromInt a.keyIndex
                 :: keys
-
-
-{-| A stored device as an older version wrote it: no pairing key pair.
--}
-withoutPairing : Json.Encode.Value -> Json.Encode.Value
-withoutPairing value =
-    let
-        object =
-            Json.Decode.keyValuePairs Json.Decode.value
-    in
-    case Json.Decode.decodeValue object value of
-        Ok fields ->
-            Json.Encode.object
-                (List.map
-                    (\( name, field ) ->
-                        if name == "creds" then
-                            ( name
-                            , Json.Decode.decodeValue object field
-                                |> Result.map (List.filter (\( key, _ ) -> key /= "pairing") >> Json.Encode.object)
-                                |> Result.withDefault field
-                            )
-
-                        else
-                            ( name, field )
-                    )
-                    (List.reverse fields)
-                )
-
-        Err _ ->
-            value
 
 
 creds : Creds.Creds

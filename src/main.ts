@@ -1,3 +1,4 @@
+import "./UI/elmcn-dialog";
 import { Elm } from "./Main.elm";
 import type { JsonValue } from "./Main.elm";
 

@@ -13,9 +13,6 @@ linked, or linked to an account.
 
 import Base64
 import Bytes
-import Bytes.Encode
-import Crypto
-import Curve25519
 import Json.Decode as Decode
 import Json.Encode as Encode
 import WhatsApp.Creds as Creds
@@ -84,33 +81,24 @@ decoder =
 encodeCreds : Creds.Creds -> Encode.Value
 encodeCreds c =
     Encode.object
-        ([ ( "noise", encodeKeyPair c.noise )
-         , ( "identity", encodeKeyPair c.identity )
-         , ( "signedPreKey"
-           , Encode.object
+        [ ( "noise", encodeKeyPair c.noise )
+        , ( "identity", encodeKeyPair c.identity )
+        , ( "signedPreKey"
+          , Encode.object
                 [ ( "id", Encode.int c.signedPreKey.id )
                 , ( "keys", encodeKeyPair c.signedPreKey.keys )
                 , ( "signature", bytes c.signedPreKey.signature )
                 ]
-           )
-         , ( "registrationId", Encode.int c.registrationId )
-         , ( "advSecret", bytes c.advSecret )
-         , ( "nextPreKeyId", Encode.int c.nextPreKeyId )
-         , ( "pairing", encodeKeyPair c.pairing )
-         ]
-            ++ (case c.code of
-                    Just code ->
-                        [ ( "code", Encode.object [ ( "text", Encode.string code.text ), ( "jid", Encode.string code.jid ) ] ) ]
-
-                    Nothing ->
-                        []
-               )
-        )
+          )
+        , ( "registrationId", Encode.int c.registrationId )
+        , ( "advSecret", bytes c.advSecret )
+        , ( "nextPreKeyId", Encode.int c.nextPreKeyId )
+        ]
 
 
 credsDecoder : Decode.Decoder Creds.Creds
 credsDecoder =
-    Decode.map8 Creds.Creds
+    Decode.map6 Creds.Creds
         (Decode.field "noise" keyPairDecoder)
         (Decode.field "identity" keyPairDecoder)
         (Decode.field "signedPreKey"
@@ -123,32 +111,6 @@ credsDecoder =
         (Decode.field "registrationId" Decode.int)
         (Decode.field "advSecret" bytesDecoder)
         (Decode.field "nextPreKeyId" Decode.int)
-        pairingDecoder
-        (Decode.maybe (Decode.field "code" (Decode.map2 Creds.Code (Decode.field "text" Decode.string) (Decode.field "jid" Decode.string))))
-
-
-{-| Devices stored before linking by pairing code have no pairing key pair:
-they get one derived from their noise key.
--}
-pairingDecoder : Decode.Decoder Creds.KeyPair
-pairingDecoder =
-    Decode.oneOf
-        [ Decode.field "pairing" keyPairDecoder
-        , Decode.field "noise" keyPairDecoder
-            |> Decode.andThen
-                (\noise ->
-                    let
-                        private =
-                            Crypto.hkdf { salt = Bytes.Encode.encode (Bytes.Encode.sequence []), info = Bytes.Encode.encode (Bytes.Encode.string "wagent pairing key"), length = 32 } noise.private
-                    in
-                    case Curve25519.publicKey private of
-                        Just public ->
-                            Decode.succeed { public = public, private = private }
-
-                        Nothing ->
-                            Decode.fail "cannot derive a pairing key"
-                )
-        ]
 
 
 encodeAccount : Account -> Encode.Value

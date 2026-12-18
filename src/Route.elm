@@ -1,4 +1,4 @@
-module Route exposing (Route(..), fromUrl, href)
+module Route exposing (Route(..), fromUrl, href, toPath)
 
 import Html exposing (Attribute)
 import Html.Attributes
