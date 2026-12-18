@@ -1357,12 +1357,18 @@ callsAll id made =
     replies id
         (List.indexedMap
             (\index ( name, arguments ) ->
-                ( "PromptCall"
-                , ( "call"
-                  , Json.Encode.object
-                        [ ( "id", Json.Encode.string ("call_" ++ id ++ "_" ++ String.fromInt index) )
-                        , ( "name", Json.Encode.string name )
-                        , ( "arguments", Json.Decode.decodeString Json.Decode.value arguments |> Result.withDefault Json.Encode.null )
+                ( "PromptChunk"
+                , ( "text"
+                  , sse
+                        [ ( "type", Json.Encode.string "response.output_item.done" )
+                        , ( "item"
+                          , Json.Encode.object
+                                [ ( "type", Json.Encode.string "function_call" )
+                                , ( "call_id", Json.Encode.string ("call_" ++ id ++ "_" ++ String.fromInt index) )
+                                , ( "name", Json.Encode.string name )
+                                , ( "arguments", Json.Encode.string arguments )
+                                ]
+                          )
                         ]
                   )
                 )
@@ -1373,7 +1379,14 @@ callsAll id made =
 
 answers : String -> String -> Run -> Run
 answers id text =
-    replies id [ ( "PromptText", ( "text", Json.Encode.string text ) ) ]
+    replies id [ ( "PromptChunk", ( "text", sse [ ( "type", Json.Encode.string "response.output_text.delta" ), ( "delta", Json.Encode.string text ) ] ) ) ]
+
+
+{-| A server-sent event of the model's stream.
+-}
+sse : List ( String, Json.Encode.Value ) -> Json.Encode.Value
+sse fields =
+    Json.Encode.string ("data: " ++ Json.Encode.encode 0 (Json.Encode.object fields) ++ "\n\n")
 
 
 replies : String -> List ( String, ( String, Json.Encode.Value ) ) -> Run -> Run

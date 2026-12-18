@@ -115,7 +115,8 @@ type alias Edges =
 for the next prompt; `files` are those that went with earlier ones, each `at`
 its prompt's place in the history, and the model knows them by their number in
 this list. `sent` counts the requests sent, to give each reply its own id.
-`voice` is the conversation aloud, when the user turned it on.
+`voice` is the dictation, when the user turned it on, and `heard` counts the
+times it heard more, to tell when the user paused.
 -}
 type alias Assistant =
     { model : Readiness
@@ -126,35 +127,34 @@ type alias Assistant =
     , sent : Int
     , turn : Turn
     , voice : Voice
+    , heard : Int
     }
 
 
-{-| Talking with the assistant, in a loop until the user ends it: the
-microphone opens (TS hands over its `MediaRecorder`), what the user says until
-they pause is decoded to WAV and sent as their message, and the answer with
-that id is read aloud while the microphone stays closed, so the assistant
-doesn't hear itself.
+{-| Talking to the assistant, in a loop until the user ends it: the microphone
+opens (TS hands over its `SpeechRecognition`), what the user says is written
+in the prompt as they say it and sent once they pause, and the microphone
+opens again when the turn is over.
 -}
 type Voice
     = Muted
     | Tuning
     | Listening Json.Decode.Value
-    | Hearing
     | Thinking
-    | Speaking String
 
 
 {-| Whether there is a ChatGPT session to ask the model with: the app looks
 in local storage when the page first opens. Signing in asks OpenAI for a code,
 then whether the user entered it, as many times as fit in the 15 minutes it
-lasts (`polls`), then trades what it got for the session.
+lasts (`polls`), then trades what it got for the session. `copied` once the
+code is in the clipboard.
 -}
 type Readiness
     = Unchecked
     | Checking
     | SignedOut
     | Requesting
-    | Linking { code : Codex.Code, polls : Int }
+    | Linking { code : Codex.Code, polls : Int, copied : Bool }
     | Exchanging
     | SignedIn Codex.Session
 
@@ -178,11 +178,13 @@ type Turn
     | Creating { group : Tools.NewGroup, rest : List LanguageModel.Call }
 
 
-{-| A reply on its way: `partial` is what arrived so far.
+{-| A reply on its way: `partial` is what arrived so far, and `rest` the end
+of the stream that isn't a whole event yet.
 -}
 type alias Arrival =
     { id : String
     , controller : Json.Decode.Value
+    , rest : String
     , partial : LanguageModel.Answer
     }
 
@@ -241,6 +243,7 @@ type Error
     | PromptFailed String
     | AbortFailed String
     | VoiceFailed String
+    | CopyFailed String
 
 
 {-| The real navigation key stays out of the model, so `init` and `update` can
@@ -506,6 +509,7 @@ initApp server flags url =
         , sent = 0
         , turn = Idle
         , voice = Muted
+        , heard = 0
         }
     }
 
@@ -556,6 +560,7 @@ type Msg
     | StoppedTyping Int
     | VisibilityChanged Browser.Events.Visibility
     | ClickedSignIn
+    | ClickedCopyCode
     | GotCode (Result String Codex.Code)
     | TimeToPoll
     | Polled (Result String (Maybe Codex.Grant))
@@ -569,6 +574,7 @@ type Msg
     | SentPrompt
     | ClickedStop
     | ClickedVoice
+    | Paused Int -- nothing more heard since the time with this count
     | ApprovedMessage
     | DeclinedMessage
     | ClickedNewChat
@@ -608,9 +614,28 @@ updateApp msg app =
             ( modelled Requesting app, post GotCode Codex.askCode )
 
         GotCode (Ok code) ->
-            ( modelled (Linking { code = code, polls = ceiling (15 * 60 / code.interval) }) app
+            ( modelled (Linking { code = code, polls = ceiling (15 * 60 / code.interval), copied = False }) app
             , Delay (code.interval * 1000) TimeToPoll
             )
+
+        ClickedCopyCode ->
+            case app.assistant.model of
+                Linking linking ->
+                    ( app, SendToJs (InteropDefinitions.Copy { text = linking.code.user }) )
+
+                _ ->
+                    ( app, NoEffect )
+
+        GotToElm InteropDefinitions.CopyOk ->
+            case app.assistant.model of
+                Linking linking ->
+                    ( modelled (Linking { linking | copied = True }) app, NoEffect )
+
+                _ ->
+                    ( app, NoEffect )
+
+        GotToElm (InteropDefinitions.CopyErr { error }) ->
+            ( { app | error = Just (CopyFailed error) }, NoEffect )
 
         TimeToPoll ->
             case app.assistant.model of
@@ -667,16 +692,44 @@ updateApp msg app =
 
         GotToElm (InteropDefinitions.PromptStarted { id, controller }) ->
             if app.assistant.turn == Starting id then
-                ( turned (Arriving { id = id, controller = controller, partial = LanguageModel.nothing }) app, MeasureTranscript )
+                ( turned (Arriving { id = id, controller = controller, rest = "", partial = LanguageModel.nothing }) app, MeasureTranscript )
 
             else
                 ( app, NoEffect )
 
-        GotToElm (InteropDefinitions.PromptText { id, text }) ->
-            app |> streamed id (\({ partial } as arrival) -> ( turned (Arriving { arrival | partial = { partial | content = partial.content ++ text } }) app, NoEffect ))
+        GotToElm (InteropDefinitions.PromptRefused { id, status, body }) ->
+            app |> streamed id (\{ partial } -> ( concluded partial { app | error = Just (PromptFailed (LanguageModel.refusal status body)) }, NoEffect ))
 
-        GotToElm (InteropDefinitions.PromptCall { id, call }) ->
-            app |> streamed id (\({ partial } as arrival) -> ( turned (Arriving { arrival | partial = { partial | calls = partial.calls ++ [ call ] } }) app, NoEffect ))
+        GotToElm (InteropDefinitions.PromptChunk { id, text }) ->
+            app
+                |> streamed id
+                    (\arrival ->
+                        let
+                            ( events, rest ) =
+                                LanguageModel.read (arrival.rest ++ text)
+
+                            take event ( partial, failure ) =
+                                case ( failure, event ) of
+                                    ( Just _, _ ) ->
+                                        ( partial, failure )
+
+                                    ( Nothing, LanguageModel.Text more ) ->
+                                        ( { partial | content = partial.content ++ more }, Nothing )
+
+                                    ( Nothing, LanguageModel.Called call ) ->
+                                        ( { partial | calls = partial.calls ++ [ call ] }, Nothing )
+
+                                    ( Nothing, LanguageModel.Failed reason ) ->
+                                        ( partial, Just reason )
+                        in
+                        case List.foldl take ( arrival.partial, Nothing ) events of
+                            ( partial, Nothing ) ->
+                                ( turned (Arriving { arrival | rest = rest, partial = partial }) app, NoEffect )
+
+                            ( partial, Just reason ) ->
+                                -- The turn is over: no need for what the server still sends.
+                                ( concluded partial { app | error = Just (PromptFailed reason) }, SendToJs (InteropDefinitions.AbortPrompt arrival.controller) )
+                    )
 
         GotToElm (InteropDefinitions.PromptOk { id }) ->
             app
@@ -766,14 +819,13 @@ updateApp msg app =
                                                 ++ [ LanguageModel.User
                                                         { content = chat.prompt
                                                         , images = List.filter isPicture chat.attached |> List.map .content
-                                                        , audio = Nothing
                                                         }
                                                    ]
                                         , files = chat.files ++ List.map (\file -> { at = List.length chat.history, file = file }) chat.attached
                                         , prompt = ""
                                         , attached = []
 
-                                        -- Written while talking: the answer is still read aloud.
+                                        -- Written while talking: it listens again after the answer.
                                         , voice =
                                             if chat.voice == Muted then
                                                 Muted
@@ -806,30 +858,53 @@ updateApp msg app =
             case ( app.assistant.model, app.assistant.voice ) of
                 ( SignedIn _, Muted ) ->
                     if app.assistant.turn == Idle then
-                        ( voiced Tuning app, SendToJs InteropDefinitions.Listen )
+                        ( voiced Tuning app, SendToJs (InteropDefinitions.Listen { text = app.assistant.prompt }) )
 
                     else
                         ( voiced Thinking app, NoEffect )
 
-                ( _, Speaking _ ) ->
-                    -- Enough heard: their turn to talk.
-                    ( voiced Tuning app, Batch [ SendToJs InteropDefinitions.StopSpeaking, SendToJs InteropDefinitions.Listen ] )
-
                 ( _, voice ) ->
                     ( voiced Muted app, quiet voice )
 
-        GotToElm (InteropDefinitions.ListenStarted { recorder }) ->
+        GotToElm (InteropDefinitions.ListenStarted { recognition }) ->
             if app.assistant.voice == Tuning then
-                ( voiced (Listening recorder) app, NoEffect )
+                ( voiced (Listening recognition) app, NoEffect )
 
             else
                 -- The user changed their mind while the microphone opened.
-                ( app, SendToJs (InteropDefinitions.StopListening recorder) )
+                ( app, SendToJs (InteropDefinitions.StopListening recognition) )
 
-        GotToElm (InteropDefinitions.ListenOk { data }) ->
+        GotToElm (InteropDefinitions.ListenText { text }) ->
+            let
+                chat =
+                    app.assistant
+            in
+            case chat.voice of
+                Listening _ ->
+                    ( { app | assistant = { chat | prompt = text, heard = chat.heard + 1 } }
+                    , Batch [ Delay 2000 (Paused (chat.heard + 1)), MeasureTranscript ]
+                    )
+
+                _ ->
+                    ( app, NoEffect )
+
+        Paused heard ->
+            case ( heard == app.assistant.heard, app.assistant.voice ) of
+                ( True, Listening _ ) ->
+                    updateApp SentPrompt app
+
+                ( True, Tuning ) ->
+                    -- The browser stopped listening during the pause.
+                    updateApp SentPrompt app
+
+                _ ->
+                    ( app, NoEffect )
+
+        GotToElm InteropDefinitions.ListenOk ->
             case app.assistant.voice of
                 Listening _ ->
-                    ( voiced Hearing app, SendToJs (InteropDefinitions.DecodeMedia { key = spoken, video = False, data = data }) )
+                    -- The browser stops by itself after a while: on with it.
+                    ( voiced Tuning app, SendToJs (InteropDefinitions.Listen { text = app.assistant.prompt }) )
 
                 _ ->
                     ( app, NoEffect )
@@ -841,27 +916,6 @@ updateApp msg app =
             ( app, NoEffect )
 
         GotToElm (InteropDefinitions.ListenStopErr { error }) ->
-            ( { app | error = Just (VoiceFailed error) }, NoEffect )
-
-        GotToElm (InteropDefinitions.SpeakOk { id }) ->
-            if app.assistant.voice == Speaking id then
-                ( voiced Tuning app, SendToJs InteropDefinitions.Listen )
-
-            else
-                ( app, NoEffect )
-
-        GotToElm (InteropDefinitions.SpeakErr { id, error }) ->
-            -- Stopping it is an error too, of an answer this page finished with.
-            if app.assistant.voice == Speaking id then
-                ( voiced Muted { app | error = Just (VoiceFailed error) }, NoEffect )
-
-            else
-                ( app, NoEffect )
-
-        GotToElm InteropDefinitions.SpeakStopOk ->
-            ( app, NoEffect )
-
-        GotToElm (InteropDefinitions.SpeakStopErr { error }) ->
             ( { app | error = Just (VoiceFailed error) }, NoEffect )
 
         ApprovedMessage ->
@@ -1432,12 +1486,7 @@ prompted session app =
             , account = session.account
             , body =
                 LanguageModel.request
-                    { system =
-                        if chat.voice == Muted then
-                            Tools.system app.clock
-
-                        else
-                            Tools.system app.clock ++ "\nThe user is talking to you, and what you answer is read aloud to them: say it as you would in a conversation, without lists or symbols."
+                    { system = Tools.system app.clock
                     , tools = Tools.all
                     , messages = List.indexedMap (numbered chat.files) chat.history
                     }
@@ -1654,26 +1703,8 @@ downloaded app =
 -}
 decoded : String -> Result String InteropDefinitions.Decoded -> App -> ( App, Effect )
 decoded key result app =
-    case ( app.assistant.turn, key == spoken && app.assistant.voice == Hearing ) of
-        ( _, True ) ->
-            let
-                chat =
-                    app.assistant
-            in
-            case result of
-                Ok { audio } ->
-                    case audio of
-                        Just sound ->
-                            ask { app | assistant = { chat | history = chat.history ++ [ LanguageModel.User { content = "", images = [], audio = Just sound } ], voice = Thinking } }
-                                |> Tuple.mapSecond (\effect -> Batch [ effect, ScrollToEnd MessageScroller.Instant ])
-
-                        Nothing ->
-                            ( voiced Tuning app, SendToJs InteropDefinitions.Listen )
-
-                Err error ->
-                    ( voiced Muted { app | error = Just (VoiceFailed error) }, NoEffect )
-
-        ( Opening ({ entry, rest } as opening), False ) ->
+    case app.assistant.turn of
+        Opening ({ entry, rest } as opening) ->
             case ( opening.stage == Decoding && Media.key entry == key, result ) of
                 ( True, Ok media ) ->
                     opened
@@ -1739,48 +1770,29 @@ voiced voice app =
     { app | assistant = { chat | voice = voice } }
 
 
-{-| The key of what the user said, for `DecodeMedia`: no file's key (`Media.key`).
--}
-spoken : String
-spoken =
-    "voice"
-
-
-{-| What ends what this voice was doing in the browser.
+{-| Lets go of the microphone, if this voice has it.
 -}
 quiet : Voice -> Effect
 quiet voice =
     case voice of
-        Listening recorder ->
-            SendToJs (InteropDefinitions.StopListening recorder)
-
-        Speaking _ ->
-            SendToJs InteropDefinitions.StopSpeaking
+        Listening recognition ->
+            SendToJs (InteropDefinitions.StopListening recognition)
 
         _ ->
             NoEffect
 
 
-{-| Once the turn the user talked in is over, however it ended: its answer is
-read aloud, and with nothing to read (a message went out) it is their turn
-again. After an error the conversation aloud is over.
+{-| Once the turn the user talked in is over, however it ended, it is their
+turn to talk again. After an error the talk is over.
 -}
 answered : App -> ( App, Effect ) -> ( App, Effect )
 answered before ( app, effect ) =
     if app.assistant.voice == Thinking && app.assistant.turn == Idle then
-        case ( app.error == before.error, List.head (List.reverse app.assistant.history) ) of
-            ( True, Just (LanguageModel.Assistant { content }) ) ->
-                let
-                    id =
-                        String.fromInt app.assistant.sent
-                in
-                ( voiced (Speaking id) app, Batch [ effect, SendToJs (InteropDefinitions.Speak { id = id, text = content }) ] )
+        if app.error == before.error then
+            ( voiced Tuning app, Batch [ effect, SendToJs (InteropDefinitions.Listen { text = app.assistant.prompt }) ] )
 
-            ( True, _ ) ->
-                ( voiced Tuning app, Batch [ effect, SendToJs InteropDefinitions.Listen ] )
-
-            ( False, _ ) ->
-                ( voiced Muted app, effect )
+        else
+            ( voiced Muted app, effect )
 
     else
         ( app, effect )
@@ -2093,6 +2105,9 @@ viewError error =
 
                 VoiceFailed reason ->
                     ( "Couldn't talk with the assistant.", reason )
+
+                CopyFailed reason ->
+                    ( "Couldn't copy the code.", reason )
     in
     div [ class "fixed inset-x-4 bottom-4 z-50 mx-auto max-w-lg text-foreground" ]
         [ Alert.new
@@ -3934,6 +3949,21 @@ viewAssistant whatsapp chat edges =
                 , text ", sign in, and enter the code. It expires in 15 minutes."
                 ]
                 [ code [ class "font-mono text-2xl tracking-widest select-all" ] [ text linking.code.user ]
+                , if linking.copied then
+                    Button.new
+                        |> Button.text "Copied"
+                        |> Button.startIcon (icon Phosphor.check)
+                        |> Button.outline
+                        |> Button.small
+                        |> Button.toHtml [ onClick ClickedCopyCode ]
+
+                  else
+                    Button.new
+                        |> Button.text "Copy code"
+                        |> Button.startIcon (icon Phosphor.copy)
+                        |> Button.outline
+                        |> Button.small
+                        |> Button.toHtml [ onClick ClickedCopyCode ]
                 , viewBusy "Waiting for you to sign in…"
                 ]
 
@@ -4077,12 +4107,6 @@ viewConversation whatsapp chat edges =
                                 |> Button.label "Stop talking"
                                 |> Button.toHtml [ onClick ClickedVoice, class "animate-pulse bg-primary! text-primary-foreground! [&_svg]:size-4!" ]
 
-                        Speaking _ ->
-                            InputGroup.button
-                                |> Button.icon (icon Phosphor.speakerHigh)
-                                |> Button.label "Interrupt"
-                                |> Button.toHtml [ onClick ClickedVoice, class "bg-primary! text-primary-foreground! [&_svg]:size-4!" ]
-
                         _ ->
                             InputGroup.button
                                 |> Button.icon (icon Phosphor.microphone)
@@ -4160,12 +4184,7 @@ viewSaid files message =
 
                       else
                         div [ class "flex flex-wrap justify-end gap-1" ] (List.map (Html.Lazy.lazy viewAttached) files)
-                    , case user.audio of
-                        Just sound ->
-                            div [ class "w-64 max-w-full" ] [ Html.Lazy.lazy2 viewPlayer "audio/wav" sound ]
-
-                        Nothing ->
-                            p [ class "min-w-0 justify-self-start break-words whitespace-pre-wrap" ] [ text user.content ]
+                    , p [ class "min-w-0 justify-self-start break-words whitespace-pre-wrap" ] [ text user.content ]
                     ]
                 )
 

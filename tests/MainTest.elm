@@ -118,6 +118,17 @@ assistant =
                     (message "WriteLocalStorage" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "value" Json.Decode.string)))
                     (List.filterMap identity >> Expect.equal [ ( "wagent.codex", Token.session 1893456000 ) ])
                 |> ProgramTest.expectViewHas [ Selector.text "Ask about your WhatsApp" ]
+    , Test.test "the code can be copied" <|
+        \() ->
+            signedOut
+                |> ProgramTest.clickButton "Sign in"
+                |> ProgramTest.simulateHttpOk "POST" usercode """{"device_auth_id":"deviceauth_1","user_code":"ABCD-EFGH","interval":"5"}"""
+                |> ProgramTest.clickButton "Copy code"
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
+                    (message "Copy" (Json.Decode.field "text" Json.Decode.string))
+                    (List.filterMap identity >> Expect.equal [ "ABCD-EFGH" ])
+                |> toElm "CopyOk" []
+                |> ProgramTest.expectViewHas [ Selector.text "Copied" ]
     , Test.test "a code nobody entered in 15 minutes is given up on" <|
         \() ->
             signedOut
@@ -225,65 +236,85 @@ assistant =
                 |> promptEvent "PromptErr" [ ( "error", Json.Encode.string "Error: HTTP 400: Store must be set to false" ) ]
                 |> ProgramTest.ensureViewHas [ Selector.text "Hel" ]
                 |> ProgramTest.expectViewHas [ Selector.text "Error: HTTP 400: Store must be set to false" ]
+    , Test.test "a request the server turns down says why" <|
+        \() ->
+            prompted
+                |> begins
+                |> promptEvent "PromptRefused" [ ( "status", Json.Encode.int 400 ), ( "body", Json.Encode.string "{\"detail\":\"Store must be set to false\"}" ) ]
+                |> ProgramTest.expectViewHas [ Selector.text "HTTP 400: Store must be set to false" ]
+    , Test.test "a reply the model gives up on keeps what arrived, says why and is aborted" <|
+        \() ->
+            prompted
+                |> begins
+                |> says "Hel"
+                |> promptEvent "PromptChunk" [ ( "text", Json.Encode.string "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"Overloaded\"}}}\n\n" ) ]
+                |> says "lo"
+                |> ProgramTest.ensureViewHas [ Selector.text "Hel" ]
+                |> ProgramTest.ensureViewHasNot [ Selector.text "Hello" ]
+                |> ProgramTest.ensureViewHas [ Selector.text "Overloaded" ]
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "AbortPrompt" >> Expect.equal True)
     , Test.test "an empty reply is an error" <|
         \() ->
             prompted
                 |> begins
                 |> promptEvent "PromptOk" []
                 |> ProgramTest.expectViewHas [ Selector.text "It had nothing to say. Try asking in another way." ]
-    , Test.test "talking sends what was said as sound, reads the answer aloud and listens again" <|
+    , Test.test "talking fills the prompt, sends it after a pause, and listens again after the answer" <|
         \() ->
             withSession 1893456000
                 |> ProgramTest.clickButton "Talk"
-                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> toElm "ListenStarted" [ ( "recognition", recognition ) ]
                 |> ProgramTest.ensureViewHas [ Selector.attribute (Html.Attributes.placeholder "Listening…") ]
-                |> toElm "ListenOk" [ ( "data", Json.Encode.string "AAAA" ) ]
+                |> toElm "ListenText" [ ( "text", Json.Encode.string "What's" ) ]
+                |> ProgramTest.ensureViewHas [ Selector.id "prompt", Selector.attribute (Html.Attributes.value "What's") ]
+                |> ProgramTest.advanceTime 1500
+                |> toElm "ListenText" [ ( "text", Json.Encode.string "What's new?" ) ]
+                |> ProgramTest.advanceTime 1500
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Prompt" >> Expect.equal False)
+                |> ProgramTest.advanceTime 500
                 |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
-                    (message "DecodeMedia" (Json.Decode.map2 Tuple.pair (Json.Decode.field "key" Json.Decode.string) (Json.Decode.field "data" Json.Decode.string)))
-                    (List.filterMap identity >> Expect.equal [ ( "voice", "AAAA" ) ])
-                |> toElm "MediaDecodeOk" [ ( "key", Json.Encode.string "voice" ), ( "seconds", Json.Encode.float 2 ), ( "frames", Json.Encode.list identity [] ), ( "audio", Json.Encode.string "BBBB" ) ]
-                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
-                    (message "Prompt" (Json.Decode.at [ "body", "input" ] (Json.Decode.list (Json.Decode.field "content" (Json.Decode.list (Json.Decode.field "audio_url" Json.Decode.string))))))
-                    (List.filterMap identity >> Expect.equal [ [ [ "data:audio/wav;base64,BBBB" ] ] ])
+                    (Json.Decode.oneOf
+                        [ message "Prompt" (Json.Decode.at [ "body", "input" ] (Json.Decode.list (Json.Decode.at [ "content", "0", "text" ] Json.Decode.string)))
+                            |> Json.Decode.andThen (Maybe.map Json.Decode.succeed >> Maybe.withDefault (Json.Decode.fail "another"))
+                        , message "StopListening" (Json.Decode.field "recognition" Json.Decode.string)
+                            |> Json.Decode.map (Maybe.map List.singleton >> Maybe.withDefault [])
+                        ]
+                    )
+                    (List.concat >> Expect.equal [ "SpeechRecognition", "What's new?" ])
                 |> begins
                 |> says "Hello."
                 |> promptEvent "PromptOk" []
-                |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
-                    (message "Speak" (Json.Decode.map2 Tuple.pair (Json.Decode.field "id" Json.Decode.string) (Json.Decode.field "text" Json.Decode.string)))
-                    (List.filterMap identity >> Expect.equal [ ( "1", "Hello." ) ])
-                |> ProgramTest.ensureViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Interrupt") ]
-                |> toElm "SpeakOk" [ ( "id", Json.Encode.string "1" ) ]
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (Expect.equal [ "Listen" ])
+    , Test.test "when the browser stops listening by itself, it listens on after what was said" <|
+        \() ->
+            withSession 1893456000
+                |> ProgramTest.clickButton "Talk"
+                |> toElm "ListenStarted" [ ( "recognition", recognition ) ]
+                |> toElm "ListenText" [ ( "text", Json.Encode.string "What's" ) ]
+                |> toElm "ListenOk" []
+                |> ProgramTest.expectOutgoingPortValues "interopFromElm"
+                    (message "Listen" (Json.Decode.field "text" Json.Decode.string))
+                    (List.filterMap identity >> Expect.equal [ "", "What's" ])
     , Test.test "ending the talk lets go of the microphone" <|
         \() ->
             withSession 1893456000
                 |> ProgramTest.clickButton "Talk"
-                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> toElm "ListenStarted" [ ( "recognition", recognition ) ]
                 |> ProgramTest.clickButton "Stop talking"
                 |> ProgramTest.ensureOutgoingPortValues "interopFromElm"
-                    (message "StopListening" (Json.Decode.field "recorder" Json.Decode.string))
-                    (List.filterMap identity >> Expect.equal [ "MediaRecorder" ])
-                |> toElm "ListenOk" [ ( "data", Json.Encode.string "AAAA" ) ]
-                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "DecodeMedia" >> Expect.equal False)
+                    (message "StopListening" (Json.Decode.field "recognition" Json.Decode.string))
+                    (List.filterMap identity >> Expect.equal [ "SpeechRecognition" ])
+                |> toElm "ListenText" [ ( "text", Json.Encode.string "Hi" ) ]
+                |> ProgramTest.advanceTime 2000
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Prompt" >> Expect.equal False)
                 |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
     , Test.test "a microphone that opens after the talk ended is closed" <|
         \() ->
             withSession 1893456000
                 |> ProgramTest.clickButton "Talk"
                 |> ProgramTest.clickButton "Stop talking"
-                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> toElm "ListenStarted" [ ( "recognition", recognition ) ]
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "StopListening" >> Expect.equal True)
-    , Test.test "interrupting the answer stops it and listens" <|
-        \() ->
-            prompted
-                |> ProgramTest.clickButton "Talk"
-                |> begins
-                |> says "Hello."
-                |> promptEvent "PromptOk" []
-                |> ProgramTest.clickButton "Interrupt"
-                |> toElm "SpeakErr" [ ( "id", Json.Encode.string "1" ), ( "error", Json.Encode.string "interrupted" ) ]
-                |> ProgramTest.ensureViewHasNot [ Selector.attribute (Html.Attributes.attribute "role" "alert") ]
-                |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.filter (\sent -> List.member sent [ "Speak", "StopSpeaking", "Listen" ]) >> Expect.equal [ "Speak", "StopSpeaking", "Listen" ])
     , Test.test "stopping the reply ends the talk" <|
         \() ->
             prompted
@@ -291,7 +322,7 @@ assistant =
                 |> begins
                 |> says "Hel"
                 |> ProgramTest.clickButton "Stop"
-                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Speak" >> Expect.equal False)
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Listen" >> Expect.equal False)
                 |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
     , Test.test "a reply that fails ends the talk" <|
         \() ->
@@ -300,7 +331,7 @@ assistant =
                 |> begins
                 |> says "Hel"
                 |> promptEvent "PromptErr" [ ( "error", Json.Encode.string "Error: HTTP 500" ) ]
-                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Speak" >> Expect.equal False)
+                |> ProgramTest.ensureOutgoingPortValues "interopFromElm" tag (List.member "Listen" >> Expect.equal False)
                 |> ProgramTest.expectViewHas [ Selector.tag "button", Selector.attribute (Html.Attributes.attribute "aria-label" "Talk") ]
     , Test.test "a microphone that can't be used says why" <|
         \() ->
@@ -314,7 +345,7 @@ assistant =
         \() ->
             withSession 1893456000
                 |> ProgramTest.clickButton "Talk"
-                |> toElm "ListenStarted" [ ( "recorder", recorder ) ]
+                |> toElm "ListenStarted" [ ( "recognition", recognition ) ]
                 |> ProgramTest.clickLink "Chats" "#/"
                 |> ProgramTest.expectOutgoingPortValues "interopFromElm" tag (List.member "StopListening" >> Expect.equal True)
     ]
@@ -383,9 +414,9 @@ controller =
     Json.Encode.string "AbortController"
 
 
-recorder : Json.Encode.Value
-recorder =
-    Json.Encode.string "MediaRecorder"
+recognition : Json.Encode.Value
+recognition =
+    Json.Encode.string "SpeechRecognition"
 
 
 {-| What becomes of the first prompt (id "1").
@@ -402,7 +433,15 @@ begins =
 
 says : String -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect -> ProgramTest.ProgramTest Main.Model Main.Msg Main.Effect
 says text =
-    promptEvent "PromptText" [ ( "text", Json.Encode.string text ) ]
+    promptEvent "PromptChunk"
+        [ ( "text"
+          , Json.Encode.string
+                ("data: "
+                    ++ Json.Encode.encode 0 (Json.Encode.object [ ( "type", Json.Encode.string "response.output_text.delta" ), ( "delta", Json.Encode.string text ) ])
+                    ++ "\n\n"
+                )
+          )
+        ]
 
 
 

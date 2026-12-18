@@ -4,7 +4,6 @@ import Base64
 import Bytes
 import Json.Decode
 import Json.Encode
-import LanguageModel
 import Theme
 import Time
 import TsJson.Decode as TsDecode
@@ -40,16 +39,15 @@ type FromElm
     | Prompt { id : String, token : String, account : String, body : Json.Encode.Value } -- `body` from `LanguageModel.request`, for the session's `access` token and `account`
     | AbortPrompt Json.Decode.Value
     | DecodeMedia { key : String, video : Bool, data : Bytes.Bytes }
-    | Listen -- records what the user says, until they pause
+    | Listen { text : String } -- writes down what the user says, after `text`
     | StopListening Json.Decode.Value
-    | Speak { id : String, text : String }
-    | StopSpeaking
+    | Copy { text : String } -- to the clipboard
 
 
 fromElm : TsEncode.Encoder FromElm
 fromElm =
     TsEncode.union
-        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vPrompt vAbort vDecode vListen vStopListening vSpeak vStopSpeaking value ->
+        (\vRead vWrite vOpen vSend vClose vOpenDb vReadDb vWriteDb vPrompt vAbort vDecode vListen vStopListening vCopy value ->
             case value of
                 ReadLocalStorage key ->
                     vRead key
@@ -84,17 +82,14 @@ fromElm =
                 DecodeMedia file ->
                     vDecode file
 
-                Listen ->
-                    vListen
+                Listen request ->
+                    vListen request
 
-                StopListening recorder ->
-                    vStopListening recorder
+                StopListening recognition ->
+                    vStopListening recognition
 
-                Speak request ->
-                    vSpeak request
-
-                StopSpeaking ->
-                    vStopSpeaking
+                Copy request ->
+                    vCopy request
         )
         |> TsEncode.variantTagged "ReadLocalStorage"
             (TsEncode.object [ TsEncode.required "key" identity TsEncode.string ])
@@ -149,16 +144,12 @@ fromElm =
                 , TsEncode.required "data" .data bytesEncoder
                 ]
             )
-        |> TsEncode.variant0 "Listen"
+        |> TsEncode.variantTagged "Listen"
+            (TsEncode.object [ TsEncode.required "text" .text TsEncode.string ])
         |> TsEncode.variantTagged "StopListening"
-            (TsEncode.object [ TsEncode.required "recorder" identity TsEncode.value ])
-        |> TsEncode.variantTagged "Speak"
-            (TsEncode.object
-                [ TsEncode.required "id" .id TsEncode.string
-                , TsEncode.required "text" .text TsEncode.string
-                ]
-            )
-        |> TsEncode.variant0 "StopSpeaking"
+            (TsEncode.object [ TsEncode.required "recognition" identity TsEncode.value ])
+        |> TsEncode.variantTagged "Copy"
+            (TsEncode.object [ TsEncode.required "text" .text TsEncode.string ])
         |> TsEncode.buildUnion
 
 
@@ -186,24 +177,23 @@ type ToElm
     | DatabaseReadErr { error : String }
     | DatabaseWriteOk
     | DatabaseWriteErr { error : String }
-    | PromptStarted { id : String, controller : Json.Decode.Value } -- then the answer in pieces of text and calls and `PromptOk`, or `PromptErr` at any point
-    | PromptText { id : String, text : String }
-    | PromptCall { id : String, call : LanguageModel.Call }
+    | PromptStarted { id : String, controller : Json.Decode.Value } -- then `PromptRefused` with the server's answer, or its stream in `PromptChunk`s (for `LanguageModel.read`) and `PromptOk`; `PromptErr` at any point
+    | PromptRefused { id : String, status : Int, body : String }
+    | PromptChunk { id : String, text : String }
     | PromptOk { id : String }
     | PromptErr { id : String, error : String }
     | PromptAbortOk
     | PromptAbortErr { error : String }
     | MediaDecodeOk { key : String, media : Decoded }
     | MediaDecodeErr { key : String, error : String }
-    | ListenStarted { recorder : Json.Decode.Value } -- then `ListenOk` with what was said, as the browser recorded it, or `ListenErr`
-    | ListenOk { data : Bytes.Bytes }
+    | ListenStarted { recognition : Json.Decode.Value } -- then all the text so far each time more is heard, until `ListenOk` when the browser stops listening, or `ListenErr`
+    | ListenText { text : String }
+    | ListenOk
     | ListenErr { error : String }
     | ListenStopOk
     | ListenStopErr { error : String }
-    | SpeakOk { id : String }
-    | SpeakErr { id : String, error : String }
-    | SpeakStopOk
-    | SpeakStopErr { error : String }
+    | CopyOk
+    | CopyErr { error : String }
 
 
 {-| What models can take in of a video or an audio file: JPEG stills spread
@@ -264,21 +254,16 @@ toElm =
                 (TsDecode.field "id" TsDecode.string)
                 (TsDecode.field "controller" TsDecode.value)
           )
-        , ( "PromptText"
-          , TsDecode.map2 (\id text -> PromptText { id = id, text = text })
+        , ( "PromptRefused"
+          , TsDecode.map3 (\id status body -> PromptRefused { id = id, status = status, body = body })
+                (TsDecode.field "id" TsDecode.string)
+                (TsDecode.field "status" TsDecode.int)
+                (TsDecode.field "body" TsDecode.string)
+          )
+        , ( "PromptChunk"
+          , TsDecode.map2 (\id text -> PromptChunk { id = id, text = text })
                 (TsDecode.field "id" TsDecode.string)
                 (TsDecode.field "text" TsDecode.string)
-          )
-        , ( "PromptCall"
-          , TsDecode.map2 (\id call -> PromptCall { id = id, call = call })
-                (TsDecode.field "id" TsDecode.string)
-                (TsDecode.field "call"
-                    (TsDecode.map3 LanguageModel.Call
-                        (TsDecode.field "id" TsDecode.string)
-                        (TsDecode.field "name" TsDecode.string)
-                        (TsDecode.field "arguments" TsDecode.value)
-                    )
-                )
           )
         , ( "PromptOk", TsDecode.map (\id -> PromptOk { id = id }) (TsDecode.field "id" TsDecode.string) )
         , ( "PromptErr"
@@ -302,19 +287,14 @@ toElm =
                 (TsDecode.field "key" TsDecode.string)
                 (TsDecode.field "error" TsDecode.string)
           )
-        , ( "ListenStarted", TsDecode.map (\recorder -> ListenStarted { recorder = recorder }) (TsDecode.field "recorder" TsDecode.value) )
-        , ( "ListenOk", TsDecode.map (\data -> ListenOk { data = data }) (TsDecode.field "data" bytesDecoder) )
+        , ( "ListenStarted", TsDecode.map (\recognition -> ListenStarted { recognition = recognition }) (TsDecode.field "recognition" TsDecode.value) )
+        , ( "ListenText", TsDecode.map (\text -> ListenText { text = text }) (TsDecode.field "text" TsDecode.string) )
+        , ( "ListenOk", TsDecode.succeed ListenOk )
         , ( "ListenErr", TsDecode.map (\error -> ListenErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "ListenStopOk", TsDecode.succeed ListenStopOk )
         , ( "ListenStopErr", TsDecode.map (\error -> ListenStopErr { error = error }) (TsDecode.field "error" TsDecode.string) )
-        , ( "SpeakOk", TsDecode.map (\id -> SpeakOk { id = id }) (TsDecode.field "id" TsDecode.string) )
-        , ( "SpeakErr"
-          , TsDecode.map2 (\id error -> SpeakErr { id = id, error = error })
-                (TsDecode.field "id" TsDecode.string)
-                (TsDecode.field "error" TsDecode.string)
-          )
-        , ( "SpeakStopOk", TsDecode.succeed SpeakStopOk )
-        , ( "SpeakStopErr", TsDecode.map (\error -> SpeakStopErr { error = error }) (TsDecode.field "error" TsDecode.string) )
+        , ( "CopyOk", TsDecode.succeed CopyOk )
+        , ( "CopyErr", TsDecode.map (\error -> CopyErr { error = error }) (TsDecode.field "error" TsDecode.string) )
         , ( "SocketClosed"
           , TsDecode.map2 (\code reason -> SocketClosed { code = code, reason = reason })
                 (TsDecode.field "code" TsDecode.int)

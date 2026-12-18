@@ -48,38 +48,12 @@ app.ports.interopFromElm.subscribe(async (msg) => {
           signal: controller.signal,
         });
         if (!response.ok) {
-          const problem = await response.json().catch(() => null);
-          throw new Error(`HTTP ${response.status}: ${problem?.error?.message ?? problem?.detail ?? response.statusText}`);
+          app.ports.interopToElm.send({ tag: "PromptRefused", id, status: response.status, body: await response.text() });
+          break;
         }
-        // Server-sent events, a blank line after each: what matters is in their `data`.
         const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
-        let buffer = "";
         for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-          const events = (buffer + chunk.value).split("\n\n");
-          buffer = events.pop()!;
-          for (const block of events) {
-            const data = block.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("");
-            if (!data) continue;
-            const event = JSON.parse(data);
-            if (event.type === "response.output_text.delta") {
-              app.ports.interopToElm.send({ tag: "PromptText", id, text: event.delta });
-            } else if (event.type === "response.output_item.done" && event.item.type === "function_call") {
-              const { call_id, name, arguments: args } = event.item;
-              let parsed: JsonValue;
-              try {
-                parsed = JSON.parse(args);
-              } catch {
-                parsed = args; // what the model wrote, for the tool to turn down
-              }
-              app.ports.interopToElm.send({ tag: "PromptCall", id, call: { id: call_id, name, arguments: parsed } });
-            } else if (event.type === "response.failed") {
-              throw new Error(event.response?.error?.message ?? "the model failed");
-            } else if (event.type === "response.incomplete") {
-              throw new Error(`the answer was cut short: ${event.response?.incomplete_details?.reason ?? "no reason given"}`);
-            } else if (event.type === "error") {
-              throw new Error(event.message ?? event.error?.message ?? "the model failed");
-            }
-          }
+          app.ports.interopToElm.send({ tag: "PromptChunk", id, text: chunk.value });
         }
         app.ports.interopToElm.send({ tag: "PromptOk", id });
       } catch (error) {
@@ -169,50 +143,26 @@ app.ports.interopFromElm.subscribe(async (msg) => {
 
     case "Listen": {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const recorder = new MediaRecorder(stream);
-        const context = new AudioContext();
-        const analyser = context.createAnalyser();
-        context.createMediaStreamSource(stream).connect(analyser);
-        const samples = new Float32Array(analyser.fftSize);
-        let chunks: Blob[] = [];
-        let waiting = Date.now(); // since when, for them to start
-        let spoke = 0; // when they were last heard: 0 until they start
-        recorder.ondataavailable = (event) => chunks.push(event.data);
-        recorder.onstop = async () => {
-          // Stopped before they said anything: the silence so far is dropped.
-          if (!spoke) return void (chunks = []);
-          try {
-            const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
-            app.ports.interopToElm.send({ tag: "ListenOk", data: btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join("")) });
-          } catch (error) {
-            app.ports.interopToElm.send({ tag: "ListenErr", error: String(error) });
-          }
+        if (typeof webkitSpeechRecognition === "undefined") throw new Error("this browser can't write down what you say");
+        const recognition = new webkitSpeechRecognition();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = navigator.language;
+        const before = msg.data.text && !/\s$/.test(msg.data.text) ? `${msg.data.text} ` : msg.data.text;
+        // Each time with everything it heard so far, the latest words still changing.
+        recognition.onresult = (event) =>
+          app.ports.interopToElm.send({
+            tag: "ListenText",
+            text: before + Array.from(event.results, (result) => result[0].transcript).join("").trimStart(),
+          });
+        recognition.onerror = (event) => {
+          // Nobody spoke: it ends, and Elm listens again.
+          if (event.error !== "no-speech") app.ports.interopToElm.send({ tag: "ListenErr", error: event.message || event.error });
         };
-        recorder.onerror = (event) => app.ports.interopToElm.send({ tag: "ListenErr", error: String((event as ErrorEvent).error) });
-        const timer = setInterval(() => {
-          // Stopped, here or by Elm: the microphone is let go of.
-          if (recorder.state === "inactive") {
-            clearInterval(timer);
-            stream.getTracks().forEach((track) => track.stop());
-            void context.close();
-            return;
-          }
-          analyser.getFloatTimeDomainData(samples);
-          if (Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length) > 0.02) {
-            spoke = Date.now();
-          } else if (spoke && Date.now() - spoke > 1500) {
-            recorder.stop(); // a pause: they are done
-          } else if (!spoke && Date.now() - waiting > 10_000) {
-            // Starting over keeps a long wait out of the recording.
-            waiting = Date.now();
-            recorder.stop();
-            recorder.start();
-          }
-        }, 100);
-        recorder.start();
+        recognition.onend = () => app.ports.interopToElm.send({ tag: "ListenOk" });
+        recognition.start();
         // Elm keeps the instance as an opaque value and hands it back to stop listening.
-        app.ports.interopToElm.send({ tag: "ListenStarted", recorder: recorder as unknown as JsonValue });
+        app.ports.interopToElm.send({ tag: "ListenStarted", recognition: recognition as unknown as JsonValue });
       } catch (error) {
         app.ports.interopToElm.send({ tag: "ListenErr", error: String(error) });
       }
@@ -221,10 +171,11 @@ app.ports.interopFromElm.subscribe(async (msg) => {
 
     case "StopListening": {
       try {
-        if (!(msg.data.recorder instanceof MediaRecorder)) throw new Error("not a MediaRecorder");
-        // Elm has moved on: nothing more from this recorder. Its timer sees it stop.
-        msg.data.recorder.ondataavailable = msg.data.recorder.onstop = msg.data.recorder.onerror = null;
-        if (msg.data.recorder.state !== "inactive") msg.data.recorder.stop();
+        if (typeof webkitSpeechRecognition === "undefined") throw new Error("this browser can't write down what you say");
+        if (!(msg.data.recognition instanceof webkitSpeechRecognition)) throw new Error("not a SpeechRecognition");
+        // Elm has moved on: nothing more from this one.
+        msg.data.recognition.onresult = msg.data.recognition.onerror = msg.data.recognition.onend = null;
+        msg.data.recognition.abort();
         app.ports.interopToElm.send({ tag: "ListenStopOk" });
       } catch (error) {
         app.ports.interopToElm.send({ tag: "ListenStopErr", error: String(error) });
@@ -232,25 +183,12 @@ app.ports.interopFromElm.subscribe(async (msg) => {
       break;
     }
 
-    case "Speak": {
-      const { id, text } = msg.data;
+    case "Copy": {
       try {
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.onend = () => app.ports.interopToElm.send({ tag: "SpeakOk", id });
-        utterance.onerror = (event) => app.ports.interopToElm.send({ tag: "SpeakErr", id, error: event.error });
-        speechSynthesis.speak(utterance);
+        await navigator.clipboard.writeText(msg.data.text);
+        app.ports.interopToElm.send({ tag: "CopyOk" });
       } catch (error) {
-        app.ports.interopToElm.send({ tag: "SpeakErr", id, error: String(error) });
-      }
-      break;
-    }
-
-    case "StopSpeaking": {
-      try {
-        speechSynthesis.cancel();
-        app.ports.interopToElm.send({ tag: "SpeakStopOk" });
-      } catch (error) {
-        app.ports.interopToElm.send({ tag: "SpeakStopErr", error: String(error) });
+        app.ports.interopToElm.send({ tag: "CopyErr", error: String(error) });
       }
       break;
     }
