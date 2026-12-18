@@ -111,6 +111,16 @@ suite =
                     |> Chat.summaries
                     |> List.map (\s -> ( s.jid, s.name, s.last.id ))
                     |> Expect.equal [ ( "2@s.whatsapp.net", Just "Bea", "B" ), ( "1@s.whatsapp.net", Just "Ana", "C" ) ]
+        , Test.test "a chat's summary goes by time, not by id: the latest message, the latest name, the unread count" <|
+            \() ->
+                Chat.empty
+                    |> Chat.insert { entry | id = "Z", timestamp = 100, name = Just "Old", status = Chat.Delivered }
+                    |> Chat.insert { entry | id = "M", timestamp = 200, name = Just "New", status = Chat.Delivered }
+                    |> Chat.insert { entry | id = "B", timestamp = 250, name = Nothing, status = Chat.Read }
+                    |> Chat.insert { entry | id = "A", timestamp = 300, fromMe = True, name = Just "Me", status = Chat.Sent }
+                    |> Chat.summaries
+                    |> List.map (\s -> ( s.name, s.last.id, s.unread ))
+                    |> Expect.equal [ ( Just "New", "A", 2 ) ]
         , Test.test "a chat's messages are oldest first" <|
             \() ->
                 Chat.empty

@@ -132,21 +132,65 @@ summaries chats =
         |> Dict.toList
         |> List.filterMap
             (\( jid, entries ) ->
-                let
-                    sorted =
-                        sortEntries (Dict.values entries)
-                in
-                List.head (List.reverse sorted)
-                    |> Maybe.map
-                        (\last ->
-                            { jid = jid
-                            , name = sorted |> List.filter (not << .fromMe) |> List.filterMap .name |> List.reverse |> List.head
-                            , last = last
-                            , unread = List.length (List.filter isUnread sorted)
-                            }
-                        )
+                -- One pass, no sorting: this runs on every render, over every message.
+                Dict.foldl
+                    (\_ entry found ->
+                        let
+                            unseen =
+                                if isUnread entry then
+                                    1
+
+                                else
+                                    0
+                        in
+                        case found of
+                            Nothing ->
+                                Just { last = entry, named = named entry, unread = unseen }
+
+                            Just f ->
+                                Just
+                                    { last = later f.last entry
+                                    , named = Maybe.map2 later f.named (named entry) |> orElse f.named |> orElse (named entry)
+                                    , unread = f.unread + unseen
+                                    }
+                    )
+                    Nothing
+                    entries
+                    |> Maybe.map (\f -> { jid = jid, name = Maybe.andThen .name f.named, last = f.last, unread = f.unread })
             )
         |> List.sortBy (\s -> negate s.last.timestamp)
+
+
+{-| The entry itself when the other side wrote it and it carries their name.
+-}
+named : Entry -> Maybe Entry
+named entry =
+    if entry.fromMe || entry.name == Nothing then
+        Nothing
+
+    else
+        Just entry
+
+
+{-| The one `sortEntries` puts last.
+-}
+later : Entry -> Entry -> Entry
+later a b =
+    if ( a.timestamp, a.id ) > ( b.timestamp, b.id ) then
+        a
+
+    else
+        b
+
+
+orElse : Maybe a -> Maybe a -> Maybe a
+orElse second first =
+    case first of
+        Just _ ->
+            first
+
+        Nothing ->
+            second
 
 
 {-| A chat's messages, oldest first.

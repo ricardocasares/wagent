@@ -1800,7 +1800,7 @@ utf8 string =
 to, signed by the account (`identity` and `advSecret` come from the QR).
 -}
 scanQr : { identity : Bytes.Bytes, advSecret : Bytes.Bytes } -> Server -> ( Server, List Output )
-scanQr { identity, advSecret } ((Server model) as server) =
+scanQr { identity, advSecret } (Server model) =
     let
         ( random, drbg ) =
             Drbg.bytes 64 model.drbg

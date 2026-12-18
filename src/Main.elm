@@ -10,7 +10,7 @@ import Codex
 import Dict
 import File
 import File.Select
-import Html exposing (Attribute, Html, a, aside, audio, code, div, form, h1, h2, h3, header, img, label, li, main_, nav, ol, p, pre, section, span, text, ul, video)
+import Html exposing (Attribute, Html, a, aside, audio, code, div, form, h1, h2, header, img, label, li, main_, nav, p, pre, section, span, text, ul, video)
 import Html.Attributes exposing (alt, attribute, autocomplete, class, classList, controls, disabled, download, href, id, placeholder, rel, rows, src, target, title, type_, value)
 import Html.Events exposing (onClick, onInput, onSubmit)
 import Html.Keyed
@@ -2672,44 +2672,50 @@ viewChats client search filter open_ drafts clock =
                     , class "[&_button]:h-6 [&_button]:px-2 [&_button]:text-xs [&_button]:text-muted-foreground [&_[aria-pressed=true]]:bg-primary/15 [&_[aria-pressed=true]]:text-primary"
                     ]
             ]
-        , ul [ id "chats", class "min-h-0 flex-1 scrollbar-thin overflow-y-auto pb-2" ]
-            (List.map (\chat -> viewSummary client clock (open_ == Just chat.summary.jid) (Dict.get chat.summary.jid drafts) chat) shown
+
+        -- Keyed: a chat that moves up is one row moved, not every row above it rewritten.
+        , Html.Keyed.ul [ id "chats", class "min-h-0 flex-1 scrollbar-thin overflow-y-auto pb-2" ]
+            (List.map (\chat -> ( "chat:" ++ chat.summary.jid, viewSummary client clock (open_ == Just chat.summary.jid) (Dict.get chat.summary.jid drafts) chat )) shown
                 ++ (if List.isEmpty others then
                         []
 
                     else
-                        heading "Contacts"
-                            :: List.map (\( jid, name ) -> startRow jid name (Name.address client jid) (avatar jid name |> Avatar.toHtml [ class "size-9!" ])) others
+                        ( "contacts", heading "Contacts" )
+                            :: List.map (\( jid, name ) -> ( "contact:" ++ jid, startRow jid name (Name.address client jid) (avatar jid name |> Avatar.toHtml [ class "size-9!" ]) )) others
                    )
                 ++ List.map
                     (\phone ->
-                        startRow (phone ++ "@" ++ Jid.server)
+                        ( "number:" ++ phone
+                        , startRow (phone ++ "@" ++ Jid.server)
                             ("Message +" ++ phone)
                             "Start a chat with this number"
                             (span [ class "grid size-9 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground" ] [ glyphOf Phosphor.Regular "size-4" Phosphor.paperPlaneRight ])
+                        )
                     )
                     number
                 ++ (if List.isEmpty shown && List.isEmpty others && List.isEmpty number then
-                        [ li [ class "px-6 py-10 text-center text-muted-foreground" ]
-                            [ text
-                                (if query /= "" then
-                                    "Nothing matches “" ++ String.trim search ++ "”"
+                        [ ( "empty"
+                          , li [ class "px-6 py-10 text-center text-muted-foreground" ]
+                                [ text
+                                    (if query /= "" then
+                                        "Nothing matches “" ++ String.trim search ++ "”"
 
-                                 else
-                                    case filter of
-                                        All ->
-                                            "No chats yet. They show up here as messages arrive."
+                                     else
+                                        case filter of
+                                            All ->
+                                                "No chats yet. They show up here as messages arrive."
 
-                                        Unread ->
-                                            "You're all caught up"
+                                            Unread ->
+                                                "You're all caught up"
 
-                                        Groups ->
-                                            "No groups yet"
+                                            Groups ->
+                                                "No groups yet"
 
-                                        Archived ->
-                                            "No archived chats"
-                                )
-                            ]
+                                            Archived ->
+                                                "No archived chats"
+                                    )
+                                ]
+                          )
                         ]
 
                     else
@@ -2975,7 +2981,7 @@ viewTranscript client jid limit edges clock =
             List.drop hidden entries
 
         textOf id =
-            entries |> List.filter (\entry -> entry.id == id) |> List.head |> Maybe.map (gist client >> Tuple.second)
+            Chat.get jid id (Client.chats client) |> Maybe.map (gist client >> Tuple.second)
 
         rows previous entry =
             let
@@ -3277,8 +3283,8 @@ viewActions client entry =
     in
     div [ class "flex shrink-0 items-center rounded-md border bg-background opacity-0 shadow-xs group-hover/row:opacity-100 focus-within:opacity-100 has-popover-open:opacity-100" ]
         (List.map react [ "👍", "❤️", "😂", "🙏" ]
-            ++ [ button "Reply" (icon Phosphor.arrowBendUpLeft) (ClickedReply entry.id) ]
-            ++ (if entry.fromMe then
+            ++ button "Reply" (icon Phosphor.arrowBendUpLeft) (ClickedReply entry.id)
+            :: (if entry.fromMe then
                     [ DropdownMenu.new
                         |> DropdownMenu.id ("more-" ++ entry.id)
                         |> DropdownMenu.trigger
