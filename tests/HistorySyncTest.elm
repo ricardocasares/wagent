@@ -4,6 +4,8 @@ module HistorySyncTest exposing (suite)
 protobufjs encodings, compressed with Node's zlib).
 -}
 
+import Bytes
+import Bytes.Encode
 import Dict
 import Expect
 import Hex
@@ -12,12 +14,31 @@ import WhatsApp.Chat as Chat
 import WhatsApp.HistorySync as HistorySync
 
 
+{-| A whole chunk at once: every step the client takes, one after the other.
+-}
+read : String -> Bytes.Bytes -> Result String { items : List HistorySync.Item, numbers : List ( String, String ), names : List ( String, String ) }
+read me compressed =
+    HistorySync.inflate compressed
+        |> Result.andThen HistorySync.open
+        |> Result.map
+            (\chunk ->
+                let
+                    conversations =
+                        List.filterMap (HistorySync.conversation me) chunk.conversations
+                in
+                { items = List.concatMap .items conversations
+                , numbers = chunk.numbers ++ List.concatMap .numbers conversations
+                , names = chunk.names ++ List.concatMap .names conversations
+                }
+            )
+
+
 suite : Test.Test
 suite =
     Test.describe "WhatsApp.HistorySync"
         [ Test.test "reads robotina's bootstrap chunk: Bob's chat and his message" <|
             \() ->
-                HistorySync.read "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
+                read "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
                     |> Result.map (.items >> List.map (\item -> ( item.entry, item.media )))
                     |> Expect.equal
                         (Ok
@@ -41,26 +62,48 @@ suite =
                         )
         , Test.test "reads the phone number of a chat's LID" <|
             \() ->
-                HistorySync.read "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
+                read "15551234567:7@s.whatsapp.net" (Hex.toBytes bootstrapChunkZlib)
                     |> Result.map .numbers
                     |> Expect.equal (Ok [ ( "98765432109876@lid", "5511999998888@s.whatsapp.net" ) ])
         , Test.test "reads what people call themselves from a PUSH_NAME chunk" <|
             \() ->
-                HistorySync.read "15551234567:7@s.whatsapp.net" (Hex.toBytes pushNameChunkZlib)
+                read "15551234567:7@s.whatsapp.net" (Hex.toBytes pushNameChunkZlib)
                     |> Result.map (.names >> List.sort)
                     |> Expect.equal (Ok [ ( "5511999998888@s.whatsapp.net", "Bob" ), ( "98765432109876@lid", "R2D2" ) ])
         , Test.test "an empty chunk has nothing to import" <|
             \() ->
-                HistorySync.read "me@s.whatsapp.net" (Hex.toBytes "789c030000000001")
+                read "me@s.whatsapp.net" (Hex.toBytes "789c030000000001")
                     |> Expect.equal (Ok { items = [], numbers = [], names = [] })
         , Test.test "a chunk that inflates to something else fails" <|
             \() ->
-                HistorySync.read "me@s.whatsapp.net" (Hex.toBytes "789c63070000080008")
+                read "me@s.whatsapp.net" (Hex.toBytes "789c63070000080008")
                     |> Expect.equal (Err "the history chunk is not a HistorySync")
         , Test.test "a chunk that doesn't inflate fails" <|
             \() ->
-                HistorySync.read "me@s.whatsapp.net" (Hex.toBytes "0102030405")
+                read "me@s.whatsapp.net" (Hex.toBytes "0102030405")
                     |> Expect.equal (Err "the history chunk does not inflate")
+        , Test.test "a chunk opens without reading its conversations" <|
+            \() ->
+                HistorySync.inflate (Hex.toBytes bootstrapChunkZlib)
+                    |> Result.andThen HistorySync.open
+                    |> Result.map (\chunk -> ( List.length chunk.conversations, chunk.names ))
+                    |> Expect.equal (Ok ( 1, [] ))
+        , Test.test "a conversation that isn't one is skipped" <|
+            \() ->
+                HistorySync.conversation "me@s.whatsapp.net" (Hex.toBytes "0a05")
+                    |> Expect.equal Nothing
+        , Test.test "conversations are read about 250 kB at a time, and at least one" <|
+            \() ->
+                let
+                    sized n =
+                        Bytes.Encode.encode (Bytes.Encode.sequence (List.repeat n (Bytes.Encode.unsignedInt8 0)))
+
+                    widths =
+                        Tuple.mapBoth (List.map Bytes.width) (List.map Bytes.width)
+                in
+                [ [ 100000, 100000, 100000, 100000 ], [ 600000, 10 ], [] ]
+                    |> List.map (List.map sized >> HistorySync.slice >> widths)
+                    |> Expect.equal [ ( [ 100000, 100000, 100000 ], [ 100000 ] ), ( [ 600000 ], [ 10 ] ), ( [], [] ) ]
         , Test.test "chunks import 500 messages at a time" <|
             \() ->
                 List.repeat 1201 ()

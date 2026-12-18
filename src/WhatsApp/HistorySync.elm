@@ -1,6 +1,6 @@
 module WhatsApp.HistorySync exposing
-    ( Queue, Job, Current(..), empty, wanted
-    , Item, Chunk, read, batch
+    ( Queue, Job, Current(..), Import, empty, wanted
+    , Item, Chunk, Conversation, inflate, open, slice, conversation, batch
     )
 
 {-| History sync: after linking, the phone sends our chats in chunks, each
@@ -8,11 +8,13 @@ announced by a `HistorySyncNotification` from our own account. A chunk is a
 zlib-compressed `HistorySync` protobuf, inline in the notification or as an
 encrypted blob on the media CDN. A port of robotina's `HistorySync.ts`.
 
-Chunks are handled one at a time, in the order they arrive, and a chunk's
-messages are imported a batch at a time, so the page stays responsive.
+Chunks are handled one at a time, in the order they arrive, and each a step
+at a time, so the page stays responsive: a chunk is inflated, then opened (its
+conversations still undecoded), then its conversations are read a slice at a
+time and their messages imported a batch at a time.
 
-@docs Queue, Job, Current, empty, wanted
-@docs Item, Chunk, read, batch
+@docs Queue, Job, Current, Import, empty, wanted
+@docs Item, Chunk, Conversation, inflate, open, slice, conversation, batch
 
 -}
 
@@ -39,10 +41,23 @@ type alias Job =
     { id : String, history : Message.History }
 
 
+{-| `Inflating` holds a chunk as it came (decrypted), `Opening` what it
+inflates to.
+-}
 type Current
     = Idle
     | Fetching Job
-    | Importing (List Item)
+    | Inflating Bytes.Bytes
+    | Opening Bytes.Bytes
+    | Importing Import
+
+
+{-| A chunk on its way in: the conversations not read yet, the messages read
+and not imported yet, and what the authors of those read so far call
+themselves, by JID (the last name of several).
+-}
+type alias Import =
+    { conversations : List Bytes.Bytes, items : List Item, names : Dict.Dict String String }
 
 
 empty : Queue
@@ -91,42 +106,80 @@ type alias Item =
     { entry : Chat.Entry, media : Maybe Message.MediaMessage }
 
 
-{-| What a chunk brings: messages, the phone numbers of LIDs, and what people
-call themselves and groups are called, by JID.
+{-| What a chunk brings besides its conversations (undecoded, oldest first):
+the phone numbers of LIDs, and what people call themselves, by JID.
 -}
 type alias Chunk =
+    { conversations : List Bytes.Bytes, numbers : List ( String, String ), names : List ( String, String ) }
+
+
+{-| What a conversation brings: its messages, the phone number of its LID,
+and what the group is called, by JID.
+-}
+type alias Conversation =
     { items : List Item, numbers : List ( String, String ), names : List ( String, String ) }
 
 
-{-| Inflates and decodes a chunk and reads its conversations: each message
-with a chat, an id and something to show becomes an entry. `me` is our JID,
-the sender of our own messages. Incoming messages are named after the
-sender's push name, or in a direct chat, the name the chat has on the phone.
+inflate : Bytes.Bytes -> Result String Bytes.Bytes
+inflate compressed =
+    Flate.inflateZlib compressed |> Result.fromMaybe "the history chunk does not inflate"
+
+
+{-| Decodes an inflated chunk, leaving its conversations for `conversation`.
 -}
-read : String -> Bytes.Bytes -> Result String Chunk
-read me compressed =
-    case Flate.inflateZlib compressed of
+open : Bytes.Bytes -> Result String Chunk
+open inflated =
+    case Decode.decode historySync inflated of
         Nothing ->
-            Err "the history chunk does not inflate"
+            Err "the history chunk is not a HistorySync"
 
-        Just inflated ->
-            case Decode.decode historySync inflated of
-                Nothing ->
-                    Err "the history chunk is not a HistorySync"
+        Just sync ->
+            if List.member sync.sync [ initialBootstrap, full, recent, onDemand ] then
+                Ok { conversations = List.reverse sync.conversations, numbers = sync.numbers, names = [] }
 
-                Just sync ->
-                    if List.member sync.sync [ initialBootstrap, full, recent, onDemand ] then
-                        Ok
-                            { items = List.concatMap (conversationItems me) (List.reverse sync.conversations)
-                            , numbers = sync.numbers ++ List.concatMap conversationNumbers sync.conversations
-                            , names = List.filterMap groupName sync.conversations
-                            }
+            else if sync.sync == pushNames then
+                Ok { conversations = [], numbers = sync.numbers, names = sync.names }
 
-                    else if sync.sync == pushNames then
-                        Ok { items = [], numbers = sync.numbers, names = sync.names }
+            else
+                Ok { conversations = [], numbers = [], names = [] }
+
+
+{-| The next conversations to read, about 250 kB of them (some 20 ms of
+decoding) and at least one, and those left.
+-}
+slice : List Bytes.Bytes -> ( List Bytes.Bytes, List Bytes.Bytes )
+slice conversations =
+    let
+        go room taken left =
+            case left of
+                next :: rest ->
+                    if room > 0 then
+                        go (room - Bytes.width next) (next :: taken) rest
 
                     else
-                        Ok { items = [], numbers = [], names = [] }
+                        ( List.reverse taken, left )
+
+                [] ->
+                    ( List.reverse taken, [] )
+    in
+    go 250000 [] conversations
+
+
+{-| Reads a conversation: each message with a chat, an id and something to
+show becomes an entry. `me` is our JID, the sender of our own messages.
+Incoming messages are named after the sender's push name, or in a direct
+chat, the name the chat has on the phone. `Nothing` when it doesn't decode.
+-}
+conversation : String -> Bytes.Bytes -> Maybe Conversation
+conversation me bytes =
+    Decode.decode conversationDecoder bytes
+        |> Maybe.map
+            (\decoded ->
+                { items = conversationItems me decoded
+                , numbers = conversationNumbers decoded
+                , names = groupName decoded |> Maybe.map List.singleton |> Maybe.withDefault []
+                }
+            )
 
 
 {-| The next batch to import (robotina stores 500 messages at a time) and
@@ -137,29 +190,29 @@ batch remaining =
     ( List.take 500 remaining, List.drop 500 remaining )
 
 
-conversationNumbers : Conversation -> List ( String, String )
-conversationNumbers conversation =
-    List.filterMap (Maybe.andThen (Jid.numbered conversation.id)) [ conversation.phone, conversation.lid ]
+conversationNumbers : Thread -> List ( String, String )
+conversationNumbers thread =
+    List.filterMap (Maybe.andThen (Jid.numbered thread.id)) [ thread.phone, thread.lid ]
 
 
 {-| The other names come with the messages.
 -}
-groupName : Conversation -> Maybe ( String, String )
-groupName conversation =
-    if Jid.isGroup conversation.id then
-        Maybe.map (Tuple.pair conversation.id) conversation.name
+groupName : Thread -> Maybe ( String, String )
+groupName thread =
+    if Jid.isGroup thread.id then
+        Maybe.map (Tuple.pair thread.id) thread.name
 
     else
         Nothing
 
 
-conversationItems : String -> Conversation -> List Item
-conversationItems me conversation =
+conversationItems : String -> Thread -> List Item
+conversationItems me thread =
     let
         group =
-            Maybe.map .server (Jid.parse conversation.id) == Just "g.us"
+            Maybe.map .server (Jid.parse thread.id) == Just "g.us"
     in
-    if conversation.id == "" then
+    if thread.id == "" then
         []
 
     else
@@ -187,7 +240,7 @@ conversationItems me conversation =
                                                 info.pushName
 
                                             else
-                                                orElse conversation.name info.pushName
+                                                orElse thread.name info.pushName
                                         , fromMe = info.fromMe
                                         , timestamp = info.timestamp
                                         , text = t
@@ -224,7 +277,7 @@ conversationItems me conversation =
                     _ ->
                         Nothing
             )
-            (List.reverse conversation.messages)
+            (List.reverse thread.messages)
 
 
 
@@ -232,10 +285,10 @@ conversationItems me conversation =
 
 
 type alias HistorySync =
-    { sync : Int, conversations : List Conversation, numbers : List ( String, String ), names : List ( String, String ) }
+    { sync : Int, conversations : List Bytes.Bytes, numbers : List ( String, String ), names : List ( String, String ) }
 
 
-type alias Conversation =
+type alias Thread =
     { id : String, messages : List WebMessage, name : Maybe String, phone : Maybe String, lid : Maybe String }
 
 
@@ -273,13 +326,13 @@ historySync =
     in
     Decode.message { sync = 0, conversations = [], numbers = [], names = [] }
         [ Decode.optional 1 Decode.int32 (\v r -> { r | sync = v })
-        , Decode.repeated 2 conversationDecoder (\_ -> []) (\v r -> { r | conversations = v ++ r.conversations })
+        , Decode.repeated 2 Decode.bytes (\_ -> []) (\v r -> { r | conversations = v ++ r.conversations })
         , Decode.repeated 7 pushName (\_ -> []) (\v r -> { r | names = v ++ r.names })
         , Decode.repeated 15 mapping (\_ -> []) (\v r -> { r | numbers = List.filterMap identity v ++ r.numbers })
         ]
 
 
-conversationDecoder : Decode.Decoder Conversation
+conversationDecoder : Decode.Decoder Thread
 conversationDecoder =
     Decode.message { id = "", messages = [], name = Nothing, displayName = Nothing, username = Nothing, phone = Nothing, lid = Nothing }
         [ Decode.optional 1 Decode.string (\v r -> { r | id = v })

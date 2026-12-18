@@ -3008,7 +3008,13 @@ fetched transfer response ((Client model) as client) =
                                     ( Err reason, _ ) ->
                                         Err reason
                         in
-                        importChunk (Result.andThen (HistorySync.read (ownJid model)) decrypted) client
+                        case decrypted of
+                            Ok compressed ->
+                                ( Client { model | history = { jobs = model.history.jobs, current = HistorySync.Inflating compressed } }, [ Later ] )
+
+                            Err _ ->
+                                -- A chunk that doesn't download or decrypt is skipped, as robotina does.
+                                nextChunk (Client { model | history = { jobs = model.history.jobs, current = HistorySync.Idle } })
 
                     else
                         ( client, [] )
@@ -3345,8 +3351,8 @@ queueHistory job ((Client model) as client) =
         ( client, [] )
 
 
-{-| Starts on the next chunk when none is being handled: inline, it is read
-right away; otherwise its blob is downloaded.
+{-| Starts on the next chunk when none is being handled: inline, it is there
+to inflate; otherwise its blob is downloaded.
 -}
 nextChunk : Client -> ( Client, List Out )
 nextChunk ((Client model) as client) =
@@ -3358,7 +3364,7 @@ nextChunk ((Client model) as client) =
             in
             case ( job.history.inline, job.history.blob |> Maybe.andThen MediaCrypto.downloadUrl ) of
                 ( Just inline, _ ) ->
-                    importChunk (HistorySync.read (ownJid model) inline) (started HistorySync.Idle)
+                    ( started (HistorySync.Inflating inline), [ Later ] )
 
                 ( Nothing, Just url ) ->
                     ( started (HistorySync.Fetching job), [ Fetch { transfer = Blob job.id, method = "GET", url = url, body = emptyBytes } ] )
@@ -3370,38 +3376,60 @@ nextChunk ((Client model) as client) =
             ( client, [] )
 
 
-{-| A chunk that didn't download or decode is skipped, as robotina does.
--}
-importChunk : Result String HistorySync.Chunk -> Client -> ( Client, List Out )
-importChunk chunk (Client model) =
-    let
-        history =
-            model.history
-    in
-    case chunk of
-        Ok { items, numbers, names } ->
-            Client { model | history = { history | current = HistorySync.Importing items } }
-                |> learnNumbers numbers
-                |> andThen (learnNames (unheard model.sync (names ++ namesIn (List.map .entry items))))
-                |> andThen resume
-
-        Err _ ->
-            nextChunk (Client { model | history = { history | current = HistorySync.Idle } })
-
-
-{-| Imports the next batch of history, then asks to be resumed for the rest
-(or moves on to the next chunk).
+{-| The next step of the chunk being handled, then asks to be resumed for the
+one after (or moves on to the next chunk): inflate it, open it, then, time
+after time, read some conversations and import a batch of their messages. A
+chunk that doesn't inflate or decode is skipped, as robotina does, and so is a
+conversation that doesn't.
 -}
 resume : Client -> ( Client, List Out )
 resume ((Client model) as client) =
-    case model.history.current of
-        HistorySync.Importing items ->
-            let
-                ( now, rest ) =
-                    HistorySync.batch items
+    let
+        history =
+            model.history
 
-                history =
-                    model.history
+        skip =
+            nextChunk (Client { model | history = { history | current = HistorySync.Idle } })
+    in
+    case model.history.current of
+        HistorySync.Inflating compressed ->
+            case HistorySync.inflate compressed of
+                Ok inflated ->
+                    ( Client { model | history = { history | current = HistorySync.Opening inflated } }, [ Later ] )
+
+                Err _ ->
+                    skip
+
+        HistorySync.Opening inflated ->
+            case HistorySync.open inflated of
+                Ok chunk ->
+                    Client { model | history = { history | current = HistorySync.Importing { conversations = chunk.conversations, items = [], names = Dict.fromList chunk.names } } }
+                        |> learnNumbers chunk.numbers
+                        |> andThen resume
+
+                Err _ ->
+                    skip
+
+        HistorySync.Importing state ->
+            let
+                ( reading, waiting ) =
+                    if List.length state.items < 500 then
+                        HistorySync.slice state.conversations
+
+                    else
+                        ( [], state.conversations )
+
+                threads =
+                    List.filterMap (HistorySync.conversation (ownJid model)) reading
+
+                ( now, rest ) =
+                    HistorySync.batch (state.items ++ List.concatMap .items threads)
+
+                -- Old names: kept for the end of the chunk, when the last of several for somebody is known.
+                names =
+                    List.foldl (\( jid, name ) -> Dict.insert jid name)
+                        state.names
+                        (List.concatMap (\c -> c.names ++ namesIn (List.map .entry c.items)) threads)
 
                 imported =
                     { model
@@ -3427,13 +3455,19 @@ resume ((Client model) as client) =
                                 :: (i.media |> Maybe.map (\m -> [ Media.save i.entry m ]) |> Maybe.withDefault [])
                         )
                         now
+
+                stepped current =
+                    ( Client { imported | history = { history | current = current } }, [ Save saves ] )
+                        |> andThen (learnNumbers (List.concatMap .numbers threads))
             in
-            if List.isEmpty rest then
-                nextChunk (Client { imported | history = { history | current = HistorySync.Idle } })
-                    |> Tuple.mapSecond ((::) (Save saves))
+            if List.isEmpty rest && List.isEmpty waiting then
+                stepped HistorySync.Idle
+                    |> andThen (\((Client after) as done_) -> learnNames (unheard after.sync (Dict.toList names)) done_)
+                    |> andThen nextChunk
 
             else
-                ( Client { imported | history = { history | current = HistorySync.Importing rest } }, [ Save saves, Later ] )
+                stepped (HistorySync.Importing { conversations = waiting, items = rest, names = names })
+                    |> Tuple.mapSecond (\outs -> outs ++ [ Later ])
 
         _ ->
             ( client, [] )
