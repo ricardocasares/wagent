@@ -31,7 +31,7 @@ suite =
                     |> Expect.equal "11111111ZZZZZZZZ"
         , Test.test "wraps a key as salt || iv || AES-CTR(PBKDF2(code, salt), iv, key)" <|
             \() ->
-                Pairing.wrap "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } (filled 32 3)
+                Pairing.wrap 131072 "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } (filled 32 3)
                     |> Hex.fromBytes
                     |> Expect.equal
                         ("20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769b"
@@ -42,11 +42,11 @@ suite =
             \() ->
                 let
                     wrapped =
-                        Pairing.wrap "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } (filled 32 3)
+                        Pairing.wrap 2 "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } (filled 32 3)
                 in
-                ( Pairing.unwrap "1MN5YX5S" wrapped |> Maybe.map Hex.fromBytes
-                , Pairing.unwrap "AAAAAAAA" wrapped |> Maybe.map Hex.fromBytes |> Maybe.map ((==) (Hex.fromBytes (filled 32 3)))
-                , Pairing.unwrap "1MN5YX5S" (filled 47 0)
+                ( Pairing.unwrap 2 "1MN5YX5S" wrapped |> Maybe.map Hex.fromBytes
+                , Pairing.unwrap 2 "AAAAAAAA" wrapped |> Maybe.map Hex.fromBytes |> Maybe.map ((==) (Hex.fromBytes (filled 32 3)))
+                , Pairing.unwrap 2 "1MN5YX5S" (filled 47 0)
                 )
                     |> Expect.equal ( Just (Hex.fromBytes (filled 32 3)), Just False, Nothing )
         , Test.test "a phone number is the JID of its account, without formatting" <|
@@ -100,13 +100,13 @@ suite =
                 let
                     -- What we sent in companion_hello, and what the phone unwrapped with what was typed on it.
                     ourKey =
-                        Pairing.wrap "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } creds.pairing.public
+                        Pairing.wrap 2 "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } creds.pairing.public
 
                     typedRight =
-                        Pairing.unwrap "1MN5YX5S" ourKey
+                        Pairing.unwrap 2 "1MN5YX5S" ourKey
 
                     typedWrong =
-                        Pairing.unwrap "AAAAAAAA" ourKey
+                        Pairing.unwrap 2 "AAAAAAAA" ourKey
                 in
                 case finished () of
                     Just ours ->
@@ -176,9 +176,9 @@ phone =
 -}
 finished : () -> Maybe { advSecret : Bytes.Bytes, bundle : Bytes.Bytes }
 finished () =
-    Pairing.finish { code = "1MN5YX5S", creds = creds }
+    Pairing.finish { rounds = 2, code = "1MN5YX5S", creds = creds }
         { random = patterned 32, salt = Hex.toBytes (String.repeat 32 "ab"), iv = patterned 12 }
-        { ref = filled 4 7, identity = phone.identity.public, wrapped = Pairing.wrap "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } phone.ephemeral.public }
+        { ref = filled 4 7, identity = phone.identity.public, wrapped = Pairing.wrap 2 "1MN5YX5S" { salt = patterned 32, iv = patterned 16 } phone.ephemeral.public }
 
 
 {-| The phone's side, from the primitives, with the pairing key it unwrapped

@@ -281,11 +281,19 @@ messages jid (Server model) =
     Dict.get jid model.parties |> Maybe.map (.got >> List.reverse) |> Maybe.withDefault []
 
 
+{-| The PBKDF2 rounds a pairing code is stretched with here: WhatsApp's
+131072 take over a second each time.
+-}
+rounds : Int
+rounds =
+    2
+
+
 {-| Where the client should connect, trusting this server's root key.
 -}
 config : Server -> Client.Server
 config (Server model) =
-    { url = "wss://whatsapp.test/ws/chat", root = model.root.public }
+    { url = "wss://whatsapp.test/ws/chat", root = model.root.public, rounds = rounds }
 
 
 phoneJid : String
@@ -2414,7 +2422,7 @@ enterCode typed ((Server model) as server) =
                     Drbg.bytes 16 drbg2
 
                 key s =
-                    Crypto.pbkdf2Sha256 { salt = s, iterations = 2 * 65536, length = 32 } (utf8 typed)
+                    Crypto.pbkdf2Sha256 { salt = s, iterations = rounds, length = 32 } (utf8 typed)
 
                 companion =
                     Crypto.aesCtr { key = key (slice 0 32 linking.wrapped), iv = slice 32 16 linking.wrapped } (drop 48 linking.wrapped)

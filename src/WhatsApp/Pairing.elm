@@ -78,19 +78,19 @@ code random =
         encoded
 
 
-{-| The key a pairing code wraps with: PBKDF2-HMAC-SHA256 of the code with
-`2 << 16` iterations, the cost WhatsApp's own clients use.
+{-| The key a pairing code wraps with: PBKDF2-HMAC-SHA256 of the code, with
+as many `rounds` as the server's clients use (`Client.whatsApp`).
 -}
-key : String -> Bytes.Bytes -> Bytes.Bytes
-key pairingCode salt =
-    Crypto.pbkdf2Sha256 { salt = salt, iterations = 131072, length = 32 } (Bytes.Encode.encode (Bytes.Encode.string pairingCode))
+key : Int -> String -> Bytes.Bytes -> Bytes.Bytes
+key rounds pairingCode salt =
+    Crypto.pbkdf2Sha256 { salt = salt, iterations = rounds, length = 32 } (Bytes.Encode.encode (Bytes.Encode.string pairingCode))
 
 
 {-| `salt(32) || iv(16) || AES-CTR(key, iv, public key)`.
 -}
-wrap : String -> { salt : Bytes.Bytes, iv : Bytes.Bytes } -> Bytes.Bytes -> Bytes.Bytes
-wrap pairingCode { salt, iv } public =
-    Crypto.aesCtr { key = key pairingCode salt, iv = iv } public
+wrap : Int -> String -> { salt : Bytes.Bytes, iv : Bytes.Bytes } -> Bytes.Bytes -> Bytes.Bytes
+wrap rounds pairingCode { salt, iv } public =
+    Crypto.aesCtr { key = key rounds pairingCode salt, iv = iv } public
         |> Maybe.map (\body -> concat [ salt, iv, body ])
         |> Maybe.withDefault empty
 
@@ -98,11 +98,11 @@ wrap pairingCode { salt, iv } public =
 {-| What `wrap` wrapped, if it has the right shape. A wrong code gives other
 bytes, not an error.
 -}
-unwrap : String -> Bytes.Bytes -> Maybe Bytes.Bytes
-unwrap pairingCode wrapped =
+unwrap : Int -> String -> Bytes.Bytes -> Maybe Bytes.Bytes
+unwrap rounds pairingCode wrapped =
     case ( slice 0 32 wrapped, slice 32 16 wrapped, slice 48 32 wrapped ) of
         ( Just salt, Just iv, Just body ) ->
-            Crypto.aesCtr { key = key pairingCode salt, iv = iv } body
+            Crypto.aesCtr { key = key rounds pairingCode salt, iv = iv } body
 
         _ ->
             Nothing
@@ -165,13 +165,13 @@ identity and 32 random bytes, encrypted under our shared pairing secret) and
 the ADV secret both sides now share. `fresh` holds 32 random bytes, a 32-byte
 salt and a 12-byte IV.
 -}
-finish : { code : String, creds : Creds.Creds } -> { random : Bytes.Bytes, salt : Bytes.Bytes, iv : Bytes.Bytes } -> Confirmation -> Maybe { advSecret : Bytes.Bytes, bundle : Bytes.Bytes }
+finish : { rounds : Int, code : String, creds : Creds.Creds } -> { random : Bytes.Bytes, salt : Bytes.Bytes, iv : Bytes.Bytes } -> Confirmation -> Maybe { advSecret : Bytes.Bytes, bundle : Bytes.Bytes }
 finish linking fresh confirmed =
     let
         creds =
             linking.creds
     in
-    unwrap linking.code confirmed.wrapped
+    unwrap linking.rounds linking.code confirmed.wrapped
         |> Maybe.andThen (Curve25519.sharedSecret creds.pairing.private)
         |> Maybe.andThen
             (\shared ->

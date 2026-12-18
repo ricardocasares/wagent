@@ -477,7 +477,7 @@ suite =
                         ]
         , Test.test "a server whose certificates don't lead to the root key is refused" <|
             \() ->
-                start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot }
+                start Dict.empty FakeWhatsApp.new { url = "wss://whatsapp.test/ws/chat", root = untrustedRoot, rounds = 2 }
                     |> clickButton "Link WhatsApp"
                     |> expectView [ Selector.text "The secure handshake failed." ]
         , chatting
@@ -2319,7 +2319,7 @@ linked =
         |> scanQr
 
 
-start : Dict.Dict String String -> FakeWhatsApp.Server -> { url : String, root : Bytes.Bytes } -> Run
+start : Dict.Dict String String -> FakeWhatsApp.Server -> Client.Server -> Run
 start db server config =
     { world = { db = db, storage = Dict.empty, server = server, handled = 0, fetched = 0 }
     , test =

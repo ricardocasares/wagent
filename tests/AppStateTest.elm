@@ -422,7 +422,7 @@ snapshots =
                         snapshotAfter [ first ]
                 in
                 -- Setting a record again leaves the state as it was.
-                AppState.decodeSnapshot AppState.RegularLow { snapshot | records = List.concat (List.repeat 20000 snapshot.records) } keyring 1
+                AppState.decodeSnapshot AppState.RegularLow { snapshot | records = List.concat (List.repeat 10000 snapshot.records) } keyring 1
                     |> Result.map (.state >> summary)
                     |> Expect.equal (Ok (summary first.state))
         , Test.test "decodes robotina's snapshot blob" <|

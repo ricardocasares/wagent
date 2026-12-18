@@ -61,16 +61,17 @@ type Client
     = Client Model
 
 
-{-| Where to connect, and the root key its certificate chain must lead back
-to. Tests point this at a fake server.
+{-| Where to connect, the root key its certificate chain must lead back to,
+and the PBKDF2 rounds its clients stretch a pairing code with. Tests point
+this at a fake server, with few rounds: each takes time.
 -}
 type alias Server =
-    { url : String, root : Bytes.Bytes }
+    { url : String, root : Bytes.Bytes, rounds : Int }
 
 
 whatsApp : Server
 whatsApp =
-    { url = "wss://web.whatsapp.com/ws/chat", root = Noise.root }
+    { url = "wss://web.whatsapp.com/ws/chat", root = Noise.root, rounds = 131072 }
 
 
 type alias Model =
@@ -2536,7 +2537,7 @@ requestCode ((Client model) as client) =
                             Drbg.bytes 16 drbg1
 
                         wrapped =
-                            Pairing.wrap code.text { salt = salt, iv = iv } creds.pairing.public
+                            Pairing.wrap model.server.rounds code.text { salt = salt, iv = iv } creds.pairing.public
                     in
                     query CodeRequest
                         (\id -> Pairing.hello { id = id, jid = code.jid, wrapped = wrapped, noise = creds.noise.public })
@@ -2568,7 +2569,7 @@ confirmCode node ((Client model) as client) =
                         ( iv, drbg3 ) =
                             Drbg.bytes 12 drbg2
                     in
-                    case Pairing.finish { code = code.text, creds = creds } { random = random, salt = salt, iv = iv } confirmed of
+                    case Pairing.finish { rounds = model.server.rounds, code = code.text, creds = creds } { random = random, salt = salt, iv = iv } confirmed of
                         Just finished ->
                             let
                                 device =
